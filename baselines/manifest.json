@@ -1,0 +1,29 @@
+{
+  "schema": "autosubtitle.accepted-baseline.v1",
+  "accepted_on": "2026-11-08",
+  "accepted_artifact": "accepted_translation/翻译修复验证版.master.ass",
+  "selection": "用户明确认可五请求版，单请求实验版不属于本基线",
+  "files": {
+    "accepted_translation/识别修正版_原帧校对.master.ass": "f82a576eb6cd58278152ef89bba81bb751f20e68854e8b5085e224eceb3512e1",
+    "accepted_translation/翻译修复验证版.master.ass": "ec1870847d52670b31c44ea3b8e23736beba95a90c4a104055a40ec873299255",
+    "accepted_translation/翻译修复验证版.json": "43cd8193cc53aaae8c263012cfb09f71ea617e38a73a83ab606a6485ab2d3444"
+  },
+  "translation": {
+    "provider": "deepseek",
+    "model": "deepseek-v4-pro",
+    "reasoning_effort": "low",
+    "story_mode": "full",
+    "include_extras": true,
+    "context_chunks": 5,
+    "dialogues": 66,
+    "translated": 57,
+    "skipped": 9
+  },
+  "default_pipeline": {
+    "features": "../tests/real/feat_final.npz",
+    "master_sha256": "398c9ffc7b2e728bcd25f8dadb25c3440a21376623e80d78f691ed43ac2a723d",
+    "embedded_sha256": "1ab2c01cbf5573da395fa078718eb56e1fba3987875a30dc955e953c395149ce",
+    "hash_note": "2026-11-08 在独立仓库使用 tests/real/feat_final.npz 完整复算一致"
+  },
+  "reproducibility": "外部 LLM 非确定，且源码含认可成品生成后的提示词收紧；重跑不得覆盖认可文件，语义验收与结构自测分开报告"
+}

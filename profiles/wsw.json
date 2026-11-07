@@ -1,0 +1,353 @@
+{
+  "key": "wsw",
+  "display_name": "混血万事屋",
+  "style_file": "config/mixed.txt",
+  "reference_resolution": [
+    1920,
+    1080
+  ],
+  "roi": {
+    "detect": [
+      0.473958,
+      0.916667,
+      0.572917,
+      0.972222
+    ],
+    "speaker": [
+      0.473958,
+      0.907407,
+      0.572917,
+      0.972222
+    ],
+    "switch": [
+      0.1875,
+      0.87037,
+      0.802083,
+      0.981481
+    ]
+  },
+  "detect": {
+    "method": "hybrid",
+    "phash_threshold": 16,
+    "stable_threshold": 6,
+    "stable_hold_frames": 3,
+    "min_gap": {
+      "fps_ratio": 0.5,
+      "offset_frames": -5
+    },
+    "presence": {
+      "tophat_kernel": 15,
+      "response_threshold": 24,
+      "on_level": 0.55,
+      "off_level": 0.35,
+      "min_hold_frames": 3,
+      "merge_gap_frames": 2
+    }
+  },
+  "speaker": {
+    "mode": "colors",
+    "fixed_style": null,
+    "sample_stride": 2,
+    "max_samples": 24,
+    "min_rate": 0.2,
+    "min_confidence": 0.6,
+    "colors": {
+      "hisa": {
+        "style": "冰雨",
+        "lower": [
+          84,
+          74,
+          247
+        ],
+        "upper": [
+          95,
+          107,
+          255
+        ],
+        "disabled": false
+      },
+      "shidi": {
+        "style": "希迪",
+        "lower": [
+          28,
+          147,
+          249
+        ],
+        "upper": [
+          33,
+          207,
+          255
+        ],
+        "disabled": false
+      },
+      "kage": {
+        "style": "千夜",
+        "lower": [
+          174,
+          187,
+          193
+        ],
+        "upper": [
+          180,
+          255,
+          255
+        ],
+        "disabled": false
+      },
+      "yome": {
+        "style": "约梅",
+        "lower": [
+          15,
+          187,
+          223
+        ],
+        "upper": [
+          19,
+          255,
+          255
+        ],
+        "disabled": false
+      },
+      "botisu": {
+        "style": "波提斯",
+        "lower": [
+          139,
+          58,
+          200
+        ],
+        "upper": [
+          149,
+          86,
+          226
+        ],
+        "disabled": false
+      },
+      "owner": {
+        "style": "欧娜",
+        "lower": [
+          0,
+          74,
+          165
+        ],
+        "upper": [
+          179,
+          106,
+          196
+        ],
+        "disabled": false
+      },
+      "lightyellow": {
+        "style": "淡黄色（洛伊可）",
+        "lower": [
+          21,
+          63,
+          238
+        ],
+        "upper": [
+          27,
+          97,
+          255
+        ],
+        "disabled": false
+      },
+      "pink": {
+        "style": "粉色（米提）",
+        "lower": [
+          144,
+          96,
+          223
+        ],
+        "upper": [
+          155,
+          137,
+          255
+        ],
+        "disabled": false
+      },
+      "lightgreen": {
+        "style": "淡绿色（路易）",
+        "lower": [
+          60,
+          59,
+          248
+        ],
+        "upper": [
+          67,
+          84,
+          255
+        ],
+        "disabled": false
+      },
+      "brown": {
+        "style": "棕褐色（马查索）",
+        "lower": [
+          3,
+          47,
+          156
+        ],
+        "upper": [
+          16,
+          72,
+          177
+        ],
+        "disabled": false
+      },
+      "darkblue": {
+        "style": "深蓝色",
+        "lower": [
+          116,
+          88,
+          226
+        ],
+        "upper": [
+          122,
+          117,
+          255
+        ],
+        "disabled": false
+      },
+      "brightpurple": {
+        "style": "亮紫色",
+        "lower": [
+          134,
+          131,
+          224
+        ],
+        "upper": [
+          140,
+          160,
+          255
+        ],
+        "disabled": false
+      },
+      "fleshpink": {
+        "style": "肉粉棕色",
+        "lower": [
+          0,
+          78,
+          228
+        ],
+        "upper": [
+          4,
+          106,
+          251
+        ],
+        "disabled": false
+      },
+      "yellowbrown": {
+        "style": "黄褐色",
+        "lower": [
+          20,
+          85,
+          178
+        ],
+        "upper": [
+          25,
+          123,
+          195
+        ],
+        "disabled": false
+      },
+      "darkgreen": {
+        "style": "深绿色",
+        "lower": [
+          73,
+          80,
+          144
+        ],
+        "upper": [
+          79,
+          117,
+          161
+        ],
+        "disabled": false
+      },
+      "brightgreen": {
+        "style": "荧光绿色",
+        "lower": [
+          46,
+          200,
+          244
+        ],
+        "upper": [
+          54,
+          255,
+          255
+        ],
+        "disabled": false
+      },
+      "orangered": {
+        "style": "橘红色",
+        "lower": [
+          3,
+          214,
+          211
+        ],
+        "upper": [
+          11,
+          255,
+          248
+        ],
+        "disabled": false
+      },
+      "lightorange": {
+        "style": "偏浅橘-棕框色",
+        "lower": [
+          12,
+          94,
+          215
+        ],
+        "upper": [
+          17,
+          128,
+          248
+        ],
+        "disabled": false
+      },
+      "lightbluegreen": {
+        "style": "浅蓝绿薄荷",
+        "lower": [
+          76,
+          36,
+          195
+        ],
+        "upper": [
+          92,
+          62,
+          213
+        ],
+        "disabled": false
+      },
+      "tomorrow": {
+        "style": "翌日",
+        "lower": [
+          0,
+          0,
+          251
+        ],
+        "upper": [
+          174,
+          10,
+          255
+        ],
+        "disabled": false
+      }
+    },
+    "reserved": {
+      "Opening": "开场白",
+      "undefined": "未定义",
+      "Trans": "转场#1"
+    }
+  },
+  "special": {
+    "transition": {
+      "hash": "1000110001011000111100100000000000000000000000000000000000000000",
+      "match_threshold": 5,
+      "start_offset": {
+        "fps_ratio": 0.1,
+        "offset_frames": 5
+      },
+      "style": "转场#1"
+    }
+  }
+}

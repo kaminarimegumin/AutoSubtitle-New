@@ -1,0 +1,33 @@
+{
+  "schema": "autosubtitle.font-library.v1",
+  "fonts": [
+    {
+      "file": "ResourceHanRoundedCN.ttf",
+      "font_name": "Resource Han Rounded CN",
+      "license": "OFL-1.1",
+      "license_url": "https://github.com/CyanoHao/Resource-Han-Rounded/blob/master/OFL-License.txt",
+      "official_source": "https://github.com/CyanoHao/Resource-Han-Rounded"
+    },
+    {
+      "file": "SourceHanSansCN-Heavy.otf",
+      "font_name": "Source Han Sans CN",
+      "license": "OFL-1.1",
+      "license_url": "https://github.com/adobe-fonts/source-han-sans/blob/release/LICENSE.txt",
+      "official_source": "https://github.com/adobe-fonts/source-han-sans"
+    },
+    {
+      "file": "SourceHanSansCN.otf",
+      "font_name": "Source Han Sans CN",
+      "license": "OFL-1.1",
+      "license_url": "https://github.com/adobe-fonts/source-han-sans/blob/release/LICENSE.txt",
+      "official_source": "https://github.com/adobe-fonts/source-han-sans"
+    },
+    {
+      "file": "SourceHanSerifCN-Heavy.otf",
+      "font_name": "Source Han Serif CN",
+      "license": "OFL-1.1",
+      "license_url": "https://github.com/adobe-fonts/source-han-serif/blob/release/LICENSE.txt",
+      "official_source": "https://github.com/adobe-fonts/source-han-serif"
+    }
+  ]
+}
