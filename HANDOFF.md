@@ -1,7 +1,7 @@
 # HANDOFF · AutoSubtitle 接手入口
 
 > **新接手的 AI：先读本文件。** 本文件放在工作区根目录，就是为了让「只读工作区」也能完整接手。
-> 最后更新：2026-11-08（第三十八轮·**固定用户认可的五请求翻译基线并建立独立仓库**：`翻译修复验证版.master.ass` 原样入 `baselines/accepted_translation/`，SHA-256 `ec187084…299255`；新权威源码为工作区内 `AutoSubtitle_New`，私有远端 `https://github.com/kaminarimegumin/AutoSubtitle-New`，533 自测与默认打轴完整哈希零退化。GUI 适配和后续改进暂停。上一轮：第三十七轮参考译文对照）
+> 最后更新：2026-11-08（第三十八轮·**固定用户认可的五请求翻译基线并建立独立仓库**：`翻译修复验证版.master.ass` 原样入 `baselines/accepted_translation/`，SHA-256 `ec187084…299255`；新权威源码为工作区内 `AutoSubtitle_New`，私有远端 `https://github.com/kaminarimegumin/AutoSubtitle-New`，533 自测与默认打轴完整哈希零退化。GUI 适配和后续改进暂停。清理备份已完成但回收站 API 被安全策略拦截，原文件尚未移除。上一轮：第三十七轮参考译文对照）
 
 ## 0. 新会话开场白（可整段复制给新 AI）
 
@@ -11,18 +11,18 @@
 你是接手 AutoSubtitle 项目的新助手。请严格按下面顺序读取文件，读完再回答，
 不要凭常识猜测，也不要一上来就改代码。
 【必读，按顺序】
-1. C:\Users\神成惠\Desktop\AutoSubtitle\HANDOFF.md
+1. C:\Users\神成惠\Desktop\AutoSubtitle\AutoSubtitle_New\HANDOFF.md
    ← 接手入口：状态表(第2节)/路径(第3节)/环境(第4节)/命令(第5节)/
      已知坑(第6节)/记录规则(第7节)/下一步(第8节)。易变信息一律以它为准。
-2. C:\Users\神成惠\Desktop\AutoSubtitle\docs\对话交接_AutoSubtitle.md
+2. C:\Users\神成惠\Desktop\AutoSubtitle\AutoSubtitle_New\docs\对话交接_AutoSubtitle.md
    ← 一期十三轮完整技术细节与结论
-3. C:\Users\神成惠\Desktop\AutoSubtitle\docs\AutoSubtitle_二期调研与计划.md
+3. C:\Users\神成惠\Desktop\AutoSubtitle\AutoSubtitle_New\docs\AutoSubtitle_二期调研与计划.md
    ← 第 10–12 节是 M0/M1/M2 调研与实施；重点 12.7 CER 抽检、
      12.10 真值收尾、12.11 多帧实验与放大开关；第 13 节是 M3；
      第 14 节是 M4 DeepSeek API 与 M5 样式库实施/验收；
      第 18 节是免费翻译 API，第 19 节是 OCR 性能定位与加速（第三十二轮），
      第 20 节是 OCR 识别漏句修复（第三十三轮）
-4. C:\Users\神成惠\Desktop\AutoSubtitle\docs\CHANGELOG.md
+4. C:\Users\神成惠\Desktop\AutoSubtitle\AutoSubtitle_New\docs\CHANGELOG.md
    ← 倒序，最上面是最近一轮（条目里的自测数是当时值，别照抄）
 5. C:\Users\神成惠\Desktop\AutoSubtitle\.workbuddy\memory\MEMORY.md
    与按日期最新的日志（当前 2026-11-07.md；另有 2026-11-06.md）

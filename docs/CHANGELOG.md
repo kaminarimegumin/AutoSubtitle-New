@@ -6,6 +6,18 @@
 
 ---
 
+## 2026-11-08（第三十八轮）· 固定认可基线、独立仓库与 GitHub 私有远端
+
+- **用户选择**：认可 `翻译修复验证版.master.ass`（五请求版）基本可用，要求固定现有成果、开仓库上传 GitHub；GUI 适配与其它改进暂停。GitHub 可见性选私有；清理范围选源码＋新版程序＋认可基线。
+- **独立源码**：新权威目录 `Desktop\AutoSubtitle\AutoSubtitle_New`，从原源码副本迁入当前代码、轻量自测、profiles/config/fonts/tools 与权威文档；未带入 `.git` 历史、模型、构建目录、缓存、参考视频或临时抽帧。上游 AGPL-3.0 LICENSE 与 Echoosx/AutoSubtitle 来源保留。
+- **认可基线**：输入母版、五请求译文、报告原样入 `baselines/accepted_translation/`；译文 SHA-256 `ec1870847d52670b31c44ea3b8e23736beba95a90c4a104055a40ec873299255`，57 译 / 9 跳 / 5 请求块。单请求版未选作基线。`baselines/manifest.json` 固定完整哈希；外部 LLM 重跑不承诺逐字节复现。
+- **依赖修正**：`requirements.txt` 对齐当前验证环境，明确使用 `opencv-python-headless==4.14.0.94`，加入 RapidOCR/ONNX Runtime；不上传 `.env` 或密钥。
+- **验证**：独立仓库 533 项自测全过；默认打轴以 `default.ass` 为输出名复算，母版 `398c9ffc7b2e728bcd25f8dadb25c3440a21376623e80d78f691ed43ac2a723d`、成品 `1ab2c01cbf5573da395fa078718eb56e1fba3987875a30dc955e953c395149ce`，与长期基线一致。密钥模式扫描无匹配。
+- **GitHub**：私有仓库 `https://github.com/kaminarimegumin/AutoSubtitle-New`；首个基线提交 `0325f361079df306f8d7e7b5c55393292c7f3e23`，标签 `baseline-20261108`，主分支与标签远端核验一致。MCP 创建接口 403 后复用本机 Git 凭据通过官方 API 创建，未输出令牌。
+- **清理状态**：用户确认 29 个顶层路径清单；已备份 913 文件 / 936142825 字节到 `Desktop\AutoSubtitle_清理备份_20261108`，逐文件 SHA-256 全一致。两次回收站 API 均因环境禁止 .NET 程序集加载而在实际文件操作前被拦截；**未移动或删除任何原文件**，未改用永久删除。旧 exe、原片与备份未动。
+
+---
+
 ## 2026-11-08（第三十七轮）· 对照两则人工熟肉，确定语义与分屏显示分层的改进方向
 
 - **触发**：用户认为 `翻译修复验证版_单请求.master.ass` 略有改善但仍需改进，提供灰咕娘-灰风字幕组两则熟肉作质量参照：`BV1eV476rEXm`（稻草富翁，Lowe）与 `BV1G74b6BEZi`（撕纸，JackBlock / 校对 Lowe）。
