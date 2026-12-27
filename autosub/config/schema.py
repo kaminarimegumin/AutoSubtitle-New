@@ -1,0 +1,100 @@
+# -*- coding: utf-8 -*-
+"""Strongly typed configuration dataclasses for AutoSubtitle v2."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+TimingMode = Literal["det_track", "legacy_visual"]
+DeviceMode = Literal["auto", "cuda", "cpu"]
+PlacementMode = Literal["above_jp", "below_jp", "bilingual_bottom"]
+
+
+@dataclass
+class StylePreset:
+    name: str
+    font_name: str = "Resource Han Rounded CN"
+    font_size: int = 62
+    bold: bool = True
+    spacing: float = 2.0
+    primary_color: str = "#FFFFFF"
+    inner_color: str = "#202020"
+    inner_bord: float = 4.0
+    outer_color: str = "#FFFFFF"
+    outer_bord: float = 11.0
+    shadow: float = 0.0
+    alignment: int = 2
+    margin_l: int = 30
+    margin_r: int = 30
+    margin_v: int = 565
+    white_core_mode: bool = False
+
+
+@dataclass
+class PaletteEntry:
+    style_name: str
+    hex_rgb: str
+    ass_bgr: str
+
+
+@dataclass
+class TimingConfig:
+    mode: TimingMode = "det_track"
+    sample_fps: float = 5.0
+    det_model: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\PP-OCRv6_det_small.onnx"
+    rec_model: str = r"d:\AutoSubtitle\AutoSubtitle_New\models\ppocrv5\rec_cjk_v5.onnx"
+    rec_dict: str = r"d:\AutoSubtitle\AutoSubtitle_New\models\ppocrv5\dict_cjk_v5.txt"
+    det_limit_side_len: int = 960
+    det_thresh: float = 0.22
+    box_thresh: float = 0.32
+    unclip_ratio: float = 1.6
+    device: DeviceMode = "auto"
+    cpu_threads: int = 0
+    flash_white_mean: float = 246.0
+    flash_black_mean: float = 10.0
+    flash_max_std: float = 6.0
+    ring_capacity: int = 32
+    min_track_ms: int = 180
+    color_split_hue_deg: float = 22.0
+    pixel_split_diff: float = 18.0
+    gap_bridge_ms: int = 220
+    enable_keyframe_skip: bool = True
+    keyframe_heartbeat: int = 4
+    skip_rec: bool = False
+
+
+@dataclass
+class TranslationConfig:
+    enabled: bool = True
+    primary_model: str = "gemini-3.5-flash-lite"
+    fallback_models: list[str] = field(default_factory=lambda: [
+        "gemini-3.1-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemma-3-27b-it",
+    ])
+    enable_glm_free: bool = True
+    enable_gtx_fallback: bool = True
+    allow_paid_deepseek: bool = False
+    batch_size: int = 60
+
+
+@dataclass
+class ProjectConfig:
+    profile_key: str
+    display_name: str
+    reference_resolution: tuple[int, int]
+    outline_preset: str
+    style_main: StylePreset
+    style_note: StylePreset
+    style_title: StylePreset
+    palette: list[PaletteEntry]
+    timing: TimingConfig = field(default_factory=TimingConfig)
+    translation: TranslationConfig = field(default_factory=TranslationConfig)
+    date_watermark: str | None = None
+    date_watermark_note: str | None = None
+    default_placement: PlacementMode = "above_jp"
+    is_vertical: bool = True
+    dialogue_y_range: tuple[float, float] = (0.45, 0.85)
+    face_flip_y_thresh: float = 0.50
+    max_color_delta_e: float = 34.0

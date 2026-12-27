@@ -1,0 +1,515 @@
+# -*- coding: utf-8 -*-
+"""Focused unit tests for AutoSubtitle v2 core engine (Tasks 0-6 + Review Focus #1-#4)."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# Ensure AutoSubtitle_New is on sys.path
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import autosub
+from autosub.bridge.player_api import export_tracks_json, load_tracks_json
+from autosub.config.profiles import list_profiles, load_profile
+from autosub.core.ass_io import embed_multiborder, write_master_ass
+from autosub.core.color import (
+    extract_subtitle_color,
+    extract_track_color_multiframe,
+    hex_to_rgb,
+    rgb_to_ass_bgr,
+    stabilize_video_speaker_colors,
+)
+from autosub.core.layout import layout_tracks
+from autosub.core.models import DetBox, Track, VideoMeta
+from autosub.core.video_io import FrameRingBuffer, calibrate_bt601_to_bt709, is_flash_frame
+from autosub.timing.det_track import (
+    _same_track_match,
+    _ActiveTrack,
+    _crop_thumb_gray,
+    merge_multiline_tracks,
+    merge_split_same_text_tracks,
+    run_det_track,
+    snap_hard_cut_boundaries,
+)
+from autosub.timing.legacy_visual import run_legacy_visual
+from autosub.timing.ocr_runtime import OcrCache, pick_width_bucket, resolve_cpu_threads
+from autosub.timing.track_classifier import classify_box_kind
+
+
+def _make_outlined_glyph_crop(fill_rgb, inner_rgb, outer_rgb, bg_rgb=(180, 40, 40), size=(64, 180)):
+    """Render a synthetic outlined bar simulating a subtitle crop."""
+    h, w = size
+    img = np.full((h, w, 3), (bg_rgb[2], bg_rgb[1], bg_rgb[0]), dtype=np.uint8)
+    # Outer ring
+    cv2.rectangle(img, (18, 12), (w - 18, h - 12), (outer_rgb[2], outer_rgb[1], outer_rgb[0]), -1)
+    # Inner ring (or colored stroke ring)
+    cv2.rectangle(img, (26, 20), (w - 26, h - 20), (inner_rgb[2], inner_rgb[1], inner_rgb[0]), -1)
+    # Core fill strokes (multiple thick horizontal/vertical bars)
+    for x in range(34, w - 38, 18):
+        cv2.rectangle(img, (x, 26), (x + 11, h - 26), (fill_rgb[2], fill_rgb[1], fill_rgb[0]), -1)
+    return img
+
+
+class TestConfigAndProfiles(unittest.TestCase):
+    def test_version_and_no_business_env_vars(self):
+        self.assertEqual(autosub.__version__, "2.0.0")
+        autosub_dir = REPO_ROOT / "autosub"
+        hits = []
+        for p in autosub_dir.rglob("*.py"):
+            txt = p.read_text(encoding="utf-8")
+            if "AUTOSUBTITLE_" in txt:
+                hits.append(str(p))
+        self.assertEqual(hits, [], f"Found forbidden business env var refs: {hits}")
+
+    def test_jackblock_vertical_defaults(self):
+        profs = list_profiles()
+        self.assertIn("parako_vertical_jackblock", profs)
+        self.assertIn("parako_horizontal_jackblock", profs)
+        cfg = load_profile("parako_vertical_jackblock")
+        self.assertEqual(cfg.style_main.font_name, "Resource Han Rounded CN")
+        self.assertEqual(cfg.style_main.font_size, 62)
+        self.assertEqual(cfg.style_main.inner_bord, 4.0)
+        self.assertEqual(cfg.style_main.outer_bord, 11.0)
+        self.assertEqual(cfg.style_main.margin_v, 565)
+        self.assertEqual(cfg.timing.sample_fps, 6.0)
+        self.assertFalse(cfg.translation.allow_paid_deepseek)
+        self.assertEqual(len(cfg.palette), 11)
+
+    def test_jackblock_horizontal_and_secondary_presets(self):
+        cfg = load_profile("parako_horizontal_jackblock")
+        self.assertEqual(cfg.style_main.font_size, 90)
+        self.assertEqual(cfg.style_main.inner_bord, 3.0)
+        self.assertEqual(cfg.style_main.outer_bord, 10.0)
+        self.assertEqual(cfg.style_note.font_name, "Source Han Sans CN")
+        self.assertEqual(cfg.default_placement, "bilingual_bottom")
+
+        ph = load_profile("parako_vertical_jackblock", {"outline_preset": "painhee_white_core"})
+        self.assertTrue(ph.style_main.white_core_mode)
+        self.assertEqual(ph.style_main.inner_color, "#6044EF")
+
+
+class TestVideoIO(unittest.TestCase):
+    def test_flash_detection(self):
+        white = np.full((60, 60, 3), 255, dtype=np.uint8)
+        black = np.full((60, 60, 3), 0, dtype=np.uint8)
+        tex = np.random.RandomState(0).randint(0, 255, (60, 60, 3), dtype=np.uint8)
+        self.assertEqual(is_flash_frame(white), "white")
+        self.assertEqual(is_flash_frame(black), "black")
+        self.assertEqual(is_flash_frame(tex), "none")
+
+    def test_ring_buffer_eviction(self):
+        rb = FrameRingBuffer(capacity=4)
+        for i in range(6):
+            rb.put(i, np.zeros((4, 4, 3), dtype=np.uint8))
+        self.assertIsNone(rb.get(0))
+        self.assertIsNone(rb.get(1))
+        self.assertIsNotNone(rb.get(5))
+
+    def test_bt709_noop(self):
+        img = np.full((10, 10, 3), (40, 120, 200), dtype=np.uint8)
+        self.assertIs(calibrate_bt601_to_bt709(img, "bt709"), img)
+
+
+class TestColorExtractor(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_profile("parako_vertical_jackblock")
+
+    def test_rgb_to_ass_bgr(self):
+        self.assertEqual(rgb_to_ass_bgr("#05C8C7"), "&H00C7C805")
+        self.assertEqual(rgb_to_ass_bgr("#FFFF70"), "&H0070FFFF")
+
+    def test_core_fill_ignores_dark_and_white_rings(self):
+        crop = _make_outlined_glyph_crop(
+            fill_rgb=hex_to_rgb("#05C8C7"),
+            inner_rgb=(32, 32, 32),
+            outer_rgb=(255, 255, 255),
+            bg_rgb=(190, 30, 30),
+        )
+        res = extract_subtitle_color(crop, DetBox(0, 0, 180, 64), self.cfg.palette)
+        self.assertEqual(res.matched_style, "多多光#正文#1")
+        self.assertEqual(res.mode, "core_fill")
+
+    def test_white_core_color_ring_detection(self):
+        crop = _make_outlined_glyph_crop(
+            fill_rgb=(255, 255, 255),
+            inner_rgb=hex_to_rgb("#6044EF"),
+            outer_rgb=(255, 255, 255),
+            bg_rgb=(40, 40, 50),
+        )
+        res = extract_subtitle_color(crop, DetBox(0, 0, 180, 64), self.cfg.palette)
+        self.assertEqual(res.mode, "white_core_ring")
+        self.assertNotEqual(res.hex_rgb, "#FFFFFF")
+
+    def test_confusable_and_new_palette_colors(self):
+        for hx, expected in [
+            ("#A83AC1", "紫色#正文#1"),
+            ("#BD5BB2", "粉色#正文#1"),
+            ("#0BC6BD", "多多光#正文#1"),
+            ("#359BED", "蓝色#正文#1"),
+            ("#FFFF70", "暖黄#正文#1"),
+            ("#F427B8", "洋红#正文#1"),
+        ]:
+            crop = _make_outlined_glyph_crop(hex_to_rgb(hx), (20, 20, 20), (255, 255, 255))
+            res = extract_subtitle_color(crop, DetBox(0, 0, 180, 64), self.cfg.palette)
+            self.assertEqual(res.matched_style, expected, f"Failed for {hx}: got {res}")
+
+    def test_unknown_guest_color_fallback(self):
+        crop = _make_outlined_glyph_crop((150, 111, 72), (20, 20, 20), (255, 255, 255))
+        res = extract_subtitle_color(crop, DetBox(0, 0, 180, 64), self.cfg.palette)
+        self.assertEqual(res.matched_style, "原文同色#正文#1")
+
+    def test_multiframe_color_rescues_noisy_frame(self):
+        clean = _make_outlined_glyph_crop(hex_to_rgb("#05C8C7"), (20, 20, 20), (255, 255, 255))
+        noisy = _make_outlined_glyph_crop((150, 160, 110), (20, 20, 20), (255, 255, 255))
+        res = extract_track_color_multiframe([clean, clean, clean, noisy], self.cfg.palette)
+        self.assertIsNotNone(res)
+        self.assertEqual(res.matched_style, "多多光#正文#1")
+
+    def test_per_video_color_stabilizer_keeps_distinct_speakers(self):
+        t_teal = [
+            Track(f"a{i}", "dialogue", i * 1000, i * 1000 + 800, (0.2, 0.6, 0.8, 0.66),
+                  speaker_style="多多光#正文#1", color_hex="#0BC6BD", obs_count=5)
+            for i in range(3)
+        ]
+        t_blue = Track("b1", "dialogue", 4000, 4400, (0.2, 0.6, 0.8, 0.66),
+                       speaker_style="蓝色#正文#1", color_hex="#2A9DF7", obs_count=2)
+        t_edge = Track("e1", "dialogue", 5000, 5200, (0.2, 0.6, 0.8, 0.66),
+                       speaker_style="原文同色#正文#1", color_hex="#14B8B0", obs_count=1)
+        stabilize_video_speaker_colors(t_teal + [t_blue, t_edge], self.cfg.palette)
+        self.assertEqual(t_blue.speaker_style, "蓝色#正文#1")
+        self.assertEqual(t_edge.speaker_style, "多多光#正文#1")
+
+    def test_dark_crimson_teacher_hue_rescue(self):
+        crop = _make_outlined_glyph_crop((159, 107, 115), (20, 20, 20), (255, 255, 255))
+        res = extract_subtitle_color(crop, DetBox(0, 0, 180, 64), self.cfg.palette)
+        self.assertEqual(res.matched_style, "红色#正文#1")
+
+
+class TestOcrRuntimeHelpers(unittest.TestCase):
+    def test_cpu_thread_cap_and_buckets(self):
+        t = resolve_cpu_threads(0)
+        self.assertGreaterEqual(t, 2)
+        self.assertLessEqual(t, 8)
+        self.assertEqual(pick_width_bucket(120), 160)
+        self.assertEqual(pick_width_bucket(290), 320)
+        self.assertEqual(pick_width_bucket(450), 480)
+        self.assertEqual(pick_width_bucket(600), 640)
+        self.assertEqual(pick_width_bucket(1100), 960)
+
+    def test_cache_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            c = OcrCache(Path(td) / "ocr.db")
+            self.assertIsNone(c.get("v1", "m1", "k1"))
+            c.put("v1", "m1", "k1", "テスト", 0.98)
+            self.assertEqual(c.get("v1", "m1", "k1"), ("テスト", 0.98))
+            self.assertIsNone(c.get("v1", "m2", "k1"))
+            c.close()
+
+
+class TestTrackClassifierAndEngines(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_profile("parako_vertical_jackblock")
+        self.bg = np.full((640, 360, 3), (80, 70, 90), dtype=np.uint8)
+
+    def test_rejects_polka_dot_explosion(self):
+        sibs = [DetBox(x * 30, y * 40, x * 30 + 18, y * 40 + 16) for x in range(6) for y in range(6)]
+        self.assertEqual(classify_box_kind(sibs[15], self.bg, self.cfg, sibs, 5.0), "decor")
+
+    def test_rejects_7col_calendar_digits(self):
+        sibs = [DetBox(20 + c * 46, 200 + r * 26, 42 + c * 46, 218 + r * 26) for r in range(5) for c in range(7)]
+        self.assertEqual(classify_box_kind(sibs[12], self.bg, self.cfg, sibs, 5.0), "decor")
+
+    def test_rejects_vertical_and_radial_digits(self):
+        vb = DetBox(100, 120, 140, 420)
+        self.assertEqual(classify_box_kind(vb, self.bg, self.cfg, [vb], 5.0), "decor")
+        rb = DetBox(120, 260, 155, 295, angle_deg=35.0)
+        self.assertEqual(classify_box_kind(rb, self.bg, self.cfg, [rb], 5.0), "decor")
+
+    def test_orange_banner_lower_middle_detected_as_title(self):
+        fr = self.bg.copy()
+        cv2.rectangle(fr, (30, 350), (330, 440), (0, 140, 255), -1)  # BGR orange
+        box = DetBox(55, 370, 305, 420)
+        self.assertEqual(classify_box_kind(box, fr, self.cfg, [box], 1.5), "title")
+
+    def test_micro_flash_042s_and_white_flash_bridge(self):
+        """Synthesize 24fps video: Teal (0-1.0s) -> SkyBlue (1.0-1.42s) -> Teal across 2 white flashes."""
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "synth.mp4"
+            w, h, fps = 360, 640, 24.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            teal_crop = _make_outlined_glyph_crop(hex_to_rgb("#05C8C7"), (20, 20, 20), (255, 255, 255), (60, 60, 60), (48, 220))
+            blue_crop = _make_outlined_glyph_crop(hex_to_rgb("#2A9DF7"), (20, 20, 20), (255, 255, 255), (60, 60, 60), (48, 120))
+
+            for fi in range(72):  # 3.0s
+                fr = np.full((h, w, 3), (60, 60, 60), dtype=np.uint8)
+                if fi in (51, 52):
+                    fr[:] = 255  # 2 pure white flash frames (hits sampled frame 52 at 6fps!)
+                elif fi < 24:
+                    fr[380:428, 70:290] = teal_crop
+                elif fi < 34:  # 10 frames = 0.417s micro-flash!
+                    fr[380:428, 120:240] = blue_crop
+                else:
+                    fr[380:428, 70:290] = teal_crop
+                vw.write(fr)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    # Locate bright white halo rect
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    return [("テスト", 0.99) for _ in crops]
+
+            tracks, tel = run_det_track(mp4, self.cfg, detector=FakeDet(), recognizer=FakeRec())
+            dlg = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlg), 3, f"Expected 3 split tracks (incl 0.42s), got {dlg}")
+            self.assertEqual([t.speaker_style for t in dlg], ["多多光#正文#1", "蓝色#正文#1", "多多光#正文#1"])
+            self.assertGreaterEqual(tel["flash_frames_skipped"], 1)
+
+            # Mode 1 zero-model legacy engine also returns valid blank tracks
+            leg = run_legacy_visual(mp4, self.cfg)
+            self.assertGreaterEqual(len(leg), 1)
+            self.assertTrue(all(t.jp_text == "" for t in leg))
+
+    def test_1frame_boundary_refinement_precision(self):
+        """Synthetic 24fps clip: subtitle appears at EXACT frame 7 (292ms) and disappears after frame 22 (end 958ms)."""
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "exact.mp4"
+            w, h, fps = 360, 640, 24.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            crop = _make_outlined_glyph_crop(hex_to_rgb("#05C8C7"), (20, 20, 20), (255, 255, 255), (60, 60, 60), (48, 220))
+            for fi in range(40):
+                fr = np.full((h, w, 3), (60, 60, 60), dtype=np.uint8)
+                if 7 <= fi <= 22:
+                    fr[380:428, 70:290] = crop
+                vw.write(fr)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    return [("テスト", 0.99) for _ in crops]
+
+            tracks, _ = run_det_track(mp4, self.cfg, detector=FakeDet(), recognizer=FakeRec())
+            dlg = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlg), 1)
+            self.assertLessEqual(abs(dlg[0].start_ms - round(7 * 1000 / fps)), 45)
+            self.assertLessEqual(abs(dlg[0].end_ms - round(23 * 1000 / fps)), 45)
+
+    def test_zero_gap_hard_cut_snap_and_multiline_merge(self):
+        # Zero-gap snap on hard cut
+        t1 = Track("t1", "dialogue", 0, 960, (0.2, 0.62, 0.8, 0.68), speaker_style="多多光#正文#1", color_hex="#05C8C7", jp_text="A")
+        t2 = Track("t2", "dialogue", 1000, 2000, (0.2, 0.62, 0.8, 0.68), speaker_style="黑井正义#正文#1", color_hex="#F97F58", jp_text="B")
+        snap_hard_cut_boundaries([t1, t2], snap_tol_ms=85)
+        self.assertEqual(t1.end_ms, t2.start_ms)
+
+        # Same-speaker 2-line merges, different-speaker 3-line stays split!
+        m1 = Track("m1", "dialogue", 300, 2300, (0.2, 0.62, 0.8, 0.68), speaker_style="紫色#正文#1", color_hex="#CA54F9", jp_text="この数字見た時の")
+        m2 = Track("m2", "dialogue", 300, 2300, (0.3, 0.685, 0.7, 0.745), speaker_style="紫色#正文#1", color_hex="#CA54F9", jp_text="バイブスは?")
+        s1 = Track("s1", "dialogue", 32900, 35300, (0.45, 0.62, 0.55, 0.66), speaker_style="粉色#正文#1", color_hex="#FB7EDD", jp_text="1")
+        s2 = Track("s2", "dialogue", 32900, 35300, (0.39, 0.66, 0.61, 0.70), speaker_style="紫色#正文#1", color_hex="#CA54F9", jp_text="666")
+        s3 = Track("s3", "dialogue", 32900, 35300, (0.29, 0.70, 0.71, 0.75), speaker_style="多多光#正文#1", color_hex="#05C8C7", jp_text="1億")
+        res = merge_multiline_tracks([m1, m2, s1, s2, s3])
+        self.assertEqual(len(res), 4)
+        merged_m = [t for t in res if "バイブス" in t.jp_text][0]
+        self.assertIn("\\N", merged_m.jp_text)
+
+        # Fragmented same-text stitch
+        f1 = Track("f1", "dialogue", 1000, 1200, (0.2, 0.62, 0.8, 0.68), speaker_style="多多光#正文#1", color_hex="#05C8C7", jp_text="好み知らないから", ocr_conf=0.9)
+        f2 = Track("f2", "dialogue", 1320, 2400, (0.2, 0.62, 0.8, 0.68), speaker_style="多多光#正文#1", color_hex="#05C8C7", jp_text="好み知らないから", ocr_conf=0.95)
+        stitched = merge_split_same_text_tracks([f1, f2], max_gap_ms=300)
+        self.assertEqual(len(stitched), 1)
+        self.assertEqual((stitched[0].start_ms, stitched[0].end_ms), (1000, 2400))
+
+
+class TestLayoutAssAndBridge(unittest.TestCase):
+    def test_vertical_flip_and_multi_speaker_stack(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 40000)
+        high_t = Track("t1", "dialogue", 0, 1000, (0.2, 0.42, 0.8, 0.49), jp_text="高い")
+        s1 = Track("t2", "dialogue", 3000, 4000, (0.3, 0.60, 0.7, 0.64), speaker_style="粉色#正文#1", jp_text="1")
+        s2 = Track("t3", "dialogue", 3000, 4000, (0.3, 0.65, 0.7, 0.69), speaker_style="紫色#正文#1", jp_text="666")
+        s3 = Track("t4", "dialogue", 3000, 4000, (0.2, 0.70, 0.8, 0.74), speaker_style="蓝色#正文#1", jp_text="1億")
+        layout_tracks([high_t, s1, s2, s3], meta, cfg)
+        self.assertEqual(high_t.placement, "below_jp")
+        self.assertTrue(all(s.placement == "above_jp" for s in (s1, s2, s3)))
+        self.assertLess(s1.pos_y, s2.pos_y)
+        self.assertLess(s2.pos_y, s3.pos_y)
+
+    def test_horizontal_top_avoid_and_idempotent_multiborder_and_bridge(self):
+        cfg = load_profile("parako_horizontal_jackblock", {"date_watermark": "2026年12月28日"})
+        meta = VideoMeta("h.mp4", 1920, 1080, 24.0, 500, 20000)
+        card = Track("c1", "card", 1000, 3000, (0.2, 0.70, 0.8, 0.90), jp_text="火葺武烈栖")
+        dlg = Track("d1", "dialogue", 1200, 2800, (0.2, 0.80, 0.8, 0.90), jp_text="テスト", cn_text="测试")
+        layout_tracks([card, dlg], meta, cfg)
+        self.assertEqual(dlg.placement, "top_avoid")
+        self.assertEqual(dlg.alignment, 8)
+
+        with tempfile.TemporaryDirectory() as td:
+            m = write_master_ass([card, dlg], meta, cfg, Path(td) / "out.master.ass")
+            f1 = embed_multiborder(m, cfg, Path(td) / "out1.final.ass")
+            f2 = embed_multiborder(f1, cfg, Path(td) / "out2.final.ass")
+            self.assertEqual(f1.read_bytes(), f2.read_bytes())
+            self.assertIn("原视频发布于2026年12月28日", m.read_text(encoding="utf-8-sig"))
+
+            jp = export_tracks_json([card, dlg], meta, cfg, Path(td) / "out.tracks.json")
+            m2, info, ts2 = load_tracks_json(jp)
+            self.assertEqual(m2.width, 1920)
+            self.assertEqual(info["profile"], "parako_horizontal_jackblock")
+            self.assertEqual(len(ts2), 2)
+            self.assertEqual(ts2[1].placement, "top_avoid")
+
+
+class TestUniversalAndTranslate(unittest.TestCase):
+    def test_resource_monitor_records_metrics(self):
+        from autosub.core.profiler import ResourceMonitor, measure_model_disk_mb
+        with ResourceMonitor(track_gpu=False, sample_interval_sec=0.02) as mon:
+            buf = bytearray(2 * 1024 * 1024)
+            _ = sum(buf[:1024])
+        s = mon.summary()
+        self.assertGreaterEqual(s["wall_sec"], 0.0)
+        self.assertGreater(s["peak_rss_mb"], 0.0)
+        self.assertEqual(s["peak_vram_mb"], 0.0)
+        self.assertEqual(measure_model_disk_mb([Path(__file__)]) >= 0.0, True)
+
+    def test_legacy_visual_zero_model_timing_and_color(self):
+        from autosub.timing.legacy_visual import run_legacy_visual_with_telemetry
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "zero_model.mp4"
+            w, h, fps = 360, 640, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(60):  # 2.5s
+                f = np.full((h, w, 3), (45, 40, 35), dtype=np.uint8)
+                # Teal 0..1.0s (0..23), SkyBlue 1.0..1.42s (24..33), Teal 1.42..2.5s (34..59)
+                col = (247, 157, 42) if 24 <= i < 34 else (199, 200, 5)
+                cv2.rectangle(f, (80, 400), (280, 444), (255, 255, 255), -1)
+                cv2.rectangle(f, (86, 406), (274, 438), (20, 20, 20), -1)
+                cv2.rectangle(f, (92, 412), (268, 432), col, -1)
+                vw.write(f)
+            vw.release()
+            tracks, tel = run_legacy_visual_with_telemetry(mp4, cfg)
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(tel["det_provider"], "opencv_zero_model")
+            self.assertEqual(tel["rec_provider"], "none")
+            self.assertGreaterEqual(len(dlgs), 3)
+            self.assertTrue(any(t.speaker_style == "蓝色#正文#1" for t in dlgs))
+            self.assertTrue(any(t.speaker_style == "多多光#正文#1" for t in dlgs))
+
+    def test_det_track_keyframe_skip_and_skip_rec(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = True
+        cfg.timing.keyframe_heartbeat = 4
+        cfg.timing.skip_rec = True
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "skip_test.mp4"
+            w, h, fps = 360, 640, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(132):  # 5.5s (goes past sec>3.5 skip activation!)
+                f = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+                # Static teal 0..4.5s (0..107), short blue flash 4.5..4.92s (108..117), teal 4.92..5.5s
+                col = (247, 157, 42) if 108 <= i < 118 else (199, 200, 5)
+                cv2.rectangle(f, (80, 400), (280, 444), (255, 255, 255), -1)
+                cv2.rectangle(f, (86, 406), (274, 438), (20, 20, 20), -1)
+                cv2.rectangle(f, (92, 412), (268, 432), col, -1)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            tracks, tel = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=None)
+            self.assertGreater(tel["det_frames_skipped"], 0)
+            self.assertEqual(tel["rec_provider"], "none")
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertTrue(any(t.speaker_style == "蓝色#正文#1" for t in dlgs))
+            self.assertTrue(all(t.jp_text == "" for t in dlgs))
+
+    def test_web_prompt_pack_export_and_parse_roundtrip(self):
+        from autosub.translate.prompt_pack import (
+            apply_web_translations,
+            export_web_prompt_pack,
+            parse_web_translation_reply,
+        )
+        cfg = load_profile("parako_vertical_jackblock")
+        tracks = [
+            Track("t_0001", "dialogue", 0, 1000, (0.2, 0.62, 0.8, 0.68), speaker_style="多多光#正文#1", jp_text="俺の色は"),
+            Track("t_0002", "dialogue", 1000, 2000, (0.2, 0.62, 0.8, 0.68), speaker_style="黑井正义#正文#1", jp_text="カレーの色だと"),
+            Track("t_0003", "dialogue", 2000, 3000, (0.2, 0.62, 0.8, 0.68), speaker_style="蓝色#正文#1", jp_text="ごめん"),
+        ]
+        prompt = export_web_prompt_pack(tracks, cfg)
+        self.assertIn("t_0001", prompt)
+        self.assertIn("カレーの色だと", prompt)
+
+        # Fenced JSON with 1 missing ID -> strict 1-to-1, never shifts!
+        reply_json = '好的：\n```json\n[{"id":"t_0001","cn":"我的颜色是","note":""},{"id":"t_0003","cn":"抱歉","note":"双关"}]\n```'
+        mapping, missing = parse_web_translation_reply(reply_json, tracks)
+        self.assertEqual(missing, ["t_0002"])
+        self.assertEqual(mapping["t_0001"][0], "我的颜色是")
+        self.assertEqual(mapping["t_0003"], ("抱歉", "双关"))
+
+        # Numbered-line fallback
+        reply_lines = "t_0001: 我的颜色是\n[t_0002] 是咖喱色吧\n- t_0003: 抱歉"
+        tracks2, stats = apply_web_translations(tracks, reply_lines)
+        self.assertEqual(stats["matched"], 3)
+        self.assertEqual(stats["missing_ids"], [])
+        self.assertEqual(tracks2[1].cn_text, "是咖喱色吧")
+        self.assertEqual(tracks2[1].translation_source, "web_prompt_pack")
+
+    def test_timing_pipeline_has_zero_llm_imports(self):
+        import ast
+        forbidden = {"openai", "google", "anthropic", "requests", "httpx", "aiohttp", "urllib", "litellm"}
+        root = Path(r"d:\AutoSubtitle\AutoSubtitle_New\autosub")
+        for sub in ("timing", "core"):
+            for pyf in (root / sub).rglob("*.py"):
+                tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            top = alias.name.split(".")[0]
+                            self.assertNotIn(top, forbidden, f"Forbidden import {alias.name} in {pyf}")
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        top = node.module.split(".")[0]
+                        self.assertNotIn(top, forbidden, f"Forbidden import {node.module} in {pyf}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,303 @@
+# -*- coding: utf-8 -*-
+"""Dual-mode subtitle color extractor (core-fill vs white-core-color-ring) with
+closed-halo hole isolation, multi-frame crop pooling, CIE Lab ΔE matching, and
+per-video speaker consistency stabilization.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Literal
+
+import cv2
+import numpy as np
+
+from autosub.config.schema import PaletteEntry
+from autosub.core.models import DetBox, Track
+
+
+@dataclass
+class ColorResult:
+    hex_rgb: str
+    rgb: tuple[int, int, int]
+    mode: Literal["core_fill", "white_core_ring", "uncolored"]
+    matched_style: str
+    delta_e: float
+    hue_deg: float
+    confidence: float
+
+
+def hex_to_rgb(h: str) -> tuple[int, int, int]:
+    s = h.strip().lstrip("#")
+    if len(s) != 6:
+        return (255, 255, 255)
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    r, g, b = [max(0, min(255, int(round(c)))) for c in rgb]
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def rgb_to_ass_bgr(hex_rgb: str) -> str:
+    r, g, b = hex_to_rgb(hex_rgb)
+    return f"&H00{b:02X}{g:02X}{r:02X}"
+
+
+def _rgb_to_lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    arr = np.array([[[rgb[2], rgb[1], rgb[0]]]], dtype=np.uint8)
+    lab = cv2.cvtColor(arr, cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
+    return (float(lab[0]) * 100.0 / 255.0, float(lab[1]) - 128.0, float(lab[2]) - 128.0)
+
+
+def _rgb_to_hsv_deg(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    arr = np.array([[[rgb[2], rgb[1], rgb[0]]]], dtype=np.uint8)
+    h, s, v = cv2.cvtColor(arr, cv2.COLOR_BGR2HSV)[0, 0]
+    return (float(h) * 2.0, float(s), float(v))
+
+
+def cie_delta_e(rgb1: tuple[int, int, int], rgb2: tuple[int, int, int]) -> float:
+    l1, a1, b1 = _rgb_to_lab(rgb1)
+    l2, a2, b2 = _rgb_to_lab(rgb2)
+    return math.sqrt((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2)
+
+
+def hue_diff_deg(h1: float, h2: float) -> float:
+    d = abs(h1 - h2) % 360.0
+    return min(d, 360.0 - d)
+
+
+def _match_palette(
+    rgb: tuple[int, int, int],
+    palette: list[PaletteEntry],
+    max_delta_e: float = 34.0,
+) -> tuple[str, float]:
+    if not palette:
+        return "原文同色#正文#1", 999.0
+    best_name = "原文同色#正文#1"
+    best_de = 999.0
+    for entry in palette:
+        de = cie_delta_e(rgb, hex_to_rgb(entry.hex_rgb))
+        if de < best_de:
+            best_de = de
+            best_name = entry.style_name
+    if best_de <= max_delta_e:
+        return best_name, round(best_de, 2)
+
+    # Secondary hue-angle rescue for dark/desaturated crimson teacher lines (e.g., #6C3A42 / #9F6B73 -> 红色#正文#1)
+    h_deg, sat, val = _rgb_to_hsv_deg(rgb)
+    if sat >= 68.0 and val >= 90.0 and (h_deg >= 340.0 or h_deg <= 3.0):
+        for entry in palette:
+            if "红色#" in entry.style_name:
+                return entry.style_name, round(best_de, 2)
+
+    return "原文同色#正文#1", round(best_de, 2)
+
+
+def _peak_median_rgb(bgr_pixels: np.ndarray, hsv_pixels: np.ndarray) -> tuple[tuple[int, int, int], float, float] | None:
+    if len(bgr_pixels) < 12:
+        return None
+    sats = hsv_pixels[:, 1]
+    strong = sats >= 115
+    if int(strong.sum()) >= max(16, int(len(bgr_pixels) * 0.14)):
+        bgr_pixels = bgr_pixels[strong]
+        hsv_pixels = hsv_pixels[strong]
+
+    hues = hsv_pixels[:, 0].astype(np.float32)  # 0..179
+    hist, _ = np.histogram(hues, bins=36, range=(0, 180))
+    peak_bin = int(np.argmax(hist))
+    peak_h = peak_bin * 5.0 + 2.5
+    dh = np.abs(hues - peak_h)
+    dh = np.minimum(dh, 180.0 - dh)
+    in_peak = dh <= 10.0
+    count = int(in_peak.sum())
+    if count < 10:
+        return None
+    purity = count / float(len(bgr_pixels))
+    if purity < 0.34:
+        return None
+    sel_bgr = bgr_pixels[in_peak]
+    sel_hsv = hsv_pixels[in_peak]
+    mb, mg, mr = [int(round(float(x))) for x in np.median(sel_bgr, axis=0)]
+    med_h = float(np.median(sel_hsv[:, 0])) * 2.0
+    sat_factor = min(1.0, float(np.median(sel_hsv[:, 1])) / 180.0)
+    return (mr, mg, mb), med_h, purity * (0.6 + 0.4 * sat_factor)
+
+
+def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool] | None:
+    """Return (bgr_pixels, hsv_pixels, is_white_core) from closed white-halo glyph interior."""
+    if crop is None or crop.size == 0 or crop.shape[0] < 6 or crop.shape[1] < 8:
+        return None
+    ch, cw = crop.shape[:2]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    white_mask = (hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 208)
+    dark_mask = hsv[:, :, 2] < 76
+    chroma_mask = (hsv[:, :, 1] >= 62) & (hsv[:, :, 2] >= 78)
+
+    # Close tiny 2-3px gaps in thin white outer halos before filling contour holes
+    w_u8 = white_mask.astype(np.uint8) * 255
+    w_closed = cv2.morphologyEx(w_u8, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
+    contours_w, _ = cv2.findContours(w_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    halo_interior = np.zeros((ch, cw), dtype=np.uint8)
+    if contours_w:
+        cv2.drawContours(halo_interior, contours_w, -1, 1, thickness=-1)
+
+    halo_union = (white_mask | dark_mask).astype(np.uint8)
+    near_halo = (cv2.dilate(halo_union, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0)
+
+    interior_chroma = chroma_mask & (halo_interior > 0)
+    if int(interior_chroma.sum()) < 20:
+        interior_chroma = chroma_mask & near_halo
+    if int(interior_chroma.sum()) < 16:
+        interior_chroma = chroma_mask.copy()
+
+    border_chroma = np.concatenate([chroma_mask[0, :], chroma_mask[-1, :], chroma_mask[:, 0], chroma_mask[:, -1]])
+    if float(border_chroma.mean()) > 0.65 and int((chroma_mask & (halo_interior > 0)).sum()) < 20:
+        ey = max(2, int(ch * 0.16))
+        ex = max(2, int(cw * 0.08))
+        if ch - 2 * ey >= 4 and cw - 2 * ex >= 6:
+            cropped_c = np.zeros_like(chroma_mask)
+            cropped_c[ey:ch - ey, ex:cw - ex] = interior_chroma[ey:ch - ey, ex:cw - ex]
+            if int(cropped_c.sum()) >= 14:
+                interior_chroma = cropped_c
+
+    if int(interior_chroma.sum()) < 12:
+        return None
+
+    chroma_u8 = interior_chroma.astype(np.uint8)
+    dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    chroma_ring = cv2.dilate(chroma_u8, dil_k) & (~chroma_u8)
+    ring_white = float(white_mask[chroma_ring > 0].mean()) if (chroma_ring > 0).any() else 0.0
+    white_touch_chroma = ((cv2.dilate(chroma_u8, dil_k) > 0) & white_mask)
+    dark_touch_chroma = ((cv2.dilate(chroma_u8, dil_k) > 0) & dark_mask)
+    inner_y1 = max(0, int(ch * 0.22))
+    inner_y2 = min(ch, max(inner_y1 + 2, int(ch * 0.78)))
+    inner_white_ratio = float(white_mask[inner_y1:inner_y2, :].mean())
+    is_white_core = (
+        inner_white_ratio >= 0.08
+        and ring_white >= 0.35
+        and int(white_touch_chroma.sum()) > max(10, int(dark_touch_chroma.sum()) * 3)
+    )
+
+    eroded = cv2.erode(chroma_u8, np.ones((2, 2), dtype=np.uint8))
+    use_mask = (eroded > 0) if int(eroded.sum()) >= 18 else (chroma_u8 > 0)
+    return crop[use_mask], hsv[use_mask], is_white_core
+
+
+def extract_subtitle_color(
+    bgr: np.ndarray,
+    box: DetBox,
+    palette: list[PaletteEntry],
+    prev_hex: str | None = None,
+    max_delta_e: float = 34.0,
+) -> ColorResult:
+    """Extract speaker fill or ring color inside box, ignoring dark inner & white outer halos."""
+    h, w = bgr.shape[:2]
+    bw, bh = box.bw, box.bh
+    if bw < 14 or bh < 8:
+        return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
+    pad_x = max(1, int(round(bw * 0.04)))
+    pad_y = max(1, int(round(bh * 0.08)))
+    x1 = max(0, int(round(box.x1)) + pad_x)
+    x2 = min(w, int(round(box.x2)) - pad_x)
+    y1 = max(0, int(round(box.y1)) + pad_y)
+    y2 = min(h, int(round(box.y2)) - pad_y)
+    if x2 - x1 < 8 or y2 - y1 < 5:
+        return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
+
+    ext = _extract_interior_pixels(bgr[y1:y2, x1:x2])
+    if ext is None:
+        return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
+    bgr_px, hsv_px, is_white_core = ext
+    picked = _peak_median_rgb(bgr_px, hsv_px)
+    if picked is None:
+        return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
+    rgb, med_h, purity = picked
+    if prev_hex:
+        prgb = hex_to_rgb(prev_hex)
+        if cie_delta_e(rgb, prgb) < 8.0:
+            rgb = tuple(int(round(0.65 * rgb[i] + 0.35 * prgb[i])) for i in range(3))  # type: ignore[assignment]
+    hex_c = rgb_to_hex(rgb)
+    style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e)
+    mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if is_white_core else "core_fill"
+    return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
+
+
+def extract_track_color_multiframe(
+    crops: list[np.ndarray],
+    palette: list[PaletteEntry],
+    max_delta_e: float = 34.0,
+) -> ColorResult | None:
+    """Pool clean closed-halo interior pixels across up to 5 sharp crops from the same track.
+
+    Immune to single-frame motion blur or transient colored background bleed!
+    """
+    bgr_parts = []
+    hsv_parts = []
+    white_core_votes = 0
+    valid_n = 0
+    for c in crops:
+        ext = _extract_interior_pixels(c)
+        if ext is None:
+            continue
+        bp, hp, is_wc = ext
+        # Cap each frame's contribution so one huge crop doesn't drown 4 clean ones
+        if len(bp) > 1200:
+            step = max(1, len(bp) // 1200)
+            bp = bp[::step]
+            hp = hp[::step]
+        bgr_parts.append(bp)
+        hsv_parts.append(hp)
+        if is_wc:
+            white_core_votes += 1
+        valid_n += 1
+    if not bgr_parts:
+        return None
+    all_bgr = np.concatenate(bgr_parts, axis=0)
+    all_hsv = np.concatenate(hsv_parts, axis=0)
+    picked = _peak_median_rgb(all_bgr, all_hsv)
+    if picked is None:
+        return None
+    rgb, med_h, purity = picked
+    hex_c = rgb_to_hex(rgb)
+    style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e)
+    mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if (white_core_votes * 2 > valid_n) else "core_fill"
+    return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
+
+
+def stabilize_video_speaker_colors(
+    tracks: list[Track],
+    palette: list[PaletteEntry],
+    snap_delta_e: float = 14.0,
+) -> list[Track]:
+    """Within one video, stabilize borderline tracks falling within ΔE < snap_delta_e
+    of an established high-frequency speaker cluster (prevents single-frame flicker).
+    """
+    counts: dict[str, list[tuple[int, int, int]]] = {}
+    for t in tracks:
+        if t.kind in ("dialogue", "card") and t.speaker_style != "原文同色#正文#1" and t.obs_count >= 3:
+            counts.setdefault(t.speaker_style, []).append(hex_to_rgb(t.color_hex))
+    anchors: dict[str, tuple[int, int, int]] = {}
+    for style, rgbs in counts.items():
+        if len(rgbs) >= 2:
+            arr = np.array(rgbs, dtype=np.float32)
+            anchors[style] = tuple(int(round(float(x))) for x in np.median(arr, axis=0))  # type: ignore[assignment]
+    if not anchors:
+        return tracks
+
+    for t in tracks:
+        if t.kind not in ("dialogue", "card") or t.color_mode == "uncolored":
+            continue
+        if t.speaker_style != "原文同色#正文#1" and t.obs_count >= 3:
+            continue
+        trgb = hex_to_rgb(t.color_hex)
+        best_s, best_de = None, 999.0
+        for style, argb in anchors.items():
+            de = cie_delta_e(trgb, argb)
+            if de < best_de:
+                best_de = de
+                best_s = style
+        if best_s is not None and best_de <= snap_delta_e:
+            t.speaker_style = best_s
+            t.color_hex = rgb_to_hex(anchors[best_s])
+    return tracks

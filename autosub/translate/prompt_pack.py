@@ -1,0 +1,154 @@
+# -*- coding: utf-8 -*-
+"""Zero-Ultra, Zero-API-Key translation bridge for any free web chat AI
+(DeepSeek / Doubao / Kimi / Gemini / ChatGPT web).
+
+Workflow for ordinary users:
+1. Export a clean copy-paste prompt pack (.txt) from timed Track list.
+2. Paste into any free web chat AI in the browser (1 turn translates the whole short video!).
+3. Paste the AI's reply back -> strict 1-to-1 ID matching injects `cn_text` & `note` into tracks
+   without shifting lines or touching timings/colors.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from autosub.config.schema import ProjectConfig
+from autosub.core.models import Track
+
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_LINE_ID_RE = re.compile(r"^\s*(?:[-*•]\s*)?(?:\[(t_\d{3,6})\]|(t_\d{3,6}))\s*(?:[:：\-—]\s*|\s+)(.+?)\s*$", re.MULTILINE)
+
+
+def _translatable_tracks(tracks: list[Track]) -> list[Track]:
+    return [
+        t for t in tracks
+        if t.kind in ("dialogue", "title", "card", "note") and (t.jp_text or "").strip()
+    ]
+
+
+def export_web_prompt_pack(
+    tracks: list[Track],
+    cfg: ProjectConfig,
+    out_path: str | Path | None = None,
+) -> str:
+    """Build a ready-to-paste translation prompt for ANY free web chat AI."""
+    items = [
+        {
+            "id": t.id,
+            "kind": t.kind,
+            "speaker": t.speaker_style.split("#")[0] if t.speaker_style else "",
+            "jp": t.jp_text.replace("\\N", " / ").strip(),
+        }
+        for t in _translatable_tracks(tracks)
+    ]
+    rules = (
+        f"你是《超能力高校》（{cfg.display_name}）的资深中文字幕组翻译。\n"
+        "请把下面 JSON 里的日文字幕翻译成自然、地道、好笑的二次元短剧口语中文：\n"
+        "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行或改变顺序。\n"
+        "2. 句尾不要加句号 `。`；感叹号、问号、省略号保留。\n"
+        "3. 竖屏单行尽量 4–9 个汉字；需要换行时用 `\\N`（不要用空格代替标点）。\n"
+        "4. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留角色名/能力名格式。\n"
+        "5. 遇到明显的日文 OCR 小错字（如人名「富極」应为「富樫」）请在心里结合上下文修正后翻译。\n"
+        "6. 如果某句有谐音双关/冷梗，可在 `note` 字段写一句极简译注候选；否则 `note` 留空字符串 `\"\"`。\n"
+        "7. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
+        "```json\n"
+        "[{\"id\": \"t_0001\", \"cn\": \"示例译文\", \"note\": \"\"}]\n"
+        "```\n\n"
+        "待翻译字幕 JSON：\n"
+        "```json\n"
+        f"{json.dumps(items, ensure_ascii=False, indent=2)}\n"
+        "```\n"
+    )
+    if out_path is not None:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(rules, encoding="utf-8")
+    return rules
+
+
+def _extract_json_array(text: str) -> list[dict] | None:
+    # 1) Prefer fenced ```json ... ``` blocks
+    for m in _FENCED_JSON_RE.finditer(text):
+        cand = m.group(1).strip()
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, list):
+                return obj
+        except Exception:
+            continue
+    # 2) Fallback: outermost [ ... ] raw JSON array
+    start = text.find("[")
+    end = text.rfind("]")
+    if start != -1 and end > start:
+        cand = text[start:end + 1]
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, list):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def parse_web_translation_reply(
+    reply_text: str,
+    tracks: list[Track],
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Parse AI web reply strictly by track `id`.
+
+    Supports:
+    - Fenced ```json [...] ``` array
+    - Raw JSON array `[{\"id\": ..., \"cn\": ..., \"note\": ...}]`
+    - Fallback numbered lines: `[t_0001] 译文` or `t_0001: 译文`
+
+    Returns (mapping: {id: (cn_text, note)}, missing_ids).
+    """
+    valid_ids = {t.id for t in _translatable_tracks(tracks)}
+    mapping: dict[str, tuple[str, str]] = {}
+
+    arr = _extract_json_array(reply_text or "")
+    if arr is not None:
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id", "")).strip()
+            if tid not in valid_ids:
+                continue
+            cn = str(item.get("cn", "")).strip()
+            note = str(item.get("note", "") or "").strip()
+            if cn:
+                mapping[tid] = (cn, note)
+    else:
+        for m in _LINE_ID_RE.finditer(reply_text or ""):
+            tid = (m.group(1) or m.group(2) or "").strip()
+            cn = m.group(3).strip()
+            if tid in valid_ids and cn:
+                mapping[tid] = (cn, "")
+
+    missing = [t.id for t in _translatable_tracks(tracks) if t.id not in mapping]
+    return mapping, missing
+
+
+def apply_web_translations(
+    tracks: list[Track],
+    reply_text: str,
+) -> tuple[list[Track], dict]:
+    """Inject web AI translations strictly by `id` into tracks."""
+    mapping, missing = parse_web_translation_reply(reply_text, tracks)
+    translatable = _translatable_tracks(tracks)
+    matched = 0
+    for t in tracks:
+        if t.id in mapping:
+            cn, note = mapping[t.id]
+            t.cn_text = cn
+            if note:
+                t.note = note
+            t.translation_source = "web_prompt_pack"
+            matched += 1
+    return tracks, {
+        "matched": matched,
+        "total_translatable": len(translatable),
+        "missing_ids": missing,
+    }
