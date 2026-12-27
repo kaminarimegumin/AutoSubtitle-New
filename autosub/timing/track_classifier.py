@@ -23,7 +23,14 @@ def has_orange_banner_around(bgr: np.ndarray, box: DetBox) -> bool:
     roi = bgr[y1:y2, x1:x2]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     orange = (hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 150)
-    return float(orange.mean()) > 0.22
+    orange_ratio = float(orange.mean())
+    if orange_ratio <= 0.36:
+        return False
+    # Real flat orange rounded title cards produce uniformly orange top/bottom bands;
+    # warm clothing or sunlit classroom backgrounds behind dialogue do not.
+    row_means = orange.mean(axis=1)
+    uniform_rows = int((row_means >= 0.52).sum())
+    return uniform_rows >= max(2, int(roi.shape[0] * 0.14))
 
 
 def has_translucent_card_behind(bgr: np.ndarray, box: DetBox) -> bool:

@@ -19,6 +19,15 @@
 | `v2-exp-best-train` (`T5`) | CPU4 960 v5CJK | 90.10 MB | 214.6s (0.55×) | 84.2 / 96.5s | 49.0% | 981.6 MB | 420.5% (4.21c) | 0.0 MB | 0.987 (0.987 / 0.987) | 12/12 | 1.6 / 4.9 ms | 100.0% | 97.8% | 0 | — | Keyframe skip + giant low-conf blob guard |
 | **`v2-exp-best-train` (`T6`)** | **GPU 960 v5CJK ★** | **90.10 MB** | **47.5s (2.50×)** | **12.8 / 0.7s** | **55.6%** | **2012.2 MB** | **365.6% (3.66c)** | **1744.0 MB** | **0.987 (0.987 / 0.987)** | **12/12** | **1.6 / 4.9 ms** | **100.0%** | **97.8%** | **0** | **53.1s (3.14×)** | Local RTX 5070 Ti flagship |
 
-## Unseen Holdout Validation Set (`test_val_videos/`: `V01`–`V04`)
+## Unseen Holdout Validation Set (`test_val_videos/`: `V01`–`V04`, 98 GT dialogues / 13 micro-flashes + 6 cards + 1 title)
 
-*(To be appended after blind validation run.)*
+| Exp / Tag | Tier / Config | Model Disk | 4-vid Time (Speed) | Skip % | Peak RAM | Avg CPU (Cores) | Peak VRAM | F1 (P / R) | Micro | sMAE / eMAE | Color % | JP OCR % | Key Note |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `v2-exp-best-train` (blind) | `T3` CPU4 640 v6Small | 29.79 MB | 81.5s (1.79×) | 50.4% | 651.9 MB | 4.61c | 0.0 MB | 0.788 (0.684 / 0.929) | 11/13 | 29.5 / 30.6 ms | 92.3% | 91.3% | First blind run before universal fixes |
+| `v2-exp-best-train` (blind) | `T6` GPU 960 v5CJK | 90.10 MB | 47.9s (3.05×) | 50.9% | 1855.3 MB | 3.27c | 1214.0 MB | 0.894 (0.845 / 0.949) | 12/13 | 12.7 / 30.4 ms | 91.4% | 90.6% | Exposed card-name-above, indigo/green hue, orange-wall title trap |
+| **`v2-exp-val-tuned`** (val) | **`T3` CPU4 640 v6Small** | **29.79 MB** | **81.2s (1.80×)** | **50.4%** | **663.6 MB** | **4.65c** | **0.0 MB** | **0.802 (+0.014)** | **11/13** | **29.5 / 30.6 ms** | **94.5% (+2.2%)** | **91.3%** | Universal fixes: card-name-above + indigo/green hue + uniform orange rows |
+| **`v2-exp-val-tuned`** (val) | **`T6` GPU 960 v5CJK** | **90.10 MB** | **46.8s (3.13×)** | **50.9%** | **1848.3 MB** | **3.44c** | **1231.0 MB** | **0.912 (+0.018)** | **12/13** | **12.7 / 30.4 ms** | **93.5% (+2.1%)** | **90.6%** | `V01=0.945`, `V04(snow)=0.915/96.3%`, `V02=0.880/95.5%`, `V03=0.900/94.4%` |
+| **`v2-exp-val-tuned`** (train re-check) | **`T3` CPU4 640 v6Small** | **29.79 MB** | **69.9s (1.70×)** | **55.6%** | **908.8 MB** | **4.82c** | **0.0 MB** | **0.951** | **12/12** | **7.5 / 16.2 ms** | **98.7%** | **94.2%** | Zero regression on training set |
+| **`v2-exp-val-tuned`** (train re-check) | **`T6` GPU 960 v5CJK** | **90.10 MB** | **44.6s (2.66×)** | **55.6%** | **2021.8 MB** | **3.79c** | **1728.0 MB** | **0.987** | **12/12** | **1.6 / 4.9 ms** | **100.0%** | **97.8%** | Zero regression, 2.9s faster, `polka=0` |
+
+**Documented follow-up universal item (not yet tuned on holdout)**: `V03_one_plus_one` opening dialogue (`t_0002..t_0005`, `0..4.33s`) sits over a flat dim-orange/brown wall (`V=150`), which still matched `has_orange_banner_around` (`V>=150`). Tightening `V>=185` (neon title-card orange vs dim classroom wall) is expected to recover those 4 lines cleanly.

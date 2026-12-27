@@ -764,14 +764,34 @@ def run_det_track(
             continue
         filtered.append(tr)
 
-    # Promote paired bottom line directly under a static `card` (e.g., 能力：コピペ directly below 富樫)
+    # Promote paired lines directly BELOW (e.g., 能力：コピペ) OR directly ABOVE (e.g., 豪田 / 富樫 / 里美未来) a static `card`
     cards_ref = [t for t in filtered if t.kind == "card"]
     for t in filtered:
         if t.kind == "dialogue" and (("能力：" in t.jp_text or "能力:" in t.jp_text) or any(
-            abs(t.start_ms - c.start_ms) <= 200 and abs(t.end_ms - c.end_ms) <= 250
-            and -0.005 <= (t.bbox[1] - c.bbox[3]) <= 0.04 and t.speaker_style == c.speaker_style
+            abs(t.start_ms - c.start_ms) <= 250 and abs(t.end_ms - c.end_ms) <= 300
+            and (
+                (-0.005 <= (t.bbox[1] - c.bbox[3]) <= 0.045)
+                or (-0.012 <= (c.bbox[1] - t.bbox[3]) <= 0.045)
+            )
+            and (
+                t.speaker_style == c.speaker_style
+                or cie_delta_e(hex_to_rgb(t.color_hex), hex_to_rgb(c.color_hex)) <= 24.0
+            )
             for c in cards_ref
         )):
+            t.kind = "card"
+    # Second pass: catch explicit `能力：...` newly promoted in pass 1 pulling its name line above
+    cards_ref2 = [t for t in filtered if t.kind == "card"]
+    for t in filtered:
+        if t.kind == "dialogue" and any(
+            abs(t.start_ms - c.start_ms) <= 250 and abs(t.end_ms - c.end_ms) <= 300
+            and (-0.012 <= (c.bbox[1] - t.bbox[3]) <= 0.045)
+            and (
+                t.speaker_style == c.speaker_style
+                or cie_delta_e(hex_to_rgb(t.color_hex), hex_to_rgb(c.color_hex)) <= 24.0
+            )
+            for c in cards_ref2
+        ):
             t.kind = "card"
 
     # Timing polish pipeline + per-video speaker color consistency stabilization

@@ -494,6 +494,27 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertEqual(tracks2[1].cn_text, "是咖喱色吧")
         self.assertEqual(tracks2[1].translation_source, "web_prompt_pack")
 
+    def test_compressed_indigo_and_green_hue_rescue(self):
+        from autosub.core.color import _match_palette
+        cfg = load_profile("parako_vertical_jackblock")
+        s_blue, _ = _match_palette((0x54, 0x5F, 0xB0), cfg.palette, max_delta_e=cfg.max_color_delta_e)
+        s_green, _ = _match_palette((0x67, 0xBC, 0x63), cfg.palette, max_delta_e=cfg.max_color_delta_e)
+        self.assertEqual(s_blue, "深蓝#正文#1")
+        self.assertEqual(s_green, "绿色#正文#1")
+
+    def test_patchy_orange_background_not_title(self):
+        # Dialogue sitting over partial warm orange patch (<36% uniform) must stay dialogue, not title
+        bgr = np.full((1920, 1080, 3), (60, 70, 80), dtype=np.uint8)
+        # Small orange sleeve blob on right side only
+        cv2.rectangle(bgr, (560, 1200), (760, 1380), (40, 140, 240), -1)
+        # Add white-halo text box spanning center
+        cv2.rectangle(bgr, (280, 1240), (800, 1340), (255, 255, 255), -1)
+        cv2.rectangle(bgr, (290, 1250), (790, 1330), (20, 20, 20), -1)
+        cv2.rectangle(bgr, (300, 1260), (780, 1320), (5, 200, 199), -1)
+        box = DetBox(280, 1240, 800, 1340, score=0.95)
+        cfg = load_profile("parako_vertical_jackblock")
+        self.assertEqual(classify_box_kind(box, bgr, cfg, [box], sec=1.5), "dialogue")
+
     def test_timing_pipeline_has_zero_llm_imports(self):
         import ast
         forbidden = {"openai", "google", "anthropic", "requests", "httpx", "aiohttp", "urllib", "litellm"}

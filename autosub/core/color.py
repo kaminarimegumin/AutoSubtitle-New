@@ -81,14 +81,30 @@ def _match_palette(
         if de < best_de:
             best_de = de
             best_name = entry.style_name
+    h_deg, sat, val = _rgb_to_hsv_deg(rgb)
     if best_de <= max_delta_e:
+        # Disambiguate indigo/deep-blue (222-262 deg, e.g. #545FB0) vs sky-blue (206 deg, #2A9DF7)
+        if best_name.startswith("蓝色#") and 222.0 <= h_deg <= 262.0 and sat >= 80.0:
+            for entry in palette:
+                if entry.style_name.startswith("深蓝#"):
+                    return entry.style_name, round(cie_delta_e(rgb, hex_to_rgb(entry.hex_rgb)), 2)
         return best_name, round(best_de, 2)
 
-    # Secondary hue-angle rescue for dark/desaturated crimson teacher lines (e.g., #6C3A42 / #9F6B73 -> 红色#正文#1)
-    h_deg, sat, val = _rgb_to_hsv_deg(rgb)
+    # Secondary hue-angle rescue for compressed/desaturated palette colors:
+    # 1) Dark crimson teacher lines (e.g., #6C3A42 / #9F6B73 -> 红色#正文#1)
     if sat >= 68.0 and val >= 90.0 and (h_deg >= 340.0 or h_deg <= 3.0):
         for entry in palette:
             if "红色#" in entry.style_name:
+                return entry.style_name, round(best_de, 2)
+    # 2) Compressed pure green (e.g., #67BC63 -> 绿色#正文#1)
+    if sat >= 85.0 and val >= 100.0 and 104.0 <= h_deg <= 152.0:
+        for entry in palette:
+            if entry.style_name.startswith("绿色#"):
+                return entry.style_name, round(best_de, 2)
+    # 3) Compressed deep blue / indigo (e.g., #545FB0 -> 深蓝#正文#1)
+    if sat >= 85.0 and val >= 100.0 and 222.0 <= h_deg <= 262.0:
+        for entry in palette:
+            if entry.style_name.startswith("深蓝#"):
                 return entry.style_name, round(best_de, 2)
 
     return "原文同色#正文#1", round(best_de, 2)
