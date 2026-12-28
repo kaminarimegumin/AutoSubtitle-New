@@ -108,3 +108,19 @@ Triggered by live unseen Short `HDD7yvq8sfk` (《全力回避 Flag 酱》, 47.25
     - Garbage collapsed **`21 → 1`** (`0` `●` dots, `0` red-ink `100/U100/Wiee/三/111`, only 1 tiny 0.4s `note` `'北北'`).
     - Free Gemini `...8LVA` (`gemini-3.5-flash-lite` HTTP 200): **`57/57`**, `missing_ids=[]`, `9.92s`, ¥0 cost.
     - Visual inspection (`Flag-chan Fixed Visual Verifier`, 8 burned frames `1.2s–45.2s`): **8/8 PASS**.
+
+## Universal Base Inheritance (`_universal_base`), `flag_chan_vertical` Profile, & Round-0 Multi-Genre Baseline (`v2-exp-universal-base-flag-profile`)
+
+- **Single Universal Base + Recursive `extends` Inheritance (`autosub/config/profiles/_universal_base.json`, `profiles.py`)**: All 6 public profiles (`generic_vertical_auto`, `generic_horizontal_auto`, `generic_horizontal_white`, `parako_vertical_jackblock`, `parako_horizontal_jackblock`, `flag_chan_vertical`) now inherit from `_universal_base.json` (excluded from `list_profiles()`), specifying only genuine overrides so future multi-genre corpus tuning improves every derived profile at once.
+- **Universal Top-Edge & Trim Polish**: Added `ClassifierConfig.enable_top_notes` and tightened fallback `note` geometry (`y1_norm>=0.02`, `0.032<=hn<=0.095`, not top-right `yc<0.16 & xc>=0.50`) — killed the remaining `17.9s '北北'` hair blob universally even in pure `auto` mode! Updated `_tight_trim_crop` to trim vertically only (preserves left/right edge characters during low-conf recheck).
+- **Dedicated `flag_chan_vertical.json`**: Inherits `_universal_base`, enables `require_white_halo=true`, `require_dark_outline=true`, `enable_top_notes=false`, `dialogue_y_range=[0.43, 0.81]`, `direct_sample`, and friendly speaker style labels (`女同学#正文#1`, `老师#正文#1`, `失恋Flag#正文#1`, `死亡Flag#正文#1`, `恋爱Flag#正文#1`) + glossary.
+- **Zero-LLM Multi-Genre Benchmark Harness (`autosub/eval/universal_bench.py`)**: Reuses 1 Det+Rec pair inside `ResourceMonitor`, supports `"auto"` and named profiles, aggregates per-genre speed/RAM/VRAM/dialogue/note/speaker/low-conf scorecards (AST-audited for 0 LLM imports & 0 series hardcoding).
+- **Verification (`GPTSoVits312`, RTX 5070 Ti CUDA)**:
+  - **Unit tests**: **59/59 PASS** (`4.501s`, AST audits extended to `eval/`).
+  - **Flag-chan `HDD7yvq8sfk.mp4` (`flag_chan_vertical`)**: **`56` dialogues, `0` notes, `0` titles, `0` cards, `0` garbage**, **3 named speakers**: `女同学#正文#1` `#F9DAA0` (24), `老师#正文#1` `#B9DDC4` (18), `失恋Flag#正文#1` `#88F4FB` (14); `26.47s (1.79×)` standalone / `21.16s (2.23×)` warm; free Gemini `...8LVA` (`gemini-3.5-flash-lite`) `56/56` in `4.85s` API (`14.26s` total, ¥0). Visual inspection (`1.9s, 17.9s, 22.8s, 45.2s`): **4/4 PASS** (note: `1.9s` OCR still reads `点！` because Det box itself clips the leading `0`).
+  - **Round-0 Multi-Genre Baseline (`universal_round0_scorecard.json`, 9 runs, `223.05s`)**:
+    - `parako_vertical` (5v): `2.24×`, `151` dialogues, `1` note, `4` low-conf (`01` 28 dlg, `02` 35 dlg / 3 spk, `04` 16 dlg / 6 card, `TP9` 37 dlg / 5 spk, `v0j` 35 dlg / 6 card)
+    - `clutter_trap` (`06_polka_beat`): `1.39×`, `15` dialogues, `0` notes, `0` polka clutter
+    - `manga_auto` (`HDD7yvq8sfk`, pure `auto`!): **`2.26×`**, **`56` dialogues, `0` notes, `3` speakers, `1` low-conf** (matches named profile!)
+    - `flag_chan_profile` (`HDD7yvq8sfk`): **`2.23×`**, **`56` dialogues, `0` notes, `3` named speakers, `1` low-conf**
+    - `horiz_auto` (`11_fire_horiz`, 166.4s): **`2.98×`**, **`107` dialogues, `0` notes, `8` speakers, `3` low-conf**

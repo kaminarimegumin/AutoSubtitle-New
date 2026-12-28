@@ -357,7 +357,8 @@ def _crop_luma_contrast(crop: np.ndarray) -> float:
 def _tight_trim_crop(crop: np.ndarray, px: int = 3) -> np.ndarray | None:
     if crop is None or crop.size == 0 or crop.shape[0] < 22 or crop.shape[1] < 28:
         return None
-    return crop[px:-px, px:-px]
+    # Trim vertically only so narrow leftmost/rightmost glyphs (e.g. '0' in '0点！') are never clipped!
+    return crop[px:-px, :]
 
 
 def _vote_ocr_candidates(preds: list[tuple[str, float]]) -> tuple[str, float]:

@@ -54,6 +54,7 @@ class ClassifierConfig:
     """Series-configurable box classification switches (zero hardcoded show tropes in core)."""
     require_white_halo: bool = True
     require_dark_outline: bool = False
+    enable_top_notes: bool = True
     enable_orange_title_banner: bool = False
     orange_banner_min_v: int = 185
     enable_category_pill_rule: bool = False

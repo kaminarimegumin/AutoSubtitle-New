@@ -524,7 +524,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
         import ast
         forbidden = {"openai", "google", "anthropic", "requests", "httpx", "aiohttp", "urllib", "litellm"}
         root = Path(r"d:\AutoSubtitle\AutoSubtitle_New\autosub")
-        for sub in ("timing", "core", "config"):
+        for sub in ("timing", "core", "config", "eval"):
             for pyf in (root / sub).rglob("*.py"):
                 tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf))
                 for node in ast.walk(tree):
@@ -539,7 +539,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
     def test_core_has_zero_series_hardcoding(self):
         forbidden_tokens = ["能力：", "能力:", "超能力高校", "富樫", "富極", "深蓝#", "绿色#", "红色#"]
         root = Path(r"d:\AutoSubtitle\AutoSubtitle_New\autosub")
-        for sub in ("core", "timing", "translate", "config"):
+        for sub in ("core", "timing", "translate", "config", "eval"):
             for pyf in (root / sub).rglob("*.py"):
                 txt = pyf.read_text(encoding="utf-8")
                 for tok in forbidden_tokens:
@@ -1202,6 +1202,43 @@ class TestUniversalAndTranslate(unittest.TestCase):
             self.assertTrue(cfg2.classifier.require_dark_outline)
             self.assertEqual(cfg2.color_policy, "direct_sample")
             self.assertEqual(cfg2.dialogue_y_range, cfg.dialogue_y_range)
+
+    def test_universal_base_inheritance_and_flag_chan_profile(self):
+        profs = list_profiles()
+        self.assertNotIn("_universal_base", profs)
+        self.assertIn("flag_chan_vertical", profs)
+        base = load_profile("_universal_base")
+        self.assertEqual(base.color_policy, "direct_sample")
+        self.assertEqual(base.face_flip_y_thresh, 0.38)
+        for key in profs:
+            cfg = load_profile(key)
+            self.assertEqual(cfg.profile_key, key)
+            self.assertEqual(cfg.timing.rec_recheck_conf, 0.92)
+        fc = load_profile("flag_chan_vertical")
+        self.assertEqual(fc.color_policy, "direct_sample")
+        self.assertTrue(fc.classifier.require_white_halo)
+        self.assertTrue(fc.classifier.require_dark_outline)
+        self.assertFalse(fc.classifier.enable_top_notes)
+        self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
+        self.assertEqual(len(fc.palette), 5)
+
+    def test_top_frame_edge_hair_blob_rejected_universally(self):
+        cfg = load_profile("_universal_base")
+        cfg.classifier.enable_top_notes = True
+        cfg.classifier.require_white_halo = True
+        bg = np.full((1920, 1080, 3), (235, 235, 235), dtype=np.uint8)
+        # Hair block touching top frame edge (y1=0, hn=0.141, xc=0.72) with dark+white pixels
+        cv2.rectangle(bg, (544, 0), (1010, 270), (30, 25, 20), -1)
+        cv2.rectangle(bg, (560, 10), (700, 120), (245, 245, 245), -1)
+        b_hair = DetBox(544, 0, 1010, 270, score=0.45)
+        self.assertEqual(classify_box_kind(b_hair, bg, cfg, [b_hair], sec=17.9), "decor")
+
+    def test_tight_trim_crop_preserves_horizontal_edges(self):
+        from autosub.timing.det_track import _tight_trim_crop
+        crop = np.zeros((60, 180, 3), dtype=np.uint8)
+        trimmed = _tight_trim_crop(crop, px=3)
+        self.assertIsNotNone(trimmed)
+        self.assertEqual(trimmed.shape, (54, 180, 3))
 
 
 if __name__ == "__main__":

@@ -202,6 +202,8 @@ def classify_box_kind(
 
     # --- Top-left / top-edge unboxed notes & date watermark ---
     if yc < 0.14 and (xc < 0.45 or wn < 0.35):
+        if not cfg.classifier.enable_top_notes:
+            return "decor"
         if wn < 0.055 and hn < 0.025:
             return "decor"
         if cfg.classifier.require_white_halo and not halo:
@@ -249,6 +251,15 @@ def classify_box_kind(
         return "dialogue"
 
     # --- Everything else outside dialogue/title/card safe bands defaults to decor ---
-    if yc < 0.45 and halo and wn >= 0.18 and hn >= 0.032:
+    y1_norm = box.y1 / max(1.0, h)
+    if (
+        cfg.classifier.enable_top_notes
+        and y1_norm >= 0.02
+        and yc < 0.45
+        and halo
+        and wn >= 0.18
+        and 0.032 <= hn <= 0.095
+        and not (yc < 0.16 and xc >= 0.50)
+    ):
         return "note"
     return "decor"

@@ -47,7 +47,7 @@ OUTLINE_PRESETS: dict[str, dict[str, Any]] = {
 def list_profiles() -> list[str]:
     if not PROFILES_DIR.exists():
         return []
-    return sorted(p.stem for p in PROFILES_DIR.glob("*.json"))
+    return sorted(p.stem for p in PROFILES_DIR.glob("*.json") if not p.stem.startswith("_"))
 
 
 def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
@@ -60,6 +60,28 @@ def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _load_raw_profile_dict(path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
+    resolved = path.resolve()
+    visited = set() if seen is None else set(seen)
+    if resolved in visited:
+        raise ValueError(f"Circular profile inheritance detected: {resolved}")
+    visited.add(resolved)
+    data = json.loads(resolved.read_text(encoding="utf-8"))
+    parent_key = data.pop("extends", None)
+    if parent_key:
+        parent_str = str(parent_key)
+        p_cand = Path(parent_str)
+        if parent_str.lower().endswith(".json") and p_cand.exists():
+            parent_path = p_cand
+        else:
+            parent_path = PROFILES_DIR / f"{parent_str}.json"
+        if not parent_path.exists():
+            raise FileNotFoundError(f"Parent profile '{parent_str}' not found (extended by {resolved.name})")
+        base_data = _load_raw_profile_dict(parent_path, visited)
+        data = _deep_merge(base_data, data)
+    return data
+
+
 def load_profile(key: str | Path, overrides: dict[str, Any] | None = None) -> ProjectConfig:
     key_str = str(key)
     cand_path = Path(key_str)
@@ -69,7 +91,7 @@ def load_profile(key: str | Path, overrides: dict[str, Any] | None = None) -> Pr
         path = PROFILES_DIR / f"{key_str}.json"
     if not path.exists():
         raise FileNotFoundError(f"Unknown profile '{key_str}'. Available: {list_profiles()}")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _load_raw_profile_dict(path)
     if overrides:
         data = _deep_merge(data, overrides)
 
