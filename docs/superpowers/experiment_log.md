@@ -81,3 +81,13 @@ Triggered by live unseen Short `TP9TqFaFxIw` user feedback (`①` color shift vs
 
 *\*`COL` measures semantic palette accuracy of each exact sampled RGB; actual ASS `PrimaryColour` vs raw subtitle is direct copy-paste (`ΔE = 0.0`). On `TP9TqFaFxIw`, `01_guess_number` `F1=1.000` (`26/26`), `02_guess_color` `F1=1.000` (`35/35`), `06_polka_beat` `0` clutter; `T3_CPU4` Val F1 jumped **+0.038** (`0.880→0.918`).*
 - **`TP9TqFaFxIw` final default rerun**: `VRAM 676 MB`, `37` dialogue + `1` merged title + `1` card (`能力：万里眼`), `gibberish_dropped=0`, exact colors: `#16DBC6` (`多多光#正文#1`, 21), `#7A2DDE` (`角色1#正文#1`, 7), `#C100A6` (`洋红#正文#1`, 6), `#8BBFCE` (`角色2#正文#1`, 3), `#EE7258` (`黑井正义#正文#1`, 1).
+
+## Free-Tier Gemini Automatic Translation Module (`v2-exp-gemini-free-translate`)
+
+Built `autosub/translate/api_translator.py` (zero extra deps, uses `httpx`) with hard free-tier-only allowlist (blocks `pro`/`neon`/`carbon`/`image`/`tts`/`deepseek`/zero-quota models), optional `required_key_suffix` billing guard, metadata-only `GET /v1beta/models` live ID discovery, immediate 429/error rollover across the verified `...8LVA` Free-Tier chain (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemma-4-31b-it` → `gemma-4-26b-a4b-it`), strict 1-to-1 ID injection, 1 targeted missing-ID repair pass, and `.env` loader (never logs key values).
+- **Unit tests**: **51/51 PASS** (`+4` offline `httpx.MockTransport` tests, plus zero-LLM AST check & zero-series-hardcoding check).
+- **Live `TP9TqFaFxIw` test (`...8LVA` Free Tier, 0 paid calls)**:
+  - Model used: **`gemini-3.5-flash-lite`** (`HTTP 200` on 1st attempt, **0** 429s, **0** retries)
+  - Latency: **`4.68s`** API / **`5.24s`** total (1 single batch for all 39 lines)
+  - Match rate: **`39 / 39` (`100%`)**, `missing_ids = []`
+  - Burned output: `TP9TqFaFxIw_cn_preview.mp4` (`720×1280` H.264/AAC, `2.98 MB`), timings & exact sampled raw colors untouched.

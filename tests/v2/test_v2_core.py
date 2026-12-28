@@ -973,6 +973,131 @@ class TestUniversalAndTranslate(unittest.TestCase):
         giant = DetBox(150, 900, 885, 1303, score=0.71)
         self.assertEqual(classify_box_kind(giant, bg, cfg, [giant], sec=8.0), "decor")
 
+    def test_gemini_free_allowlist_blocks_paid_and_zero_quota_models(self):
+        from autosub.translate.api_translator import is_allowed_free_gemini_model
+        for ok_m in (
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it",
+        ):
+            self.assertTrue(is_allowed_free_gemini_model(ok_m), f"Should allow free model {ok_m}")
+        for bad_m in (
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-3.1-pro",
+            "gemini-2-flash",
+            "gemini-2.0-flash",
+            "deepseek-chat",
+            "gemini-3.1-flash-image",
+            "gemini-3.8-flash-tts",
+        ):
+            self.assertFalse(is_allowed_free_gemini_model(bad_m), f"Should block non-free model {bad_m}")
+
+    def test_gemini_translator_key_suffix_guard_blocks_wrong_key(self):
+        import httpx
+        from autosub.translate.api_translator import translate_tracks
+        called = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            called["n"] += 1
+            return httpx.Response(200, json={})
+
+        cfg = load_profile("parako_vertical_jackblock")
+        tracks = [Track("t_0001", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.76), jp_text="おはよう")]
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            with self.assertRaises(PermissionError):
+                translate_tracks(
+                    tracks, cfg, provider="gemini_free",
+                    api_key="AIzaFakePaidVX2w", required_key_suffix="8LVA", http_client=cli,
+                )
+        self.assertEqual(called["n"], 0)
+
+    def test_gemini_translator_429_rollover_and_strict_id_injection(self):
+        import json, httpx
+        from autosub.translate.api_translator import translate_tracks
+
+        seen_paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            if request.url.path == "/v1beta/models":
+                return httpx.Response(200, json={"models": [
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.1-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemma-4-31b-it", "supportedGenerationMethods": ["generateContent"]},
+                ]})
+            if "gemini-3.5-flash-lite:generateContent" in request.url.path:
+                return httpx.Response(429, json={"error": {"message": "Quota exceeded"}})
+            if "gemini-3.1-flash-lite:generateContent" in request.url.path:
+                reply = (
+                    "```json\n"
+                    + json.dumps([
+                        {"id": "t_0001", "cn": "早上好。", "note": ""},
+                        {"id": "t_0002", "cn": "第一行\n第二行。", "note": "梗"},
+                        {"id": "t_0003", "cn": "标题测试", "note": ""},
+                    ], ensure_ascii=False)
+                    + "\n```"
+                )
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]})
+            return httpx.Response(404, json={})
+
+        cfg = load_profile("parako_vertical_jackblock")
+        tracks = [
+            Track("t_0001", "dialogue", 100, 900, (0.2, 0.7, 0.8, 0.75), speaker_style="多多光#正文#1", color_hex="#16DBC6", jp_text="おはよう"),
+            Track("t_0002", "dialogue", 900, 2100, (0.2, 0.7, 0.8, 0.78), speaker_style="洋红#正文#1", color_hex="#C100A6", jp_text="テストだよ"),
+            Track("t_0003", "title", 0, 2500, (0.1, 0.1, 0.9, 0.2), jp_text="タイトル"),
+        ]
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            out, tel = translate_tracks(
+                tracks, cfg, provider="gemini_free",
+                api_key="AIzaMockFree8LVA", required_key_suffix="8LVA", http_client=cli,
+            )
+        self.assertEqual(tel["models_used"], ["gemini-3.1-flash-lite"])
+        self.assertEqual(tel["matched"], 3)
+        self.assertEqual(tel["missing_ids"], [])
+        self.assertEqual(out[0].cn_text, "早上好")
+        self.assertEqual(out[1].cn_text, "第一行\\N第二行")
+        self.assertEqual(out[1].note, "梗")
+        self.assertEqual(out[0].translation_source, "gemini_free:gemini-3.1-flash-lite")
+        self.assertEqual((out[0].start_ms, out[0].end_ms, out[0].color_hex), (100, 900, "#16DBC6"))
+
+    def test_gemini_translator_missing_id_repair_pass(self):
+        import json, httpx
+        from autosub.translate.api_translator import translate_tracks
+        call_n = {"i": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1beta/models":
+                return httpx.Response(200, json={"models": [
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                ]})
+            call_n["i"] += 1
+            if call_n["i"] == 1:
+                arr = [{"id": "t_0001", "cn": "一", "note": ""}, {"id": "t_0002", "cn": "二", "note": ""}]
+            else:
+                arr = [{"id": "t_0003", "cn": "三", "note": ""}]
+            txt = "```json\n" + json.dumps(arr, ensure_ascii=False) + "\n```"
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": txt}]}}]})
+
+        cfg = load_profile("parako_vertical_jackblock")
+        tracks = [
+            Track("t_0001", "dialogue", 0, 500, (0.2, 0.7, 0.8, 0.75), jp_text="一"),
+            Track("t_0002", "dialogue", 500, 1000, (0.2, 0.7, 0.8, 0.75), jp_text="二"),
+            Track("t_0003", "dialogue", 1000, 1500, (0.2, 0.7, 0.8, 0.75), jp_text="三"),
+        ]
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            out, tel = translate_tracks(
+                tracks, cfg, provider="gemini_free",
+                api_key="AIzaMockFree8LVA", required_key_suffix="8LVA", http_client=cli,
+            )
+        self.assertEqual(call_n["i"], 2)
+        self.assertEqual(tel["matched"], 3)
+        self.assertEqual(tel["missing_ids"], [])
+        self.assertEqual([t.cn_text for t in out], ["一", "二", "三"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
