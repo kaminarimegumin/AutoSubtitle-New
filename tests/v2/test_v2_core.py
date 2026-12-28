@@ -1450,6 +1450,97 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertFalse(_is_overhead_numeric_prop(main_one, pk))
         self.assertFalse(_is_overhead_numeric_prop(top_dlg, fc))
 
+    def test_white_fill_dark_outline_core_extracted_as_pure_white(self):
+        # Pure-white fill enclosed by thick black outline over colorful blurred background
+        crop = _make_outlined_glyph_crop(
+            fill_rgb=(252, 252, 252),
+            inner_rgb=(18, 18, 18),
+            outer_rgb=(245, 245, 245),
+            bg_rgb=(140, 60, 75),
+            size=(90, 260),
+        )
+        res = extract_subtitle_color(crop, DetBox(0, 0, 260, 90), [])
+        self.assertEqual(res.hex_rgb, "#FFFFFF")
+        self.assertEqual(res.mode, "uncolored")
+        self.assertEqual(res.matched_style, "原文同色#正文#1")
+
+    def test_contiguous_multiline_merge_handles_negative_overlap_and_no_skip(self):
+        # 3-line same-speaker block with -0.025 negative overlap between adjacent lines
+        l1 = Track("l1", "dialogue", 1000, 2500, (0.20, 0.550, 0.80, 0.650), speaker_style="男主蓝#正文#1", color_hex="#3BA3F4", jp_text="次は")
+        l2 = Track("l2", "dialogue", 1000, 2500, (0.20, 0.625, 0.80, 0.725), speaker_style="男主蓝#正文#1", color_hex="#3BA3F4", jp_text="上手くやって")
+        l3 = Track("l3", "dialogue", 1000, 2500, (0.20, 0.700, 0.80, 0.800), speaker_style="男主蓝#正文#1", color_hex="#3BA3F4", jp_text="みせるぞ!")
+        merged = merge_multiline_tracks([l1, l3, l2])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].jp_text, "次は\\N上手くやって\\Nみせるぞ!")
+
+        # Pure-white dark-outlined staggered card merges cleanly
+        w1 = Track("w1", "dialogue", 55000, 56170, (0.20, 0.36, 0.80, 0.45), speaker_style="原文同色#正文#1", color_hex="#FFFFFF", color_mode="uncolored", jp_text="イギリスで")
+        w2 = Track("w2", "dialogue", 55220, 56170, (0.20, 0.43, 0.80, 0.52), speaker_style="原文同色#正文#1", color_hex="#FFFFFF", color_mode="uncolored", jp_text="侮辱の意味")
+        wm = merge_multiline_tracks([w1, w2])
+        self.assertEqual(len(wm), 1)
+        self.assertEqual(wm[0].jp_text, "イギリスで\\N侮辱の意味")
+
+        # 3-speaker different-color stack MUST NOT merge
+        s1 = Track("s1", "dialogue", 32920, 35330, (0.40, 0.62, 0.60, 0.67), speaker_style="洋红", color_hex="#F169DC", jp_text="1")
+        s2 = Track("s2", "dialogue", 32920, 35330, (0.35, 0.65, 0.65, 0.71), speaker_style="紫", color_hex="#BF3AF4", jp_text="666")
+        s3 = Track("s3", "dialogue", 32920, 35330, (0.30, 0.69, 0.70, 0.75), speaker_style="青", color_hex="#16DBC6", jp_text="1億…とか？")
+        self.assertEqual(len(merge_multiline_tracks([s1, s2, s3])), 3)
+
+    def test_post_translation_multiline_layout_no_collision_and_baseline_anchor(self):
+        cfg = load_profile("flag_chan_vertical")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 60000)
+        line_step = int(round(cfg.style_main.font_size * 1.18))
+        t_a = Track("a", "dialogue", 1000, 3000, (0.20, 0.56, 0.80, 0.64), jp_text="小指？", cn_text="小指？")
+        t_b = Track("b", "dialogue", 1000, 3000, (0.20, 0.66, 0.80, 0.74), jp_text="あ、恋人のこと？", cn_text="啊\\N是指恋人吗")
+        layout_tracks([t_a, t_b], meta, cfg)
+        a_bot = t_a.pos_y + (2 * line_step if t_a.placement == "below_jp" else 0)
+        a_top = t_a.pos_y if t_a.placement == "below_jp" else t_a.pos_y - line_step
+        b_top = t_b.pos_y if t_b.placement == "below_jp" else t_b.pos_y - 2 * line_step
+        self.assertLessEqual(a_bot, b_top)
+        self.assertLess(a_top, a_bot)
+
+        # Single-line tracks on same baseline with varying top glyph height (! vs normal) share ONE pos_y
+        b1 = Track("b1", "dialogue", 30000, 31000, (0.20, 0.660, 0.80, 0.740), jp_text="あ")
+        b2 = Track("b2", "dialogue", 31000, 32000, (0.20, 0.615, 0.80, 0.742), jp_text="い!")
+        b3 = Track("b3", "dialogue", 32000, 33000, (0.20, 0.658, 0.80, 0.739), jp_text="う")
+        layout_tracks([b1, b2, b3], meta, cfg)
+        self.assertEqual(len({t.pos_y for t in (b1, b2, b3)}), 1)
+
+    def test_prompt_pack_no_slash_polish_and_split_half_retry(self):
+        import json, httpx
+        from autosub.translate.api_translator import _polish_cn_text, translate_tracks
+        from autosub.translate.prompt_pack import export_web_prompt_pack
+
+        cfg = load_profile("flag_chan_vertical")
+        tr_ml = Track("t_0001", "dialogue", 0, 1000, (0.2, 0.6, 0.8, 0.7), jp_text="一行目\\N二行目")
+        prompt = export_web_prompt_pack([tr_ml], cfg)
+        self.assertNotIn(" / ", prompt.split("待翻译字幕 JSON：")[1])
+        self.assertEqual(_polish_cn_text("展示手掌是 / 侮辱的意思", "dialogue"), "展示手掌是\\N侮辱的意思")
+        self.assertEqual(_polish_cn_text("来\\N茄子", "dialogue"), "来茄子")
+
+        # Full 12-line batch fails once -> split-half retry recovers all 12!
+        calls = []
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1beta/models":
+                return httpx.Response(200, json={"models": [
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                ]})
+            body = json.loads(request.content.decode())
+            ptxt = body["contents"][0]["parts"][0]["text"]
+            arr_in = json.loads(ptxt.split("```json\n")[-1].split("\n```")[0])
+            calls.append(len(arr_in))
+            if len(arr_in) == 12:
+                return httpx.Response(503, json={"error": {"message": "overloaded"}})
+            out = [{"id": it["id"], "cn": f"译_{it['id']}", "note": ""} for it in arr_in]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(out, ensure_ascii=False)}]}}]})
+
+        batch12 = [Track(f"t_{k:04d}", "dialogue", k * 500, (k + 1) * 500, (0.2, 0.6, 0.8, 0.7), jp_text=f"句{k}") for k in range(1, 13)]
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            _, tel = translate_tracks(batch12, cfg, provider="gemini_free", api_key="AIzaMock8LVA", required_key_suffix="8LVA", http_client=cli)
+        self.assertEqual(calls, [12, 6, 6])
+        self.assertEqual(tel["matched"], 12)
+        self.assertEqual(tel["missing_ids"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

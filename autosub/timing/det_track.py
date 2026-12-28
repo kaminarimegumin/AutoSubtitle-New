@@ -561,55 +561,98 @@ def _monochrome_color(cfg: ProjectConfig) -> ColorResult:
     )
 
 
+def _is_same_multiline_color(a: Track, b: Track, allow_monochrome: bool) -> bool:
+    # Pure-white dark-outlined cards (#FFFFFF, uncolored) always belong together
+    if (
+        a.color_hex.upper() == "#FFFFFF"
+        and b.color_hex.upper() == "#FFFFFF"
+        and a.color_mode == "uncolored"
+        and b.color_mode == "uncolored"
+    ):
+        return True
+    de = cie_delta_e(hex_to_rgb(a.color_hex), hex_to_rgb(b.color_hex))
+    same_style = (
+        a.speaker_style == b.speaker_style
+        and (allow_monochrome or a.speaker_style != "原文同色#正文#1")
+    )
+    return bool(same_style or de <= 20.0)
+
+
 def merge_multiline_tracks(
     tracks: list[Track],
     time_tol_ms: int = 160,
     allow_monochrome: bool = False,
+    neg_overlap_ratio: float = 0.42,
+    min_center_dy_ratio: float = 0.48,
+    white_card_time_tol_ms: int = 320,
 ) -> list[Track]:
     """Merge vertically adjacent concurrent tracks from the SAME speaker into 1 multi-line track.
 
-    Strictly refuses to merge tracks with different speakers/colors (preserves 3-speaker stacks!).
+    Uses contiguous Y-ordered adjacency so Line 1 + Line 3 can NEVER skip an intervening Line 2.
+    Experiment-B proven defaults capture Flag-chan double-outlined negative gaps (-0.378 * mh)
+    while rejecting shaking duplicates (cdy_r <= 0.44) and different-speaker stacks.
     """
     if len(tracks) <= 1:
         return tracks
-    tracks_s = sorted(tracks, key=lambda t: (t.kind, t.start_ms, t.bbox[1]))
+    # Sort strictly by (kind, Y-top, start_ms) so contiguous neighbors sit side-by-side!
+    ordered = sorted(tracks, key=lambda t: (t.kind, t.bbox[1], t.start_ms))
     used: set[int] = set()
     out: list[Track] = []
-    for i, a in enumerate(tracks_s):
+    for i, a in enumerate(ordered):
         if i in used:
             continue
         if a.kind not in ("dialogue", "title", "card"):
             out.append(a)
             continue
+        is_white_a = a.color_hex.upper() == "#FFFFFF" and a.color_mode == "uncolored"
+        eff_tol = max(time_tol_ms, white_card_time_tol_ms if is_white_a else (260 if a.kind in ("card", "title") else time_tol_ms))
         group = [a]
         used.add(i)
         changed = True
         while changed:
             changed = False
-            for j, b in enumerate(tracks_s):
+            g_top = min(group, key=lambda g: g.bbox[1])
+            g_bot = max(group, key=lambda g: g.bbox[3])
+            # Consider only candidates vertically adjacent to top or bottom frontier in Y order
+            for j, b in enumerate(ordered):
                 if j in used or b.kind != a.kind:
                     continue
-                eff_tol = max(time_tol_ms, 260) if a.kind in ("card", "title") else time_tol_ms
                 if abs(b.start_ms - a.start_ms) > eff_tol or abs(b.end_ms - a.end_ms) > eff_tol:
                     continue
-                # Require compatible speaker color!
-                de = cie_delta_e(hex_to_rgb(a.color_hex), hex_to_rgb(b.color_hex))
-                same_style = (
-                    a.speaker_style == b.speaker_style
-                    and (allow_monochrome or a.speaker_style != "原文同色#正文#1")
-                )
-                if not (same_style or de <= 20.0):
+                if not _is_same_multiline_color(a, b, allow_monochrome):
                     continue
-                # Must sit directly above/below one member of group with small vertical gap
-                last_bot = max(g.bbox[3] for g in group)
-                first_top = min(g.bbox[1] for g in group)
-                mh = max(0.02, max(g.bbox[3] - g.bbox[1] for g in group))
-                below_gap = b.bbox[1] - last_bot
-                above_gap = first_top - b.bbox[3]
-                if (-0.015 <= below_gap <= 0.65 * mh) or (-0.015 <= above_gap <= 0.65 * mh):
-                    group.append(b)
-                    used.add(j)
-                    changed = True
+                # Try attaching immediately below g_bot or immediately above g_top
+                cand_below = b.bbox[1] - g_bot.bbox[3]
+                cand_above = g_top.bbox[1] - b.bbox[3]
+                mh_bot = max(0.02, max(g_bot.bbox[3] - g_bot.bbox[1], b.bbox[3] - b.bbox[1]))
+                mh_top = max(0.02, max(g_top.bbox[3] - g_top.bbox[1], b.bbox[3] - b.bbox[1]))
+                yc_b = 0.5 * (b.bbox[1] + b.bbox[3])
+                cdy_bot = (yc_b - 0.5 * (g_bot.bbox[1] + g_bot.bbox[3])) / mh_bot
+                cdy_top = (0.5 * (g_top.bbox[1] + g_top.bbox[3]) - yc_b) / mh_top
+                ok_below = (-neg_overlap_ratio * mh_bot <= cand_below <= 0.65 * mh_bot) and cdy_bot >= min_center_dy_ratio
+                ok_above = (-neg_overlap_ratio * mh_top <= cand_above <= 0.65 * mh_top) and cdy_top >= min_center_dy_ratio
+                if not (ok_below or ok_above):
+                    continue
+                # Guard against skipping an intervening same-time track between group and b
+                lo_y = min(g_top.bbox[1], b.bbox[1])
+                hi_y = max(g_bot.bbox[3], b.bbox[3])
+                has_intervening = False
+                for k_i, mid in enumerate(ordered):
+                    if k_i == j or k_i in used or mid.kind != a.kind:
+                        continue
+                    if abs(mid.start_ms - a.start_ms) > eff_tol or abs(mid.end_ms - a.end_ms) > eff_tol:
+                        continue
+                    mid_yc = 0.5 * (mid.bbox[1] + mid.bbox[3])
+                    if (g_bot.bbox[3] < mid_yc < b.bbox[1]) or (b.bbox[3] < mid_yc < g_top.bbox[1]):
+                        if not _is_same_multiline_color(a, mid, allow_monochrome):
+                            has_intervening = True
+                            break
+                if has_intervening:
+                    continue
+                group.append(b)
+                used.add(j)
+                changed = True
+                break
         if len(group) == 1:
             out.append(a)
         else:
@@ -637,7 +680,7 @@ def merge_multiline_tracks(
                 obs_count=sum(g.obs_count for g in group),
                 is_static_card=any(g.is_static_card for g in group),
             ))
-    return out
+    return sorted(out, key=lambda t: (t.start_ms, t.bbox[1]))
 
 
 def _zone_halo_mask(bgr: np.ndarray, y_lo: float, y_hi: float) -> np.ndarray:

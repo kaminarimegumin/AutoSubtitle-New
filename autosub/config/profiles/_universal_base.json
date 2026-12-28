@@ -117,7 +117,7 @@
     "enable_glm_free": true,
     "enable_gtx_fallback": true,
     "allow_paid_deepseek": false,
-    "batch_size": 60,
+    "batch_size": 25,
     "series_name": "",
     "style_instructions": "",
     "glossary": {}

@@ -178,7 +178,8 @@ def _extract_dark_core_pixels(
     border_labels.discard(0)
 
     core_mask = np.zeros((ch, cw), dtype=np.uint8)
-    max_area = ch * cw * 0.35
+    white_core_mask = np.zeros((ch, cw), dtype=np.uint8)
+    max_area = ch * cw * 0.65
     for lid in range(1, num_l):
         if lid in border_labels:
             continue
@@ -193,14 +194,17 @@ def _extract_dark_core_pixels(
         x1, y1 = min(cw, lx + lw + 1), min(ch, ly + lh + 1)
         comp = labels[y0:y1, x0:x1] == lid
         ws_sub = white_strict[y0:y1, x0:x1]
-        if float(ws_sub[comp].mean()) > 0.65:
+        if area > ch * cw * 0.35 and float(ws_sub[comp].mean()) > 0.05:
             continue
         bndry = (cv2.dilate(comp.astype(np.uint8), k3) > 0) & (~comp)
         if not bndry.any():
             continue
         dc_sub = dark_closed[y0:y1, x0:x1]
         if float(dc_sub[bndry].mean()) >= 0.60 and float(ws_sub[bndry].mean()) <= 0.15:
-            core_mask[y0:y1, x0:x1][comp] = 1
+            if float(ws_sub[comp].mean()) > 0.65:
+                white_core_mask[y0:y1, x0:x1][comp] = 1
+            else:
+                core_mask[y0:y1, x0:x1][comp] = 1
 
     pastel_core = (
         (core_mask > 0)
@@ -209,19 +213,26 @@ def _extract_dark_core_pixels(
         & (hsv[:, :, 1] >= 20)
         & (hsv[:, :, 2] >= 78)
     )
-    if int(pastel_core.sum()) < max(32, int(ch * cw * 0.02)):
-        return None
+    if int(pastel_core.sum()) >= max(32, int(ch * cw * 0.02)):
+        er = cv2.erode(pastel_core.astype(np.uint8), np.ones((2, 2), dtype=np.uint8))
+        use = (er > 0) if int(er.sum()) >= 20 else pastel_core
+        bgr_px = crop[use]
+        hsv_px = hsv[use]
+        if len(bgr_px) >= 24:
+            keep = hsv_px[:, 2] >= float(np.percentile(hsv_px[:, 2], 30))
+            if int(keep.sum()) >= 16:
+                bgr_px = bgr_px[keep]
+                hsv_px = hsv_px[keep]
+        return bgr_px, hsv_px
 
-    er = cv2.erode(pastel_core.astype(np.uint8), np.ones((2, 2), dtype=np.uint8))
-    use = (er > 0) if int(er.sum()) >= 20 else pastel_core
-    bgr_px = crop[use]
-    hsv_px = hsv[use]
-    if len(bgr_px) >= 24:
-        keep = hsv_px[:, 2] >= float(np.percentile(hsv_px[:, 2], 30))
-        if int(keep.sum()) >= 16:
-            bgr_px = bgr_px[keep]
-            hsv_px = hsv_px[keep]
-    return bgr_px, hsv_px
+    # Experiment-A proven guard: pure-white fill strictly enclosed by closed dark outline
+    # (white cards score 0.083-0.172 vs white shirts 0.008-0.012 and bdr_w >= 0.94).
+    white_core = (white_core_mask > 0) & white_strict
+    raw_white_r = float(white_strict.mean())
+    bdr_white_r = float(np.concatenate([white_strict[0, :], white_strict[-1, :], white_strict[:, 0], white_strict[:, -1]]).mean())
+    if int(white_core.sum()) >= max(120, int(ch * cw * 0.035)) and raw_white_r <= 0.72 and bdr_white_r <= 0.72:
+        return crop[white_core], hsv[white_core]
+    return None
 
 
 def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool, bool] | None:
@@ -313,6 +324,8 @@ def extract_subtitle_color(
     if ext is None:
         return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
     bgr_px, hsv_px, is_white_core, is_dark_core = ext
+    if is_dark_core and float(np.median(hsv_px[:, 1])) < 24.0 and float(np.median(hsv_px[:, 2])) > 215.0:
+        return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 0.95)
     picked = _peak_median_rgb(bgr_px, hsv_px, skip_sat_boost=is_dark_core)
     if picked is None:
         return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
@@ -343,6 +356,8 @@ def extract_track_color_multiframe(
     hsv_parts = []
     white_core_votes = 0
     valid_n = 0
+    dark_white_votes = 0
+    dark_color_votes = 0
     for c in crops:
         ext = _extract_interior_pixels(c)
         if ext is None:
@@ -354,14 +369,20 @@ def extract_track_color_multiframe(
             bp = bp[::step]
             hp = hp[::step]
         if is_dc:
-            dark_bgr_parts.append(bp)
-            dark_hsv_parts.append(hp)
+            if float(np.median(hp[:, 1])) < 24.0 and float(np.median(hp[:, 2])) > 215.0:
+                dark_white_votes += 1
+            else:
+                dark_color_votes += 1
+                dark_bgr_parts.append(bp)
+                dark_hsv_parts.append(hp)
         else:
             bgr_parts.append(bp)
             hsv_parts.append(hp)
             if is_wc:
                 white_core_votes += 1
             valid_n += 1
+    if dark_white_votes > 0 and dark_white_votes >= dark_color_votes:
+        return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 0.95)
     if dark_bgr_parts:
         all_bgr = np.concatenate(dark_bgr_parts, axis=0)
         all_hsv = np.concatenate(dark_hsv_parts, axis=0)

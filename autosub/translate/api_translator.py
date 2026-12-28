@@ -163,6 +163,19 @@ def resolve_free_gemini_chain(
 
 def _polish_cn_text(cn: str, kind: str) -> str:
     txt = (cn or "").strip().replace("\r\n", "\n").replace("\n", "\\N")
+    # Clean accidental literal " / " separators echoed from prompts
+    if " / " in txt:
+        txt = txt.replace(" / ", "\\N")
+    while "\\N\\N" in txt:
+        txt = txt.replace("\\N\\N", "\\N")
+    txt = txt.strip()
+    # Collapse unnecessary \N inside very short single-clause dialogue phrases (e.g. 来\N茄子 -> 来茄子)
+    if kind == "dialogue" and "\\N" in txt:
+        plain = txt.replace("\\N", "").strip()
+        parts = [p.strip() for p in txt.split("\\N") if p.strip()]
+        if len(plain) <= 5 and not any(ch in plain for ch in ("？", "?", "！", "!", "…", "—")):
+            if len(parts) == 2 and all(len(p) <= 3 for p in parts):
+                txt = "".join(parts)
     if kind == "dialogue" and txt.endswith("。") and not (txt.endswith("……") or txt.endswith("。。。")):
         txt = txt[:-1].rstrip()
     return txt
@@ -328,7 +341,7 @@ def translate_tracks(
     api_key: str | None = None,
     required_key_suffix: str | None = None,
     discover_models: bool = True,
-    timeout_sec: float = 45.0,
+    timeout_sec: float = 25.0,
     http_client: httpx.Client | None = None,
 ) -> tuple[list[Track], dict]:
     """Translate timed tracks strictly by `id` without touching timings or colors."""
@@ -370,7 +383,7 @@ def translate_tracks(
             if not chain:
                 raise RuntimeError("No allowed free-tier Gemini/Gemma models matched the requested chain.")
 
-            bsize = max(1, int(cfg.translation.batch_size or 60))
+            bsize = max(1, int(cfg.translation.batch_size or 25))
             for i in range(0, len(translatable), bsize):
                 batch = translatable[i:i + bsize]
                 mp, sm = _translate_batch_gemini_chain(
@@ -378,14 +391,23 @@ def translate_tracks(
                 )
                 all_mapping.update(mp)
                 all_sources.update(sm)
-                # At most 1 targeted mini-repair pass for missing IDs in this batch
+                # Targeted repair: if whole batch failed, split in half once; else retry only missing IDs
                 missing_batch = [t for t in batch if t.id not in all_mapping]
-                if missing_batch and len(missing_batch) < len(batch):
-                    rmp, rsm = _translate_batch_gemini_chain(
-                        cli, gkey, chain, missing_batch, cfg, timeout_sec, attempts, models_used,
-                    )
-                    all_mapping.update(rmp)
-                    all_sources.update(rsm)
+                if missing_batch:
+                    if len(missing_batch) == len(batch) and len(batch) > 10:
+                        mid = len(batch) // 2
+                        for sub in (batch[:mid], batch[mid:]):
+                            rmp, rsm = _translate_batch_gemini_chain(
+                                cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used,
+                            )
+                            all_mapping.update(rmp)
+                            all_sources.update(rsm)
+                    elif len(missing_batch) < len(batch):
+                        rmp, rsm = _translate_batch_gemini_chain(
+                            cli, gkey, chain, missing_batch, cfg, timeout_sec, attempts, models_used,
+                        )
+                        all_mapping.update(rmp)
+                        all_sources.update(rsm)
 
         # Optional free fallbacks ONLY when provider == "auto" (NEVER in strict "gemini_free" mode)
         if provider == "auto":

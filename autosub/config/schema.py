@@ -107,7 +107,7 @@ class TranslationConfig:
     enable_glm_free: bool = True
     enable_gtx_fallback: bool = True
     allow_paid_deepseek: bool = False
-    batch_size: int = 60
+    batch_size: int = 25
     series_name: str = ""
     style_instructions: str = ""
     glossary: dict[str, str] = field(default_factory=dict)

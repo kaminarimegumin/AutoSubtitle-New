@@ -39,7 +39,7 @@ def export_web_prompt_pack(
             "id": t.id,
             "kind": t.kind,
             "speaker": t.speaker_style.split("#")[0] if t.speaker_style else "",
-            "jp": t.jp_text.replace("\\N", " / ").strip(),
+            "jp": t.jp_text.replace("\\N", "\n").strip(),
         }
         for t in _translatable_tracks(tracks)
     ]
@@ -59,7 +59,8 @@ def export_web_prompt_pack(
         "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行或改变顺序。\n"
         f"2. 翻译风格：{style_hint}\n"
         "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留人名/标题/标签格式。\n"
-        "4. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
+        "4. 禁止输出字面 ` / ` 分隔符；5 个汉字以内的短句禁止插入 `\\N` 强行折行；输出中需要换行时统一使用 `\\N`。\n"
+        "5. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
         f"{glossary_block}"
         "```json\n"
         "[{\"id\": \"t_0001\", \"cn\": \"示例译文\", \"note\": \"\"}]\n"

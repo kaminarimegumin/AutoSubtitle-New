@@ -16,18 +16,23 @@ def _vertical_iou(a: Track, b: Track) -> float:
     return inter / union
 
 
-def _quantize_row_anchors(tracks: list[Track], tol: float = 0.026) -> dict[str, tuple[float, float]]:
-    """Stabilize Y anchors per original JP row so lines on the same row share ONE exact pos_y.
+def _rendered_line_count(tr: Track) -> int:
+    txt = (tr.cn_text or "").strip() or (tr.jp_text or "").strip()
+    return max(1, txt.count("\\N") + 1)
 
-    Tracks distinct vertical rows faithfully while eliminating ±15-46px glyph-height bounce
-    (e.g., exclamation marks or tildes).
+
+def _quantize_row_anchors(tracks: list[Track], tol: float = 0.034) -> dict[str, tuple[float, float]]:
+    """Stabilize Y anchors per original JP row so lines on the same baseline share ONE exact pos_y.
+
+    Clusters single-line `above_jp` rows by bottom baseline `y2` (immune to tall `！`/`~` upward growth
+    that caused 98px jumps on `30-39s`), keeping distinct vertical rows faithfully separated.
     """
     anchors: dict[str, tuple[float, float]] = {}
 
-    def _cluster_axis(items: list[Track], get_val, compute_anchor, is_top: bool) -> None:
+    def _cluster_above(items: list[Track]) -> None:
         clusters: list[dict] = []
-        for tr in sorted(items, key=get_val):
-            v = get_val(tr)
+        for tr in sorted(items, key=lambda t: t.bbox[3]):
+            v = tr.bbox[3]
             best = None
             best_d = 999.0
             for cl in clusters:
@@ -38,31 +43,45 @@ def _quantize_row_anchors(tracks: list[Track], tol: float = 0.026) -> dict[str, 
             if best is not None:
                 best["vals"].append(v)
                 best["vals"].sort()
-                m = len(best["vals"])
-                best["med"] = best["vals"][m // 2]
+                best["med"] = best["vals"][len(best["vals"]) // 2]
                 best["tracks"].append(tr)
             else:
                 clusters.append({"vals": [v], "med": v, "tracks": [tr]})
         for cl in clusters:
-            anc = compute_anchor(cl["vals"]) if len(cl["vals"]) >= 2 else cl["vals"][0]
+            y1s = sorted(t.bbox[1] for t in cl["tracks"])
+            anc_y1 = max(y1s[0], y1s[len(y1s) // 2] - 0.012) if len(y1s) >= 2 else y1s[0]
             for tr in cl["tracks"]:
                 cur_a1, cur_a2 = anchors.get(tr.id, (tr.bbox[1], tr.bbox[3]))
-                anchors[tr.id] = (anc, cur_a2) if is_top else (cur_a1, anc)
+                anchors[tr.id] = (anc_y1, cur_a2)
 
-    above_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "above_jp"]
+    def _cluster_below(items: list[Track]) -> None:
+        clusters: list[dict] = []
+        for tr in sorted(items, key=lambda t: t.bbox[3]):
+            v = tr.bbox[3]
+            best = None
+            best_d = 999.0
+            for cl in clusters:
+                d = abs(v - cl["med"])
+                if d <= 0.026 and d < best_d:
+                    best_d = d
+                    best = cl
+            if best is not None:
+                best["vals"].append(v)
+                best["vals"].sort()
+                best["med"] = best["vals"][len(best["vals"]) // 2]
+                best["tracks"].append(tr)
+            else:
+                clusters.append({"vals": [v], "med": v, "tracks": [tr]})
+        for cl in clusters:
+            anc_y2 = min(max(cl["vals"]), cl["vals"][len(cl["vals"]) // 2] + 0.010) if len(cl["vals"]) >= 2 else cl["vals"][0]
+            for tr in cl["tracks"]:
+                cur_a1, cur_a2 = anchors.get(tr.id, (tr.bbox[1], tr.bbox[3]))
+                anchors[tr.id] = (cur_a1, anc_y2)
+
+    above_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "above_jp" and (t.bbox[3] - t.bbox[1]) <= 0.140]
     below_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "below_jp"]
-    _cluster_axis(
-        above_items,
-        lambda t: t.bbox[1],
-        lambda vs: max(min(vs), vs[len(vs) // 2] - 0.012),
-        is_top=True,
-    )
-    _cluster_axis(
-        below_items,
-        lambda t: t.bbox[3],
-        lambda vs: min(max(vs), vs[len(vs) // 2] + 0.010),
-        is_top=False,
-    )
+    _cluster_above(above_items)
+    _cluster_below(below_items)
     return anchors
 
 
@@ -167,12 +186,15 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                 tr.pos_y = max(line_step, int(round(ay1 * ph)) - gap_px)
 
     # Resolve simultaneous vertical dialogue stacking: clique-constrained vertical coupling
-    # so long-lived upper tracks never transitively cascade non-overlapping sequential lines.
+    # using actual rendered \N line counts so post-translation wraps never collide!
     if cfg.is_vertical and len(dlg_tracks) > 1:
+        safe_bottom_px = int(round(0.84 * ph))
+
         def _cn_band(tr: Track) -> tuple[int, int]:
+            h_px = _rendered_line_count(tr) * line_step
             if tr.placement == "below_jp":
-                return (tr.pos_y, tr.pos_y + line_step)
-            return (tr.pos_y - line_step, tr.pos_y)
+                return (tr.pos_y, tr.pos_y + h_px)
+            return (tr.pos_y - h_px, tr.pos_y)
 
         def _is_concurrent(a: Track, b: Track) -> bool:
             ov_ms = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
@@ -212,19 +234,30 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                 continue
             # Sort top-to-bottom matching JP speaker order
             cluster.sort(key=lambda o: (o.bbox[1], o.bbox[0]))
-            if all(o.placement == "above_jp" for o in cluster):
-                top_jp_y = int(round(min(o.bbox[1] for o in cluster) * ph))
-                n = len(cluster)
-                for idx, o in enumerate(cluster):
-                    # idx=0 (top speaker) sits highest; idx=n-1 sits directly above JP block
+            heights = [_rendered_line_count(o) * line_step for o in cluster]
+            total_h = sum(heights)
+            top_jp_y = int(round(min(o.bbox[1] for o in cluster) * ph))
+            bot_jp_y = int(round(max(o.bbox[3] for o in cluster) * ph))
+            prefer_below = any(o.placement == "below_jp" for o in cluster)
+            if prefer_below and (bot_jp_y + gap_px + total_h) > safe_bottom_px and top_jp_y >= total_h + gap_px + 40:
+                prefer_below = False
+            if not prefer_below:
+                # Stack upward from top_jp_y - gap_px using each track's true pixel height
+                cursor = max(total_h + 24, top_jp_y - gap_px)
+                for o, h_px in zip(reversed(cluster), reversed(heights)):
+                    o.placement = "above_jp"
                     o.pos_x = center_x
                     o.alignment = 2
-                    o.pos_y = max(line_step, top_jp_y - gap_px - (n - 1 - idx) * line_step)
-            elif any(o.placement == "below_jp" for o in cluster):
-                bot_jp_y = int(round(max(o.bbox[3] for o in cluster) * ph))
-                for idx, o in enumerate(cluster):
+                    o.pos_y = max(h_px, cursor)
+                    cursor = o.pos_y - h_px
+            else:
+                cursor = min(safe_bottom_px - total_h, bot_jp_y + gap_px)
+                cursor = max(24, cursor)
+                for o, h_px in zip(cluster, heights):
+                    o.placement = "below_jp"
                     o.pos_x = center_x
                     o.alignment = 8
-                    o.pos_y = min(ph - line_step, bot_jp_y + gap_px + idx * line_step)
+                    o.pos_y = cursor
+                    cursor += h_px
 
     return tracks
