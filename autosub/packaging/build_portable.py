@@ -75,65 +75,7 @@ def _write_portable_launchers(out_dir: Path) -> None:
 chcp 65001 >nul
 title AutoSubtitle v2 打轴机（通用 GPU/CPU 版）
 cd /d "%~dp0"
-set PY="%~dp0python\\python.exe"
-
-echo ========================================================
-echo   AutoSubtitle v2 打轴机 - 环境检测中...
-echo ========================================================
-%PY% -m autosub probe
-echo.
-echo [加速模式选择]（检测到可用 GPU 时默认推荐 1）
-echo   1. 开启 GPU 加速（自动检测，不可用自动转纯 CPU）
-echo   2. 不使用 GPU 加速（纯 CPU）
-echo   3. CPU 高精度（较慢，需安装 HQ 模型扩展包）
-set /p ACC="请选择 [1/2/3，直接回车=1]: "
-if "%ACC%"=="" set ACC=1
-
-set GPU_FLAG=
-if "%ACC%"=="1" set GPU_FLAG=--gpu
-if "%ACC%"=="2" set GPU_FLAG=--no-gpu
-if "%ACC%"=="3" set GPU_FLAG=--no-gpu --cpu-high-accuracy
-
-echo.
-echo [系列配置]
-echo   1. 全力回避 Flag 酱 (flag_chan_vertical)
-echo   2. 超能力高校 (parako_vertical_jackblock)
-echo   3. 通用竖屏自动 (generic_vertical_auto)
-set /p PR="请选择 [1/2/3，直接回车=1]: "
-if "%PR%"=="" set PR=1
-set PROFILE=flag_chan_vertical
-if "%PR%"=="2" set PROFILE=parako_vertical_jackblock
-if "%PR%"=="3" set PROFILE=generic_vertical_auto
-
-echo.
-echo [翻译方式]
-echo   1. 导出免 Key 网页翻译包 (web_prompt)
-echo   2. 免费 Gemini API (需在同目录 .env 填写 GEMINI_API_KEY)
-echo   3. 仅打轴不出翻译 (none)
-set /p TR="请选择 [1/2/3，直接回车=1]: "
-if "%TR%"=="" set TR=1
-set TR_MODE=web_prompt
-if "%TR%"=="2" set TR_MODE=gemini_free
-if "%TR%"=="3" set TR_MODE=none
-
-echo.
-set /p BURN="是否压制预览视频？[y/N，直接回车=N]: "
-set BURN_FLAG=
-if /I "%BURN%"=="y" set BURN_FLAG=--burn
-
-echo.
-set /p VID="请把视频文件或文件夹拖进窗口后按回车: "
-if "%VID%"=="" (
-  echo 未输入视频路径，已退出。
-  pause
-  exit /b 1
-)
-
-echo.
-%PY% -m autosub run %VID% --profile %PROFILE% %GPU_FLAG% --translate %TR_MODE% %BURN_FLAG%
-echo.
-echo 全部完成！输出文件位于原视频同目录。
-pause
+"%~dp0python\\python.exe" -m autosub ui
 """
     _write_crlf(out_dir / "启动打轴机.bat", interactive_bat)
 
@@ -183,51 +125,7 @@ def _write_local_cuda_launchers(app_root: Path, dist_root: Path) -> None:
 chcp 65001 >nul
 title AutoSubtitle v2 本机 5070 Ti CUDA 满血版
 cd /d "{app_root}"
-set PY="{LOCAL_CUDA_PYTHON}"
-
-echo ========================================================
-echo   AutoSubtitle v2（本机 5070 Ti CUDA 满血版）
-echo ========================================================
-%PY% -m autosub probe
-echo.
-echo [加速模式选择]（检测到 5070 Ti CUDA 默认推荐 1）
-echo   1. 开启 GPU 加速（CUDA 满血，不可用自动转纯 CPU）
-echo   2. 不使用 GPU 加速（纯 CPU）
-echo   3. CPU 高精度（较慢）
-set /p ACC="请选择 [1/2/3，直接回车=1]: "
-if "%ACC%"=="" set ACC=1
-set GPU_FLAG=--gpu
-if "%ACC%"=="2" set GPU_FLAG=--no-gpu
-if "%ACC%"=="3" set GPU_FLAG=--no-gpu --cpu-high-accuracy
-
-echo.
-echo [系列配置]
-echo   1. 全力回避 Flag 酱 (flag_chan_vertical)
-echo   2. 超能力高校 (parako_vertical_jackblock)
-echo   3. 通用竖屏自动 (generic_vertical_auto)
-set /p PR="请选择 [1/2/3，直接回车=1]: "
-if "%PR%"=="" set PR=1
-set PROFILE=flag_chan_vertical
-if "%PR%"=="2" set PROFILE=parako_vertical_jackblock
-if "%PR%"=="3" set PROFILE=generic_vertical_auto
-
-echo.
-echo [翻译方式]
-echo   1. 免费 Gemini API（...8LVA 安全校验）
-echo   2. 导出免 Key 网页翻译包 (web_prompt)
-echo   3. 仅打轴 (none)
-set /p TR="请选择 [1/2/3，直接回车=1]: "
-if "%TR%"=="" set TR=1
-set TR_ARGS=--translate gemini_free --env "{env_file}" --key-suffix 8LVA
-if "%TR%"=="2" set TR_ARGS=--translate web_prompt
-if "%TR%"=="3" set TR_ARGS=--translate none
-
-echo.
-set /p VID="请把视频文件或文件夹拖进窗口后按回车: "
-if "%VID%"=="" exit /b 1
-%PY% -m autosub run %VID% --profile %PROFILE% %GPU_FLAG% %TR_ARGS% --burn
-echo.
-pause
+"{LOCAL_CUDA_PYTHON}" -m autosub ui
 """
     _write_crlf(dist_root / "5070Ti_CUDA_启动打轴机.bat", bat_menu)
 
@@ -257,35 +155,31 @@ def build_all(dist_root: Path | None = None, create_zips: bool = True) -> dict:
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== Building Route-1 Portable DirectML Package ===", flush=True)
-    py_zip = _download(PY_EMBED_URL, cache_dir / f"python-{PY_EMBED_VER}-embed-amd64.zip")
-    get_pip = _download(GET_PIP_URL, cache_dir / "get-pip.py")
-
+    py_exe = str(py_dir / "python.exe")
     if not (py_dir / "python.exe").exists():
+        py_zip = _download(PY_EMBED_URL, cache_dir / f"python-{PY_EMBED_VER}-embed-amd64.zip")
+        get_pip = _download(GET_PIP_URL, cache_dir / "get-pip.py")
         py_dir.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(py_zip, "r") as zf:
             zf.extractall(py_dir)
-
-    # Enable site-packages and parent app root import inside embedded python312._pth
-    pth_files = list(py_dir.glob("python*._pth"))
-    if pth_files:
-        pth = pth_files[0]
-        zip_name = next((p.name for p in py_dir.glob("python*.zip")), "python312.zip")
-        _write_crlf(pth, f"{zip_name}\n.\n..\nLib\\site-packages\nimport site\n")
-
-    py_exe = str(py_dir / "python.exe")
-    if not (py_dir / "Scripts" / "pip.exe").exists():
-        print("  [安装] bootstrap pip ...", flush=True)
-        subprocess.run([py_exe, str(get_pip), "--no-warn-script-location"], check=True)
-
-    # Install minimal portable packages (DirectML GPU + CPU fallback, zero PyTorch/PyQt)
-    print(f"  [安装] {', '.join(PORTABLE_PACKAGES)} ...", flush=True)
-    subprocess.run(
-        [
-            py_exe, "-m", "pip", "install", "--upgrade", "--no-warn-script-location",
-            "--disable-pip-version-check", *PORTABLE_PACKAGES,
-        ],
-        check=True,
-    )
+        pth_files = list(py_dir.glob("python*._pth"))
+        if pth_files:
+            pth = pth_files[0]
+            zip_name = next((p.name for p in py_dir.glob("python*.zip")), "python312.zip")
+            _write_crlf(pth, f"{zip_name}\n.\n..\nLib\\site-packages\nimport site\n")
+        if not (py_dir / "Scripts" / "pip.exe").exists():
+            print("  [安装] bootstrap pip ...", flush=True)
+            subprocess.run([py_exe, str(get_pip), "--no-warn-script-location"], check=True)
+        print(f"  [安装] {', '.join(PORTABLE_PACKAGES)} ...", flush=True)
+        subprocess.run(
+            [
+                py_exe, "-m", "pip", "install", "--upgrade", "--no-warn-script-location",
+                "--disable-pip-version-check", *PORTABLE_PACKAGES,
+            ],
+            check=True,
+        )
+    else:
+        print("  [复用] 已安装嵌入式 Python 3.12 + DirectML 依赖，跳过下载", flush=True)
 
     # Copy pure source, fonts, base models, ffmpeg/ffprobe, and .env.example
     _copy_clean_autosub(app_root, pkg_dir)

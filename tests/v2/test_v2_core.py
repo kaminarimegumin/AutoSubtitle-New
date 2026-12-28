@@ -1868,6 +1868,26 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIn("profiles", data)
         self.assertIn("flag_chan_vertical", data["profiles"])
 
+    def test_ui_server_serves_html_and_probe_api(self):
+        import json, threading, urllib.request
+        from autosub.ui_server import create_ui_server
+        srv = create_ui_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+            self.assertIn("AutoSubtitle v2", html)
+            self.assertIn("开启 GPU 加速", html)
+            self.assertIn("不使用 GPU 加速", html)
+            self.assertIn("CPU 高精度（较慢）", html)
+            probe = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/probe", timeout=5).read().decode("utf-8"))
+            self.assertIn("gpu_available", probe)
+            self.assertIn("profiles", probe)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

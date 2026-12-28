@@ -1,0 +1,427 @@
+# -*- coding: utf-8 -*-
+"""Zero-dependency local desktop UI server for AutoSubtitle v2 (stdlib ThreadingHTTPServer).
+
+Works identically in the local RTX 5070 Ti CUDA environment and the Python 3.12 Embeddable
+portable green package. Launches as a clean borderless Edge/Chrome `--app` desktop window.
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from autosub.bridge.player_api import export_tracks_json
+from autosub.cli import _burn_preview, _gather_probe_info
+from autosub.config.profiles import load_profile
+from autosub.core.ass_io import embed_multiborder, write_master_ass
+from autosub.core.layout import layout_tracks
+from autosub.core.video_io import probe_video
+from autosub.runtime_paths import get_app_root
+from autosub.timing.det_track import run_det_track
+from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
+from autosub.translate.api_translator import translate_tracks
+from autosub.translate.prompt_pack import export_web_prompt_pack
+
+_UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
+_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm"}
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def _find_sample_preview() -> str:
+    app_root = get_app_root()
+    for cand in (
+        app_root.parent / "test_val_videos" / "user_live" / "pd5id7ZwvjE_cn_preview.mp4",
+        app_root.parent / "test_val_videos" / "blind_round2" / "pa8PJMVV2JE_cn_preview.mp4",
+        app_root.parent / "test_val_videos" / "blind_round2" / "uCJKeirxUho_cn_preview.mp4",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _pick_local_video() -> str:
+    # 1) Try native tkinter file dialog
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title="选择视频文件",
+            filetypes=[("视频文件", "*.mp4 *.mkv *.mov *.webm *.avi"), ("所有文件", "*.*")],
+        )
+        root.destroy()
+        return str(selected or "")
+    except Exception:
+        pass
+    # 2) Fallback: PowerShell Windows Forms OpenFileDialog (works in Python Embeddable!)
+    if os.name == "nt":
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Filter = '视频文件|*.mp4;*.mkv;*.mov;*.webm;*.avi|所有文件|*.*'; "
+            "$d.Title = '选择视频文件'; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                capture_output=True, text=True, timeout=120,
+            )
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _update_job(job_id: str, **updates: Any) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        log_msg = updates.pop("log", None)
+        if log_msg:
+            job["logs"].append(str(log_msg))
+            if len(job["logs"]) > 200:
+                job["logs"] = job["logs"][-200:]
+        job.update(updates)
+
+
+def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any]) -> None:
+    try:
+        vp = Path(str(payload.get("video_path", "")).strip().strip('"'))
+        if not vp.is_file():
+            _update_job(job_id, done=True, error=f"找不到视频文件：{vp}")
+            return
+
+        profile_key = str(payload.get("profile") or "flag_chan_vertical")
+        use_gpu = bool(payload.get("use_gpu", True))
+        cpu_hq = bool(payload.get("cpu_high_accuracy", False))
+        tr_mode = str(payload.get("translate") or "web_prompt")
+        do_burn = bool(payload.get("burn", False))
+
+        base_cfg = load_profile(profile_key)
+        cfg, hw = apply_hardware_preset(
+            base_cfg,
+            use_gpu=use_gpu,
+            cpu_high_accuracy=cpu_hq,
+            probe_result=cached_probe if use_gpu else None,
+        )
+        _update_job(
+            job_id,
+            progress=0.05,
+            stage=f"已就绪：{hw['mode_label']}",
+            log=f"[硬件] {hw['message']} ({hw['det_limit_side_len']}px / {hw['sample_fps']}fps / {hw['rec_model']})",
+        )
+
+        meta = probe_video(vp)
+        det = OnnxDetector(
+            cfg.timing.det_model,
+            device=cfg.timing.device,
+            limit_side_len=cfg.timing.det_limit_side_len,
+            det_thresh=cfg.timing.det_thresh,
+            box_thresh=cfg.timing.box_thresh,
+            unclip_ratio=cfg.timing.unclip_ratio,
+            cpu_threads=cfg.timing.cpu_threads,
+        )
+        rec = OnnxRecognizer(
+            cfg.timing.rec_model,
+            cfg.timing.rec_dict,
+            device=cfg.timing.device,
+            cpu_threads=cfg.timing.cpu_threads,
+        )
+
+        def _on_prog(frac: float, msg: str) -> None:
+            mapped = 0.08 + 0.62 * max(0.0, min(1.0, float(frac)))
+            _update_job(job_id, progress=round(mapped, 3), stage=f"正在打轴识别：{msg}")
+
+        t0 = time.perf_counter()
+        tracks, tel = run_det_track(vp, cfg, detector=det, recognizer=rec, on_progress=_on_prog)
+        layout_tracks(tracks, meta, cfg)
+        dt = time.perf_counter() - t0
+        active = [t for t in tracks if t.kind != "decor"]
+        _update_job(
+            job_id,
+            progress=0.74,
+            stage=f"打轴完成（{len(active)} 条，{tel['speed_x']:.2f}×）",
+            log=f"[打轴] 耗时 {dt:.2f}s ({tel['speed_x']:.2f}x) | 轨数={len(active)} | 后端={tel['det_provider']}/{tel['rec_provider']}",
+        )
+
+        out_dir = vp.parent
+        stem = vp.stem
+        outputs: list[str] = []
+
+        jp_master = out_dir / f"{stem}.jp.master.ass"
+        jp_final = out_dir / f"{stem}.jp.final.ass"
+        ocr_txt = out_dir / f"{stem}_ocr.txt"
+        write_master_ass(tracks, meta, cfg, jp_master)
+        embed_multiborder(jp_master, cfg, jp_final)
+        ocr_txt.write_text(
+            "\n".join(
+                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}) {t.jp_text}"
+                for t in active
+            ) + "\n",
+            encoding="utf-8",
+        )
+        outputs.extend([str(jp_final), str(ocr_txt)])
+
+        burn_ass = jp_final
+        burn_out = out_dir / f"{stem}_ocr_preview.mp4"
+        if tr_mode == "web_prompt":
+            prompt_txt = out_dir / f"{stem}_prompt_pack.txt"
+            export_web_prompt_pack(tracks, cfg, out_path=prompt_txt)
+            outputs.append(str(prompt_txt))
+            _update_job(job_id, progress=0.84, stage="已导出免 Key 网页翻译包", log=f"[翻译] 已导出 {prompt_txt.name}")
+        elif tr_mode == "gemini_free":
+            _update_job(job_id, progress=0.78, stage="正在调用免费 Gemini 翻译…", log="[翻译] 开始调用免费 Gemini 链…")
+            env_path = get_app_root() / ".env"
+            _, tr_tel = translate_tracks(tracks, cfg, provider="gemini_free", env_path=env_path)
+            for _ in range(2):
+                missing = [t for t in tracks if t.kind != "decor" and not t.cn_text.strip()]
+                if not missing:
+                    break
+                time.sleep(2.0)
+                translate_tracks(missing, cfg, provider="gemini_free", env_path=env_path)
+            layout_tracks(tracks, meta, cfg)
+            cn_master = out_dir / f"{stem}.cn.master.ass"
+            cn_final = out_dir / f"{stem}.cn.final.ass"
+            tr_txt = out_dir / f"{stem}_translated.txt"
+            write_master_ass(tracks, meta, cfg, cn_master)
+            embed_multiborder(cn_master, cfg, cn_final)
+            tr_txt.write_text(
+                "\n".join(
+                    f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text}  =>  {t.cn_text}"
+                    for t in active
+                ) + "\n",
+                encoding="utf-8",
+            )
+            matched = sum(1 for t in active if t.cn_text.strip())
+            outputs.extend([str(cn_final), str(tr_txt)])
+            burn_ass = cn_final
+            burn_out = out_dir / f"{stem}_cn_preview.mp4"
+            _update_job(
+                job_id,
+                progress=0.86,
+                stage=f"翻译完成（{matched}/{len(active)}）",
+                log=f"[翻译] 免费 Gemini 完成：{matched}/{len(active)} ({tr_tel['elapsed_sec']}s)",
+            )
+
+        tracks_json = out_dir / f"{stem}.tracks.json"
+        export_tracks_json(tracks, meta, cfg, tracks_json)
+        outputs.append(str(tracks_json))
+
+        preview_mp4 = ""
+        if do_burn:
+            _update_job(job_id, progress=0.90, stage=f"正在压制预览成片 {burn_out.name} …", log=f"[压制] ffmpeg -> {burn_out.name}")
+            _burn_preview(vp, burn_ass, burn_out)
+            outputs.append(str(burn_out))
+            preview_mp4 = str(burn_out)
+            _update_job(job_id, log=f"[完成] 已生成预览：{burn_out.name}")
+
+        _update_job(
+            job_id,
+            progress=1.0,
+            stage=f"全部完成（共 {len(active)} 条字幕，{dt:.1f}s）",
+            done=True,
+            outputs=outputs,
+            preview_mp4=preview_mp4,
+            summary={"tracks": len(active), "speed_x": tel["speed_x"], "elapsed_sec": round(dt, 2)},
+        )
+    except Exception as exc:
+        _update_job(job_id, done=True, error=str(exc), log=f"[错误] {type(exc).__name__}: {exc}")
+
+
+def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTTPServer:
+    probe_cache = _gather_probe_info()
+    probe_cache["sample_preview"] = _find_sample_preview()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                raw = _UI_HTML_PATH.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path == "/api/probe":
+                self._send_json(probe_cache)
+                return
+
+            if parsed.path == "/api/status":
+                qs = urllib.parse.parse_qs(parsed.query)
+                jid = (qs.get("job_id") or [""])[0]
+                with _JOBS_LOCK:
+                    job = _JOBS.get(jid)
+                    if not job:
+                        self._send_json({"error": "job not found"}, status=404)
+                        return
+                    self._send_json(dict(job))
+                return
+
+            if parsed.path == "/api/media":
+                qs = urllib.parse.parse_qs(parsed.query)
+                raw_path = (qs.get("path") or [""])[0]
+                p = Path(raw_path)
+                if not p.is_file() or p.suffix.lower() not in _MEDIA_EXTS:
+                    self.send_error(HTTPStatus.NOT_FOUND, "media not found")
+                    return
+                size = p.stat().st_size
+                ctype = mimetypes.guess_type(str(p))[0] or "video/mp4"
+                range_hdr = self.headers.get("Range")
+                start, end = 0, size - 1
+                status = 200
+                if range_hdr and range_hdr.startswith("bytes="):
+                    rng = range_hdr.replace("bytes=", "").split(",")[0].strip()
+                    s_part, e_part = rng.split("-", 1)
+                    if s_part:
+                        start = int(s_part)
+                    if e_part:
+                        end = min(size - 1, int(e_part))
+                    if start >= size or start > end:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                    status = 206
+                length = end - start + 1
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(length))
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                with open(p, "rb") as f:
+                    f.seek(start)
+                    rem = length
+                    while rem > 0:
+                        chunk = f.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                        rem -= len(chunk)
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "not found")
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/pick-file":
+                self._send_json({"path": _pick_local_video()})
+                return
+
+            if parsed.path == "/api/open-folder":
+                body = self._read_json()
+                p = Path(str(body.get("path", "")))
+                if os.name == "nt" and p.exists():
+                    if p.is_file():
+                        subprocess.Popen(["explorer", f"/select,{p}"])
+                    else:
+                        subprocess.Popen(["explorer", str(p)])
+                self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/run":
+                body = self._read_json()
+                jid = uuid.uuid4().hex[:10]
+                with _JOBS_LOCK:
+                    _JOBS[jid] = {
+                        "job_id": jid,
+                        "progress": 0.02,
+                        "stage": "正在排队…",
+                        "logs": [],
+                        "done": False,
+                        "error": "",
+                        "outputs": [],
+                        "preview_mp4": "",
+                        "summary": {},
+                    }
+                th = threading.Thread(target=_run_job, args=(jid, body, probe_cache), daemon=True)
+                th.start()
+                self._send_json({"job_id": jid})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "not found")
+
+    try:
+        return ThreadingHTTPServer((host, port), Handler)
+    except OSError:
+        return ThreadingHTTPServer((host, 0), Handler)
+
+
+def _open_app_window(url: str) -> None:
+    if os.name == "nt":
+        for browser in (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ):
+            if Path(browser).is_file():
+                try:
+                    subprocess.Popen(
+                        [browser, f"--app={url}", "--window-size=1140,780", "--disable-extensions"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+                except Exception:
+                    pass
+    webbrowser.open(url)
+
+
+def launch_ui(host: str = "127.0.0.1", port: int = 18765, open_window: bool = True) -> int:
+    srv = create_ui_server(host, port)
+    actual_port = srv.server_address[1]
+    url = f"http://{host}:{actual_port}"
+    print(f"AutoSubtitle v2 界面已启动：{url}", flush=True)
+    if open_window:
+        threading.Timer(0.25, _open_app_window, args=(url,)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0

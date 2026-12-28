@@ -267,7 +267,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--env", default="", help=".env 文件路径（用于 gemini_free）")
     sp_run.add_argument("--key-suffix", default="", help="可选 GEMINI_API_KEY 尾号安全校验")
     sp_run.set_defaults(func=_cmd_run)
+
+    sp_ui = sub.add_parser("ui", help="启动干净的本地桌面打轴机界面")
+    sp_ui.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    sp_ui.add_argument("--port", type=int, default=18765, help="监听端口（默认 18765）")
+    sp_ui.add_argument("--no-browser", action="store_true", help="仅启动服务不自动弹窗")
+    sp_ui.set_defaults(func=_cmd_ui)
     return p
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from autosub.ui_server import launch_ui
+    return launch_ui(host=args.host, port=args.port, open_window=not args.no_browser)
 
 
 def main(argv: list[str] | None = None) -> int:

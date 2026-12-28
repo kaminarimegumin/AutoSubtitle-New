@@ -278,3 +278,16 @@ Measured real pure-CPU (8-thread cap) speed & RAM on P3 (`v2-exp-p3-final-polish
     - Portable DirectML Auto-GPU (`960px / 5fps / rec_small`): **`15.35s (1.98×)`**, `DmlExecutionProvider`, `19` tracks (probe `3.27s`).
     - Portable `--no-gpu` CPU (`640px / 4fps / rec_small`): **`18.62s (1.63×)`**, `CPUExecutionProvider`, `22` tracks.
     - Local 5070 Ti CUDA (`960px / 5fps / rec_medium + v5`): **`18.21s (1.67×)`**, `CUDAExecutionProvider`, `22` tracks (probe `4.28s`).
+
+## Workspace Cleanup & Clean Desktop Studio UI (`v2-exp-clean-desktop-ui`)
+
+Safely organized the workspace and added a zero-dependency local desktop-style UI (`Edge/Chrome --app` window):
+- **Safe Reversible Cleanup**:
+  - Archived **97** legacy top-level directories/files from `d:\AutoSubtitle\` into `d:\AutoSubtitle\_archive_legacy\` (zero deletions; preserved `AutoSubtitle_New`, `test_raw_videos`, `test_val_videos`, and `.workbuddy`).
+  - Moved **10** debug audit/verify directories into `d:\AutoSubtitle\test_val_videos\_debug_cache\`.
+  - Cleaned **10** `__pycache__` folders and `dist_v2/_cache`.
+- **Clean Desktop Studio UI (`autosub/ui_server.py`, `autosub/ui/index.html`, `autosub/cli.py ui`)**:
+  - Pure stdlib `ThreadingHTTPServer` (zero extra packages — works identically in `GPTSoVits312` CUDA and Python 3.12 Embeddable DirectML green package).
+  - Features live hardware detection badge, **`开启 GPU 加速`** (auto-selected when probe passes) / **`不使用 GPU 加速（纯 CPU）`** / **`CPU 高精度（较慢）`**, native Windows file picker (`tkinter` + PowerShell `OpenFileDialog` fallback), Range-seeking `<video>` preview player, real-time progress bar & collapsible logs, and one-click Explorer output folder opener.
+  - Updated `启动打轴机.bat` (portable DirectML) and `5070Ti_CUDA_启动打轴机.bat` to launch `python -m autosub ui` directly.
+- **Verification**: **88/88 unit tests PASS** (`11.906s`, `+1` new UI HTTP/API test), portable zip refreshed (`353.8 MB`).
