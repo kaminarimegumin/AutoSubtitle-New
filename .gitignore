@@ -28,5 +28,6 @@ dist_*/
 *.py[cod]
 *.spec.bak
 _tmp*/
+dropped_videos/
 .DS_Store
 Thumbs.db

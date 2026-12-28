@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -35,7 +36,16 @@ from autosub.translate.api_translator import translate_tracks
 from autosub.translate.prompt_pack import export_web_prompt_pack
 
 _UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
-_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm"}
+_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
+_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+_INVALID_FNAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_upload_filename(raw_name: str) -> tuple[str, str]:
+    base = Path(str(raw_name or "").replace("\\", "/")).name
+    clean = _INVALID_FNAME_RE.sub("_", base).strip(" .")
+    suffix = Path(clean).suffix.lower()
+    return clean, suffix
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 
@@ -363,6 +373,54 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/api/pick-file":
                 self._send_json({"path": _pick_local_video()})
+                return
+
+            if parsed.path == "/api/upload":
+                qs = urllib.parse.parse_qs(parsed.query)
+                raw_name = (qs.get("filename") or [""])[0] or urllib.parse.unquote(self.headers.get("X-Filename") or "")
+                clean_name, suffix = _sanitize_upload_filename(raw_name)
+                if not clean_name or suffix not in _MEDIA_EXTS:
+                    self._send_json({"error": "仅支持 mp4 / mkv / mov / webm / avi 视频文件"}, status=400)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._send_json({"error": "上传文件为空"}, status=400)
+                    return
+                if length > _MAX_UPLOAD_BYTES:
+                    self._send_json({"error": "视频文件超过 2GB 限制，请直接点浏览文件选择本地路径"}, status=413)
+                    return
+                drop_dir = get_app_root() / "dropped_videos"
+                drop_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = drop_dir / f".{uuid.uuid4().hex}.part"
+                written = 0
+                try:
+                    with open(tmp_path, "wb") as f:
+                        rem = length
+                        while rem > 0:
+                            chunk = self.rfile.read(min(65536, rem))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            rem -= len(chunk)
+                            written += len(chunk)
+                    if written <= 0:
+                        tmp_path.unlink(missing_ok=True)
+                        self._send_json({"error": "上传文件为空"}, status=400)
+                        return
+                    dst = drop_dir / clean_name
+                    try:
+                        os.replace(tmp_path, dst)
+                    except PermissionError:
+                        dst = drop_dir / f"{Path(clean_name).stem}_{uuid.uuid4().hex[:6]}{suffix}"
+                        os.replace(tmp_path, dst)
+                except Exception as exc:
+                    tmp_path.unlink(missing_ok=True)
+                    self._send_json({"error": f"导入失败：{exc}"}, status=500)
+                    return
+                self._send_json({"path": str(dst.resolve()), "filename": dst.name, "size": written})
                 return
 
             if parsed.path == "/api/open-folder":

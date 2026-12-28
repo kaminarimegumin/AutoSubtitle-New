@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AutoSubtitle v2 · 智能打轴机</title>
+  <title>AutoSubtitle v2 · 灰风字幕组</title>
   <style>
     :root {
       --bg: #f5f6f8;
@@ -161,6 +161,23 @@
       margin-bottom: 8px;
       letter-spacing: 0.2px;
     }
+
+    .dropzone {
+      border: 1.5px dashed var(--border-strong);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      padding: 14px 12px;
+      text-align: center;
+      cursor: pointer;
+      margin-bottom: 10px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone:hover { border-color: var(--accent); background: #f8fbff; }
+    .dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); }
+    .dropzone.uploading { border-color: var(--accent); background: var(--accent-soft); cursor: wait; }
+    .dropzone-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+    .dropzone-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .player-wrap.dragover { outline: 2px dashed var(--accent); outline-offset: -3px; }
 
     .path-row {
       display: flex;
@@ -490,11 +507,6 @@
       word-break: break-all;
     }
 
-    .footer-note {
-      font-size: 11.5px;
-      color: var(--subtle);
-      text-align: center;
-    }
   </style>
 </head>
 <body>
@@ -504,7 +516,7 @@
         <div class="brand-mark">A2</div>
         <div>
           <h1>AutoSubtitle v2</h1>
-          <p>本地打轴 · 原色取色 · 智能防撞字</p>
+          <p>灰风字幕组</p>
         </div>
       </div>
       <div id="hwPill" class="hw-pill">
@@ -520,8 +532,12 @@
             <span>选择视频</span>
             <span id="fileHint" style="font-weight:400;color:var(--subtle);">支持 mp4 / mkv / mov</span>
           </div>
+          <div id="dropZone" class="dropzone" title="拖拽视频文件到这里导入，或点击选择文件">
+            <div class="dropzone-title" id="dropTitle">拖拽视频到这里导入</div>
+            <div class="dropzone-sub" id="dropSub">支持直接拖入 mp4 / mkv / mov / webm / avi，也可点击浏览或粘贴路径</div>
+          </div>
           <div class="path-row">
-            <input id="videoPath" type="text" placeholder="点击右侧浏览，或粘贴本地视频路径">
+            <input id="videoPath" type="text" placeholder="拖入视频自动填充，或粘贴本地路径">
             <button id="pickBtn" class="btn" type="button">浏览文件</button>
           </div>
         </div>
@@ -583,7 +599,7 @@
           <div class="stage-meta" id="stageMeta">等待选择视频</div>
         </div>
 
-        <div class="player-wrap">
+        <div id="playerWrap" class="player-wrap">
           <video id="player" controls playsinline></video>
           <div class="empty-state" id="emptyState">
             <div class="empty-icon">▶</div>
@@ -614,8 +630,6 @@
         </details>
       </section>
     </main>
-
-    <div class="footer-note">纯视觉本地打轴 · 默认输出 .ass 字幕与 .tracks.json 轨道数据 · 关闭本窗口即停止</div>
   </div>
 
   <script>
@@ -724,6 +738,95 @@
         $("pickBtn").disabled = false;
       }
     });
+
+    const ALLOWED_EXTS = [".mp4", ".mkv", ".mov", ".webm", ".avi"];
+    const DEFAULT_DROP_TITLE = "拖拽视频到这里导入";
+    const DEFAULT_DROP_SUB = "支持直接拖入 mp4 / mkv / mov / webm / avi，也可点击浏览或粘贴路径";
+
+    function resetDropText() {
+      $("dropZone").classList.remove("uploading");
+      $("dropTitle").textContent = DEFAULT_DROP_TITLE;
+      $("dropSub").textContent = DEFAULT_DROP_SUB;
+    }
+
+    function uploadDroppedFile(file) {
+      if (!file) return;
+      const lower = (file.name || "").toLowerCase();
+      if (!ALLOWED_EXTS.some((ext) => lower.endsWith(ext))) {
+        $("errBanner").style.display = "block";
+        $("errBanner").textContent = "仅支持 mp4 / mkv / mov / webm / avi 视频文件。";
+        return;
+      }
+      $("errBanner").style.display = "none";
+      $("dropZone").classList.add("uploading");
+      $("dropTitle").textContent = "正在导入 " + file.name + " (0%)…";
+      $("dropSub").textContent = "正在保存到本地临时目录，请稍候";
+      $("runBtn").disabled = true;
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/upload?filename=" + encodeURIComponent(file.name), true);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.round((ev.loaded / ev.total) * 100);
+          $("dropTitle").textContent = "正在导入 " + file.name + " (" + pct + "%)…";
+        }
+      };
+      xhr.onload = () => {
+        $("dropZone").classList.remove("uploading");
+        $("runBtn").disabled = false;
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
+        if (xhr.status >= 200 && xhr.status < 300 && data.path) {
+          $("videoPath").value = data.path;
+          loadPlayer(data.path, "原片预览");
+          $("dropTitle").textContent = "已导入：" + (data.filename || file.name);
+          $("dropSub").textContent = "可继续拖拽新视频替换，或直接点击下方开始打轴";
+        } else {
+          resetDropText();
+          $("errBanner").style.display = "block";
+          $("errBanner").textContent = data.error || "拖拽导入失败，请尝试点击浏览文件。";
+        }
+      };
+      xhr.onerror = () => {
+        $("runBtn").disabled = false;
+        resetDropText();
+        $("errBanner").style.display = "block";
+        $("errBanner").textContent = "拖拽导入失败，请检查本地服务是否正常运行。";
+      };
+      xhr.send(file);
+    }
+
+    function bindDropTarget(el) {
+      let depth = 0;
+      el.addEventListener("dragenter", (e) => {
+        e.preventDefault();
+        depth += 1;
+        el.classList.add("dragover");
+      });
+      el.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        el.classList.add("dragover");
+      });
+      el.addEventListener("dragleave", (e) => {
+        e.preventDefault();
+        depth = Math.max(0, depth - 1);
+        if (depth === 0) el.classList.remove("dragover");
+      });
+      el.addEventListener("drop", (e) => {
+        e.preventDefault();
+        depth = 0;
+        el.classList.remove("dragover");
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) uploadDroppedFile(f);
+      });
+    }
+
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("drop", (e) => e.preventDefault());
+    bindDropTarget($("dropZone"));
+    bindDropTarget($("playerWrap"));
+    $("dropZone").addEventListener("click", () => $("pickBtn").click());
 
     $("videoPath").addEventListener("change", () => {
       const p = $("videoPath").value.trim().replace(/^"|"$/g, "");

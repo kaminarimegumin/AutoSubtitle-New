@@ -1878,6 +1878,10 @@ class TestUniversalAndTranslate(unittest.TestCase):
         try:
             html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
             self.assertIn("AutoSubtitle v2", html)
+            self.assertIn("灰风字幕组", html)
+            self.assertNotIn("本地打轴 · 原色取色 · 智能防撞字", html)
+            self.assertNotIn("纯视觉本地打轴", html)
+            self.assertIn("dropZone", html)
             self.assertIn("开启 GPU 加速", html)
             self.assertIn("不使用 GPU 加速", html)
             self.assertIn("CPU 高精度（较慢）", html)
@@ -1951,6 +1955,51 @@ class TestUniversalAndTranslate(unittest.TestCase):
                 self.assertIn("-m autosub ui", content)
                 self.assertIn("if errorlevel 1", content)
                 self.assertIn("pause", content)
+
+    def test_ui_server_upload_dropped_video_and_rejects_bad_ext(self):
+        import json, tempfile, threading, urllib.error, urllib.parse, urllib.request
+        from unittest.mock import patch
+        from autosub.ui_server import create_ui_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            with patch("autosub.ui_server.get_app_root", return_value=tmp_root):
+                srv = create_ui_server("127.0.0.1", 0)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/upload?filename=../sample_clip.mp4",
+                        data=b"fake-mp4-payload",
+                        method="POST",
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    with opener.open(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["filename"], "sample_clip.mp4")
+                    saved = Path(body["path"])
+                    self.assertEqual(saved.resolve(), (tmp_root / "dropped_videos" / "sample_clip.mp4").resolve())
+                    self.assertEqual(saved.read_bytes(), b"fake-mp4-payload")
+                    with opener.open(
+                        f"http://127.0.0.1:{port}/api/media?path=" + urllib.parse.quote(str(saved)),
+                        timeout=5,
+                    ) as mresp:
+                        self.assertEqual(mresp.read(), b"fake-mp4-payload")
+
+                    bad_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/upload?filename=bad.txt",
+                        data=b"hello",
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(bad_req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 400)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
 
 if __name__ == "__main__":
