@@ -708,6 +708,116 @@ class TestUniversalAndTranslate(unittest.TestCase):
             self.assertEqual(dlgs[0].jp_text, "RIGHT")
             self.assertGreaterEqual(dlgs[0].ocr_conf, 0.95)
 
+    def test_blank_frame_gibberish_strictly_blocked(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = False
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "blank_gib.mp4"
+            w, h, fps = 360, 640, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(72):  # 3.0s: 0..1s blank, 1..2s real sub, 2..3s blank
+                f = np.full((h, w, 3), (45, 45, 45), dtype=np.uint8)
+                if 24 <= i < 48:
+                    cv2.rectangle(f, (90, 410), (270, 450), (255, 255, 255), -1)
+                    cv2.rectangle(f, (96, 416), (264, 444), (20, 20, 20), -1)
+                    cv2.rectangle(f, (102, 422), (258, 438), (199, 200, 5), -1)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def __init__(self):
+                    self.n = 0
+                def detect(self, bgr):
+                    self.n += 1
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) >= 200:
+                        return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+                    # Erroneously fire on smooth blank frame!
+                    return [DetBox(100, 410, 220, 448, score=0.30)]
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    out = []
+                    for c in crops:
+                        gray = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY)
+                        if float(gray.max() - gray.min()) > 100:
+                            out.append(("はい", 0.92))
+                        else:
+                            out.append(("DO", 0.35))
+                    return out
+
+            tracks, tel = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=FakeRec())
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlgs), 1)
+            self.assertEqual(dlgs[0].jp_text, "はい")
+            self.assertGreaterEqual(tel["gibberish_dropped"], 1)
+
+    def test_snow_background_not_misclassified_as_card(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        # Smooth bright outdoor snow gradient (max_row_step << 22)
+        snow = np.zeros((1920, 1080, 3), dtype=np.uint8)
+        for y in range(1920):
+            v = int(min(245, 165 + (y / 1920.0) * 75))
+            snow[y, :, :] = (v, v, v)
+        cv2.rectangle(snow, (260, 1290), (820, 1380), (255, 255, 255), -1)
+        cv2.rectangle(snow, (270, 1300), (810, 1370), (20, 20, 20), -1)
+        cv2.rectangle(snow, (280, 1310), (800, 1360), (199, 200, 5), -1)
+        b_snow = DetBox(260, 1290, 820, 1380, score=0.95)
+        self.assertEqual(classify_box_kind(b_snow, snow, cfg, [b_snow], sec=12.5), "dialogue")
+
+        # Crisp rectangular semi-transparent pale white ability card (max_row_step >> 22)
+        card_img = np.full((1920, 1080, 3), (60, 60, 70), dtype=np.uint8)
+        cv2.rectangle(card_img, (0, 1332), (1080, 1520), (215, 215, 210), -1)
+        cv2.rectangle(card_img, (320, 1340), (760, 1440), (255, 255, 255), -1)
+        cv2.rectangle(card_img, (330, 1350), (750, 1430), (20, 20, 20), -1)
+        cv2.rectangle(card_img, (340, 1360), (740, 1420), (247, 157, 42), -1)
+        b_card = DetBox(320, 1340, 760, 1440, score=0.95)
+        self.assertEqual(classify_box_kind(b_card, card_img, cfg, [b_card], sec=32.0), "card")
+
+    def test_recall_first_keeps_real_short_167ms_flash(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = False
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "short167.mp4"
+            w, h, fps = 360, 640, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(48):
+                f = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+                if 16 <= i < 20:  # exact 4 frames = 167ms
+                    cv2.rectangle(f, (100, 400), (260, 444), (255, 255, 255), -1)
+                    cv2.rectangle(f, (106, 406), (254, 438), (20, 20, 20), -1)
+                    cv2.rectangle(f, (112, 412), (248, 432), (199, 200, 5), -1)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.90)]
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    return [("はい", 0.90) for _ in crops]
+
+            tracks, _ = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=FakeRec())
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlgs), 1)
+            self.assertEqual(dlgs[0].jp_text, "はい")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

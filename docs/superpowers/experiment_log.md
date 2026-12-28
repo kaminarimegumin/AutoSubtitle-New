@@ -49,3 +49,16 @@
 
 *\*Note: `gpu_delta` for `GPU_v5_cjk_recheck` captured concurrent desktop GPU activity on WDDM (`nvidia-smi` per-PID returned 0).*
 - **Decision**: Kept `rec_cjk_v5.onnx` as GPU `TimingConfig` default (won Train F1 **0.993**, Train OCR **97.8%**, Val F1 **0.919**, and fixed `富樫` via multi-crop recheck). Kept `PP-OCRv6_rec_small.onnx` as the undisputed CPU portable winner (**56× faster Rec on CPU** than `v6_medium`: 3.8s vs 211.7s). Documented `PP-OCRv6_rec_medium.onnx` as an optional high-kana-accuracy GPU preset (`94.2%` unseen Val OCR, **99.96%** on `色が変わってたわ`).
+
+## Recall-First + Strict Anti-Blank-Frame-Gibberish (`v2-exp-recall-anti-gibberish`)
+
+Changes: `det_thresh 0.22→0.20`, `box_thresh 0.32→0.28`, `min_track_ms 180→140` (vert) / `200→160` (horiz), `keyframe_heartbeat 4→3`, tighter empty-screen skip (`zone_diff<0.0025`), rectangular card edge step (`max_row_step>=22.0` fixes bright outdoor snow misclassified as card), and 3 anti-gibberish gates (`min_crop_contrast=18.0`, `min_ocr_conf=0.52`, `min_short_ocr_conf=0.68` on `len<=2, obs<=2`).
+
+| Tier / Split | Model Disk | Time (Speed) | Peak RAM | Avg CPU | Peak VRAM | F1 (P / R) | Recall (TP/GT) | Micro | sMAE / eMAE | Color % | JP OCR % | Extra / Low-Conf Gibberish (`<0.65`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`T6` GPU — Train** | 90.10 MB | 80.2s (1.48×) | 2080.2 MB | 3.06c | 1094.0 MB | **0.993** (**1.000** / 0.987) | **76/77 (98.7%)** | **12/12** | 12.0 / **4.9 ms** | 97.4%* | 96.4% | **0 extra**, **`polka=0`** (`02=1.000`, `04=1.000`) |
+| **`T6` GPU — Val** | 90.10 MB | 85.7s (1.71×) | 1827.3 MB | 2.76c | **990.0 MB** | **0.937** (0.890 / **0.990**) | **97/98 (99.0%)** | **13/13** | 13.0 / **14.5 ms** | **94.8%** | 91.4% | **12 extra, only 2 `<0.65`** (`末吉 0.56`, `Tr 0.57`) |
+| **`T3` CPU4 — Train** | **29.79 MB** | 226.8s (0.52×) | **918.9 MB** | 4.02c | **0.0 MB** | **0.968** (0.962 / 0.974) | **75/77 (97.4%)** | **12/12** | **2.2 / 12.7 ms** | **100.0%** | **96.4%** | **3 extra**, `polka=2` |
+| **`T3` CPU4 — Val** | **29.79 MB** | 271.4s (0.54×) | **661.9 MB** | 3.93c | **0.0 MB** | **0.880** (0.805 / **0.969**) | **95/98 (96.9%)** | **12/13** | 25.2 / **15.3 ms** | **95.8%** | 92.1% | Val F1 jumped **+0.092** vs initial blind `0.788`! |
+
+- **Combined 7-video `T6` Recall**: **`173 / 175` (`98.9%`)** with **0** blank-frame gibberish popups across all 7 videos (`02_guess_color` `F1=1.000`, `04_phone_ring` `F1=1.000`, `01_guess_number` `F1=0.980` with `0` extras).

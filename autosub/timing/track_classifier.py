@@ -58,7 +58,17 @@ def has_translucent_card_behind(bgr: np.ndarray, box: DetBox) -> bool:
     row_dark_uniform = float((dark_mask.mean(axis=1) > 0.72).mean())
     dark_card = (dark_ratio > 0.72 and row_dark_uniform > 0.50 and (above_luma - band_luma) >= 20.0)
     pale_card = (pale_ratio > 0.62 and row_pale_uniform > 0.50 and (band_luma - above_luma) >= 18.0)
-    return pale_card or luma_jump_card or dark_card
+    if not (pale_card or luma_jump_card or dark_card):
+        return False
+    # Require a crisp horizontal edge step (rectangular semi-transparent card) so smooth outdoor snow/sky never triggers!
+    win_y1 = max(0, y1 - 35)
+    win_y2 = min(h, y2 + 35)
+    if win_y2 - win_y1 >= 10:
+        g_rows = cv2.cvtColor(bgr[win_y1:win_y2, :], cv2.COLOR_BGR2GRAY).mean(axis=1)
+        max_row_step = float(np.max(np.abs(np.diff(g_rows)))) if len(g_rows) > 2 else 0.0
+        if max_row_step < 22.0:
+            return False
+    return True
 
 
 def has_subtitle_halo(bgr: np.ndarray, box: DetBox, require_white_halo: bool = True) -> bool:

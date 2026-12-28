@@ -69,8 +69,8 @@ class TimingConfig:
     rec_model: str = r"d:\AutoSubtitle\AutoSubtitle_New\models\ppocrv5\rec_cjk_v5.onnx"
     rec_dict: str = r"d:\AutoSubtitle\AutoSubtitle_New\models\ppocrv5\dict_cjk_v5.txt"
     det_limit_side_len: int = 960
-    det_thresh: float = 0.22
-    box_thresh: float = 0.32
+    det_thresh: float = 0.20
+    box_thresh: float = 0.28
     unclip_ratio: float = 1.6
     device: DeviceMode = "auto"
     cpu_threads: int = 0
@@ -78,14 +78,17 @@ class TimingConfig:
     flash_black_mean: float = 10.0
     flash_max_std: float = 6.0
     ring_capacity: int = 32
-    min_track_ms: int = 180
+    min_track_ms: int = 140
     color_split_hue_deg: float = 22.0
     pixel_split_diff: float = 18.0
     gap_bridge_ms: int = 220
     enable_keyframe_skip: bool = True
-    keyframe_heartbeat: int = 4
+    keyframe_heartbeat: int = 3
     skip_rec: bool = False
     rec_recheck_conf: float = 0.92
+    min_ocr_conf: float = 0.52
+    min_short_ocr_conf: float = 0.68
+    min_crop_contrast: float = 18.0
 
 
 @dataclass

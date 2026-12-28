@@ -272,6 +272,14 @@ class _ActiveTrack:
             self.diverse_crops.append(crop)
 
 
+def _crop_luma_contrast(crop: np.ndarray) -> float:
+    """Return robust grayscale contrast (P95 - P5). Blank/smooth frames fall well below 18."""
+    if crop is None or crop.size == 0 or crop.shape[0] < 4 or crop.shape[1] < 4:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    return float(np.percentile(gray, 95) - np.percentile(gray, 5))
+
+
 def _tight_trim_crop(crop: np.ndarray, px: int = 3) -> np.ndarray | None:
     if crop is None or crop.size == 0 or crop.shape[0] < 22 or crop.shape[1] < 28:
         return None
@@ -610,7 +618,7 @@ def run_det_track(
                 cur_white_px = int(cur_zone_halo.sum())
                 prev_white_px = int(prev_det_zone_halo.sum())
                 if not active:
-                    if zone_diff < 0.004 and cur_white_px < prev_white_px + 25:
+                    if zone_diff < 0.0025 and cur_white_px < prev_white_px + 12:
                         can_skip_det = True
                 else:
                     if zone_diff < 0.008:
@@ -856,16 +864,34 @@ def run_det_track(
                         tr.ocr_conf = voted_conf
     rec_time = time.perf_counter() - tr0
 
-    # Post-OCR cleanup: drop empty tracks and pure numeric prop boards (skip when skip_rec=True)
+    # Post-OCR cleanup: drop empty tracks, blank-frame low-contrast/low-conf gibberish, and pure numeric prop boards
     prelim: list[Track] = []
     empty_dropped = 0
+    gibberish_dropped = 0
     if cfg.timing.skip_rec:
         prelim = [tr for tr, _ in kept_ats]
     else:
-        for tr, _ in kept_ats:
+        for tr, at in kept_ats:
             txt = tr.jp_text.strip()
             if not txt and tr.kind != "decor":
                 empty_dropped += 1
+                continue
+            # Gate 1: blank/smooth low-contrast crop hallucination
+            if tr.kind != "decor" and _crop_luma_contrast(at.best_crop) < cfg.timing.min_crop_contrast:
+                gibberish_dropped += 1
+                continue
+            # Gate 2: global low-confidence gibberish (runs AFTER multi-crop recheck!)
+            if tr.kind != "decor" and tr.ocr_conf < cfg.timing.min_ocr_conf:
+                gibberish_dropped += 1
+                continue
+            # Gate 3: fleeting 1-2 frame short-token garbage (e.g., transient 'A'/'DO' popups)
+            if (
+                tr.kind == "dialogue"
+                and len(txt) <= 2
+                and tr.obs_count <= 2
+                and tr.ocr_conf < cfg.timing.min_short_ocr_conf
+            ):
+                gibberish_dropped += 1
                 continue
             if tr.kind in ("note", "title") and _PURE_NUM_RE.match(txt):
                 decor_box_count += 1
@@ -960,6 +986,7 @@ def run_det_track(
         "flash_frames_skipped": flash_frames_skipped,
         "decor_boxes_filtered": decor_box_count,
         "empty_dropped": empty_dropped,
+        "gibberish_dropped": gibberish_dropped,
         "det_provider": getattr(detector, "provider", "custom"),
         "rec_provider": getattr(recognizer, "provider", "none" if cfg.timing.skip_rec else "custom"),
         "det_sec": round(det_time, 2),
