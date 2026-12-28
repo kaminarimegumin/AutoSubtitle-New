@@ -46,6 +46,67 @@ def _sanitize_upload_filename(raw_name: str) -> tuple[str, str]:
     clean = _INVALID_FNAME_RE.sub("_", base).strip(" .")
     suffix = Path(clean).suffix.lower()
     return clean, suffix
+
+
+_AI_STUDIO_KEY_URL = "https://aistudio.google.com/apikey"
+
+
+def _read_env_file_key(env_file: Path, key_name: str = "GEMINI_API_KEY") -> str:
+    if not env_file.is_file():
+        return ""
+    try:
+        raw = env_file.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return ""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        if k.strip() == key_name:
+            return v.strip().strip('"').strip("'")
+    return ""
+
+
+def _mask_api_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return ""
+    if len(k) >= 10:
+        return f"{k[:4]}…{k[-4:]}"
+    if len(k) >= 4:
+        return f"…{k[-4:]}"
+    return "***"
+
+
+def _get_gemini_key_status() -> dict[str, Any]:
+    app_root = get_app_root()
+    default_key = _read_env_file_key(app_root / ".env") or os.environ.get("GEMINI_API_KEY", "").strip()
+    custom_key = _read_env_file_key(app_root / ".env.local")
+    active_source = "custom" if custom_key else ("default" if default_key else "none")
+    return {
+        "has_default": bool(default_key),
+        "default_masked": _mask_api_key(default_key),
+        "has_custom": bool(custom_key),
+        "custom_masked": _mask_api_key(custom_key),
+        "active_source": active_source,
+        "studio_url": _AI_STUDIO_KEY_URL,
+    }
+
+
+def _save_custom_gemini_key(raw_key: str) -> dict[str, Any]:
+    k = str(raw_key or "").strip().strip('"').strip("'")
+    if "\n" in k or "\r" in k:
+        raise ValueError("API Key 不能包含换行符")
+    local_env = get_app_root() / ".env.local"
+    if not k:
+        local_env.unlink(missing_ok=True)
+    else:
+        local_env.write_text(
+            f"# 用户自定义 Gemini API Key（优先于 .env 默认 Key）\nGEMINI_API_KEY={k}\n",
+            encoding="utf-8",
+        )
+    return _get_gemini_key_status()
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 
@@ -125,7 +186,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         profile_key = str(payload.get("profile") or "flag_chan_vertical")
         use_gpu = bool(payload.get("use_gpu", True))
         cpu_hq = bool(payload.get("cpu_high_accuracy", False))
-        tr_mode = str(payload.get("translate") or "web_prompt")
+        tr_mode = str(payload.get("translate") or "gemini_free")
         do_burn = bool(payload.get("burn", False))
 
         base_cfg = load_profile(profile_key)
@@ -201,15 +262,30 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             outputs.append(str(prompt_txt))
             _update_job(job_id, progress=0.84, stage="已导出免 Key 网页翻译包", log=f"[翻译] 已导出 {prompt_txt.name}")
         elif tr_mode == "gemini_free":
-            _update_job(job_id, progress=0.78, stage="正在调用免费 Gemini 翻译…", log="[翻译] 开始调用免费 Gemini 链…")
-            env_path = get_app_root() / ".env"
-            _, tr_tel = translate_tracks(tracks, cfg, provider="gemini_free", env_path=env_path)
+            app_root = get_app_root()
+            env_path = app_root / ".env"
+            inline_key = str(payload.get("gemini_api_key") or "").strip()
+            if inline_key:
+                _save_custom_gemini_key(inline_key)
+                effective_key: str | None = inline_key
+                key_label = "自定义 Key"
+            else:
+                saved_custom = _read_env_file_key(app_root / ".env.local")
+                effective_key = saved_custom if saved_custom else None
+                key_label = "自定义 Key" if saved_custom else "默认 Key"
+            _update_job(
+                job_id,
+                progress=0.78,
+                stage="正在调用免费 Gemini 翻译…",
+                log=f"[翻译] 开始调用免费 Gemini 链（使用{key_label}）…",
+            )
+            _, tr_tel = translate_tracks(tracks, cfg, provider="gemini_free", env_path=env_path, api_key=effective_key)
             for _ in range(2):
                 missing = [t for t in tracks if t.kind != "decor" and not t.cn_text.strip()]
                 if not missing:
                     break
                 time.sleep(2.0)
-                translate_tracks(missing, cfg, provider="gemini_free", env_path=env_path)
+                translate_tracks(missing, cfg, provider="gemini_free", env_path=env_path, api_key=effective_key)
             layout_tracks(tracks, meta, cfg)
             cn_master = out_dir / f"{stem}.cn.master.ass"
             cn_final = out_dir / f"{stem}.cn.final.ass"
@@ -306,7 +382,7 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
                 return
 
             if parsed.path == "/api/probe":
-                self._send_json(probe_cache)
+                self._send_json(dict(probe_cache, gemini_key=_get_gemini_key_status()))
                 return
 
             if parsed.path == "/api/status":
@@ -371,6 +447,16 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/gemini-key":
+                body = self._read_json()
+                try:
+                    status = _save_custom_gemini_key(body.get("api_key", ""))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "gemini_key": status})
+                return
+
             if parsed.path == "/api/pick-file":
                 self._send_json({"path": _pick_local_video()})
                 return

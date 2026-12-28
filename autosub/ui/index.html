@@ -333,6 +333,50 @@
       color: var(--ink);
       box-shadow: 0 1px 3px rgba(16, 24, 40, 0.08);
     }
+    .api-key-box {
+      margin-top: 10px;
+      padding: 11px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-soft);
+    }
+    .api-key-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .api-key-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .key-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: #e5e7eb;
+      color: #4b5563;
+    }
+    .key-badge.ok { background: var(--ok-bg); color: var(--ok-ink); }
+    .key-badge.warn { background: var(--warn-bg); color: var(--warn-ink); }
+    .studio-link {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .studio-link:hover { text-decoration: underline; }
+    .api-key-row { display: flex; gap: 6px; }
+    .api-key-row input { height: 34px; font-size: 12.5px; }
+    .btn-sm { height: 34px; padding: 0 10px; font-size: 12px; }
+    .api-key-hint { margin-top: 6px; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
 
     .notice {
       font-size: 12px;
@@ -578,9 +622,24 @@
         <div class="section">
           <div class="label"><span>翻译方式</span></div>
           <div class="seg" id="trSeg">
-            <button type="button" data-val="web_prompt" class="active">免 Key 网页包</button>
-            <button type="button" data-val="gemini_free">免费 Gemini</button>
+            <button type="button" data-val="gemini_free" class="active">免费 Gemini</button>
+            <button type="button" data-val="web_prompt">免 Key 网页包</button>
             <button type="button" data-val="none">仅打轴</button>
+          </div>
+          <div id="apiKeyBox" class="api-key-box">
+            <div class="api-key-head">
+              <span class="api-key-label">
+                <span>Gemini API Key</span>
+                <span id="keyStatusBadge" class="key-badge">检测中</span>
+              </span>
+              <a id="studioLink" class="studio-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">获取 Key (Google AI Studio) ↗</a>
+            </div>
+            <div class="api-key-row">
+              <input id="geminiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="默认可直接使用，如需更换请粘贴新 Key">
+              <button id="saveKeyBtn" class="btn btn-sm" type="button">保存</button>
+              <button id="resetKeyBtn" class="btn btn-sm" type="button" style="display:none;">恢复默认</button>
+            </div>
+            <div id="apiKeyHint" class="api-key-hint">默认可直接使用，推荐更换为自己的免费 API Key，或在该 API Key 无法使用时更换。</div>
           </div>
           <label class="check-row">
             <input id="burnPreview" type="checkbox" checked>
@@ -643,7 +702,7 @@
     };
 
     const $ = (id) => document.getElementById(id);
-    let trMode = "web_prompt";
+    let trMode = "gemini_free";
     let pollTimer = null;
     let lastOutputTarget = "";
     let samplePath = "";
@@ -661,12 +720,93 @@
       el.addEventListener("change", () => setAccelUi(el.value));
     });
 
+    function updateApiKeyBoxVisibility() {
+      $("apiKeyBox").style.display = (trMode === "gemini_free") ? "block" : "none";
+    }
+
+    function renderGeminiKeyStatus(gk) {
+      if (!gk) return;
+      if (gk.studio_url) $("studioLink").href = gk.studio_url;
+      const badge = $("keyStatusBadge");
+      const resetBtn = $("resetKeyBtn");
+      const inp = $("geminiKeyInput");
+      const hint = $("apiKeyHint");
+      if (gk.active_source === "custom") {
+        badge.textContent = "自定义 " + gk.custom_masked;
+        badge.className = "key-badge ok";
+        resetBtn.style.display = "inline-block";
+        resetBtn.textContent = gk.has_default ? "恢复默认" : "清除";
+        inp.placeholder = "已保存自定义 Key（" + gk.custom_masked + "），粘贴新 Key 可覆盖";
+        hint.textContent = gk.has_default
+          ? "当前正在使用你的自定义 API Key；如需切回组内默认 Key，点「恢复默认」即可。"
+          : "当前正在使用你的自定义 API Key；如遇到限流或失效可随时更换。";
+      } else if (gk.active_source === "default") {
+        badge.textContent = "默认可用 " + gk.default_masked;
+        badge.className = "key-badge ok";
+        resetBtn.style.display = "none";
+        inp.placeholder = "默认可直接使用，如需更换请粘贴你的 API Key";
+        hint.textContent = "默认可直接使用（内置 " + gk.default_masked + "），推荐更换为自己的免费 API Key，或在该 API Key 无法使用时更换。";
+      } else {
+        badge.textContent = "未配置";
+        badge.className = "key-badge warn";
+        resetBtn.style.display = "none";
+        inp.placeholder = "请粘贴 Google AI Studio 免费 API Key";
+        hint.textContent = "尚未配置默认 API Key，请点击右上角前往 Google AI Studio 免费获取并粘贴保存。";
+      }
+    }
+
     $("trSeg").querySelectorAll("button").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("trSeg").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         trMode = btn.dataset.val;
+        updateApiKeyBoxVisibility();
       });
+    });
+
+    $("saveKeyBtn").addEventListener("click", async () => {
+      const val = $("geminiKeyInput").value.trim();
+      if (!val) {
+        $("geminiKeyInput").focus();
+        return;
+      }
+      $("saveKeyBtn").disabled = true;
+      try {
+        const res = await fetch("/api/gemini-key", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ api_key: val }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || "保存失败");
+        $("geminiKeyInput").value = "";
+        renderGeminiKeyStatus(data.gemini_key);
+        $("saveKeyBtn").textContent = "已保存";
+        setTimeout(() => { $("saveKeyBtn").textContent = "保存"; }, 1500);
+      } catch (e) {
+        $("errBanner").style.display = "block";
+        $("errBanner").textContent = e.message;
+      } finally {
+        $("saveKeyBtn").disabled = false;
+      }
+    });
+
+    $("resetKeyBtn").addEventListener("click", async () => {
+      $("resetKeyBtn").disabled = true;
+      try {
+        const res = await fetch("/api/gemini-key", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ api_key: "" }),
+        });
+        const data = await res.json();
+        if (res.ok && data.gemini_key) {
+          $("geminiKeyInput").value = "";
+          renderGeminiKeyStatus(data.gemini_key);
+        }
+      } finally {
+        $("resetKeyBtn").disabled = false;
+      }
     });
 
     function loadPlayer(filePath, titleText) {
@@ -716,6 +856,8 @@
           samplePath = data.sample_preview;
           $("sampleBtn").style.display = "inline-block";
         }
+        renderGeminiKeyStatus(data.gemini_key || {});
+        updateApiKeyBoxVisibility();
       } catch (e) {
         $("hwPillText").textContent = "环境检测失败";
       }
@@ -899,12 +1041,14 @@
         return;
       }
       const accel = document.querySelector('input[name="accel"]:checked').value;
+      const inlineGeminiKey = trMode === "gemini_free" ? $("geminiKeyInput").value.trim() : "";
       const payload = {
         video_path: videoPath,
         profile: $("profileSelect").value,
         use_gpu: accel === "gpu",
         cpu_high_accuracy: accel === "cpu" && $("cpuHq").checked,
         translate: trMode,
+        gemini_api_key: inlineGeminiKey,
         burn: $("burnPreview").checked,
       };
       $("runBtn").disabled = true;
@@ -924,6 +1068,10 @@
         const data = await res.json();
         if (!res.ok || data.error) {
           throw new Error(data.error || "启动失败");
+        }
+        if (inlineGeminiKey) {
+          $("geminiKeyInput").value = "";
+          fetch("/api/probe").then((r) => r.json()).then((d) => renderGeminiKeyStatus(d.gemini_key || {})).catch(() => {});
         }
         pollTimer = setInterval(() => pollStatus(data.job_id), 450);
       } catch (e) {

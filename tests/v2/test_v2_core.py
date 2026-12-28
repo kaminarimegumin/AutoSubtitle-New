@@ -1882,12 +1882,17 @@ class TestUniversalAndTranslate(unittest.TestCase):
             self.assertNotIn("本地打轴 · 原色取色 · 智能防撞字", html)
             self.assertNotIn("纯视觉本地打轴", html)
             self.assertIn("dropZone", html)
+            self.assertIn("https://aistudio.google.com/apikey", html)
+            self.assertIn("geminiKeyInput", html)
+            self.assertLess(html.index("免费 Gemini"), html.index("免 Key 网页包"))
             self.assertIn("开启 GPU 加速", html)
             self.assertIn("不使用 GPU 加速", html)
             self.assertIn("CPU 高精度（较慢）", html)
             probe = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/probe", timeout=5).read().decode("utf-8"))
             self.assertIn("gpu_available", probe)
             self.assertIn("profiles", probe)
+            self.assertIn("gemini_key", probe)
+            self.assertIn("studio_url", probe["gemini_key"])
         finally:
             srv.shutdown()
             srv.server_close()
@@ -1997,6 +2002,60 @@ class TestUniversalAndTranslate(unittest.TestCase):
                     with self.assertRaises(urllib.error.HTTPError) as ctx:
                         opener.open(bad_req, timeout=5)
                     self.assertEqual(ctx.exception.code, 400)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_ui_server_gemini_key_save_fallback_and_masking(self):
+        import json, os, tempfile, threading, urllib.request
+        from unittest.mock import patch
+        from autosub.ui_server import create_ui_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            (tmp_root / ".env").write_text("GEMINI_API_KEY=AIzaSyDefaultTestKey8LVA\n", encoding="utf-8")
+            env_clean = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+            with patch.dict(os.environ, env_clean, clear=True), \
+                 patch("autosub.ui_server.get_app_root", return_value=tmp_root):
+                srv = create_ui_server("127.0.0.1", 0)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    raw_probe = opener.open(f"http://127.0.0.1:{port}/api/probe", timeout=5).read().decode("utf-8")
+                    self.assertNotIn("DefaultTestKey", raw_probe)
+                    gk = json.loads(raw_probe)["gemini_key"]
+                    self.assertEqual(gk["active_source"], "default")
+                    self.assertTrue(gk["has_default"])
+                    self.assertFalse(gk["has_custom"])
+                    self.assertEqual(gk["default_masked"], "AIza…8LVA")
+
+                    save_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/gemini-key",
+                        data=json.dumps({"api_key": "AIzaSyCustomUserKey9XYZ"}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    raw_save = opener.open(save_req, timeout=5).read().decode("utf-8")
+                    self.assertNotIn("CustomUserKey", raw_save)
+                    sgk = json.loads(raw_save)["gemini_key"]
+                    self.assertEqual(sgk["active_source"], "custom")
+                    self.assertEqual(sgk["custom_masked"], "AIza…9XYZ")
+                    self.assertTrue((tmp_root / ".env.local").is_file())
+                    self.assertIn("DefaultTestKey", (tmp_root / ".env").read_text(encoding="utf-8"))
+
+                    reset_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/gemini-key",
+                        data=json.dumps({"api_key": ""}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    rgk = json.loads(opener.open(reset_req, timeout=5).read().decode("utf-8"))["gemini_key"]
+                    self.assertEqual(rgk["active_source"], "default")
+                    self.assertFalse(rgk["has_custom"])
+                    self.assertTrue(rgk["has_default"])
+                    self.assertFalse((tmp_root / ".env.local").exists())
                 finally:
                     srv.shutdown()
                     srv.server_close()
