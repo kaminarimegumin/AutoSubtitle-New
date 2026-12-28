@@ -38,6 +38,30 @@ from autosub.timing.track_classifier import classify_box_kind
 
 _PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+]+$")
 _RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！]+$")
+_SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
+
+
+def _is_stray_single_ascii_ghost(tr: Track, peers: list[Track]) -> bool:
+    """Drop bare single Latin letters ('N', 'm', 'J', 'T') from art/hair/stripe false positives
+    when overlapping a real multi-char dialogue or short/lower-confidence.
+    Preserves digits ('1', '666'), multi-char ASCII ('OK', 'NG'), and all CJK/kana lines.
+    """
+    if tr.kind != "dialogue":
+        return False
+    txt = tr.jp_text.strip()
+    if not _SINGLE_ASCII_LETTER_RE.match(txt):
+        return False
+    dur_ms = tr.end_ms - tr.start_ms
+    if dur_ms < 550 or tr.ocr_conf < 0.85:
+        return True
+    return any(
+        o is not tr
+        and o.kind == "dialogue"
+        and len(o.jp_text.strip()) >= 2
+        and o.start_ms < tr.end_ms - 60
+        and tr.start_ms < o.end_ms - 60
+        for o in peers
+    )
 
 
 def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -1006,7 +1030,7 @@ def run_det_track(
             if tr.kind == "note" and len(txt) <= 1 and (txt in "•●・·-—_.,!?" or txt.isascii()):
                 decor_box_count += 1
                 continue
-            if tr.kind == "note" and len(txt) <= 1 and tr.bbox[0] >= 0.50:
+            if tr.kind == "note" and len(txt) <= 1 and ((0.5 * (tr.bbox[0] + tr.bbox[2])) >= 0.48 or (tr.end_ms - tr.start_ms) < 450):
                 decor_box_count += 1
                 continue
             if tr.kind == "note" and len(txt) <= 2 and tr.obs_count <= 2 and tr.ocr_conf < 0.85:
@@ -1039,6 +1063,9 @@ def run_det_track(
             and tr.color_mode == "uncolored"
             and _ascii_noise_re.match(txt)
         ):
+            decor_box_count += 1
+            continue
+        if _is_stray_single_ascii_ghost(tr, prelim):
             decor_box_count += 1
             continue
         filtered.append(tr)

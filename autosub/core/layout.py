@@ -166,8 +166,29 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             elif tr.placement == "above_jp":
                 tr.pos_y = max(line_step, int(round(ay1 * ph)) - gap_px)
 
-    # Resolve simultaneous vertical dialogue stacking: group genuinely concurrent multi-row lines only!
+    # Resolve simultaneous vertical dialogue stacking: clique-constrained vertical coupling
+    # so long-lived upper tracks never transitively cascade non-overlapping sequential lines.
     if cfg.is_vertical and len(dlg_tracks) > 1:
+        def _cn_band(tr: Track) -> tuple[int, int]:
+            if tr.placement == "below_jp":
+                return (tr.pos_y, tr.pos_y + line_step)
+            return (tr.pos_y - line_step, tr.pos_y)
+
+        def _is_concurrent(a: Track, b: Track) -> bool:
+            ov_ms = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+            min_dur = max(1, min(a.end_ms - a.start_ms, b.end_ms - b.start_ms))
+            return (ov_ms >= 180 or ov_ms >= 0.40 * min_dur) and _vertical_iou(a, b) < 0.50
+
+        def _is_vertically_coupled(a: Track, b: Track) -> bool:
+            vgap = max(a.bbox[1] - b.bbox[3], b.bbox[1] - a.bbox[3])
+            if vgap > 0.16:
+                return False
+            if vgap <= 0.06:
+                return True
+            a0, a1 = _cn_band(a)
+            b0, b1 = _cn_band(b)
+            return min(a1, b1) - max(a0, b0) > -10
+
         visited: set[str] = set()
         for t in dlg_tracks:
             if t.id in visited:
@@ -180,17 +201,13 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                 for o in dlg_tracks:
                     if o.id in visited:
                         continue
-                    ov_ms = min(cur.end_ms, o.end_ms) - max(cur.start_ms, o.start_ms)
-                    min_dur = max(1, min(cur.end_ms - cur.start_ms, o.end_ms - o.start_ms))
-                    if not (ov_ms >= 180 or ov_ms >= 0.40 * min_dur):
+                    if not _is_vertically_coupled(cur, o):
                         continue
-                    if _vertical_iou(cur, o) >= 0.50:
+                    if not all(_is_concurrent(m, o) for m in cluster):
                         continue
-                    vgap = max(cur.bbox[1] - o.bbox[3], o.bbox[1] - cur.bbox[3])
-                    if vgap <= 0.16:
-                        visited.add(o.id)
-                        cluster.append(o)
-                        queue.append(o)
+                    visited.add(o.id)
+                    cluster.append(o)
+                    queue.append(o)
             if len(cluster) <= 1:
                 continue
             # Sort top-to-bottom matching JP speaker order

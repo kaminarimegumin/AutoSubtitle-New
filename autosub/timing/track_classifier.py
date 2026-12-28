@@ -190,6 +190,10 @@ def classify_box_kind(
     ):
         return "title"
 
+    # --- Giant art/prop/manga-panel boxes (no single-line vertical subtitle exceeds 15.5% of frame height) ---
+    if cfg.is_vertical and hn > 0.155:
+        return "decor"
+
     # --- Dense frame guard: during >10-box clutter scenes, strictly demand subtitle halo ---
     halo = has_subtitle_halo(
         bgr,
@@ -203,6 +207,9 @@ def classify_box_kind(
     # --- Top-left / top-edge unboxed notes & date watermark ---
     if yc < 0.14 and (xc < 0.45 or wn < 0.35):
         if not cfg.classifier.enable_top_notes:
+            return "decor"
+        y1_norm = box.y1 / max(1.0, h)
+        if y1_norm < 0.015 or hn > 0.095:
             return "decor"
         if wn < 0.055 and hn < 0.025:
             return "decor"

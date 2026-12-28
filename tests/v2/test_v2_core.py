@@ -1220,7 +1220,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertTrue(fc.classifier.require_dark_outline)
         self.assertFalse(fc.classifier.enable_top_notes)
         self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
-        self.assertEqual(len(fc.palette), 5)
+        self.assertEqual(len(fc.palette), 10)
 
     def test_top_frame_edge_hair_blob_rejected_universally(self):
         cfg = load_profile("_universal_base")
@@ -1322,6 +1322,78 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIn("お前は後で", texts)
         self.assertIn("職員室に来い！", texts)
         self.assertNotIn("T", texts)
+
+    def test_long_lived_upper_logo_never_cascades_sequential_dialogues(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 95000)
+        t_logo = Track("t_logo", "dialogue", 85042, 90333, (0.25, 0.428, 0.75, 0.524), jp_text="JPR東海")
+        seq = [
+            Track("s1", "dialogue", 85250, 85833, (0.20, 0.625, 0.80, 0.687), jp_text="行一"),
+            Track("s2", "dialogue", 85833, 86833, (0.20, 0.627, 0.80, 0.687), jp_text="行二"),
+            Track("s3", "dialogue", 86833, 88208, (0.20, 0.625, 0.80, 0.687), jp_text="行三"),
+            Track("s4", "dialogue", 88208, 90000, (0.20, 0.632, 0.80, 0.688), jp_text="行四"),
+        ]
+        layout_tracks([t_logo] + seq, meta, cfg)
+        self.assertEqual(t_logo.placement, "below_jp")
+        self.assertTrue(all(t.placement == "above_jp" for t in seq))
+        self.assertEqual(len({t.pos_y for t in seq}), 1)
+        self.assertLess(t_logo.pos_y, seq[0].pos_y)
+
+        # Simultaneous 3-speaker block must still stack cleanly top-to-bottom
+        st1 = Track("st1", "dialogue", 1000, 2000, (0.25, 0.58, 0.75, 0.63), jp_text="一")
+        st2 = Track("st2", "dialogue", 1000, 2000, (0.25, 0.65, 0.75, 0.70), jp_text="二")
+        st3 = Track("st3", "dialogue", 1000, 2000, (0.25, 0.72, 0.75, 0.77), jp_text="三")
+        layout_tracks([st1, st2, st3], meta, cfg)
+        self.assertLess(st1.pos_y, st2.pos_y)
+        self.assertLess(st2.pos_y, st3.pos_y)
+
+    def test_giant_vertical_art_box_and_top_edge_note_rejected_even_with_halo(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        bg = np.full((1920, 1080, 3), (75, 80, 85), dtype=np.uint8)
+
+        def _make_halo_box(x1: int, y1: int, x2: int, y2: int) -> DetBox:
+            cv2.rectangle(bg, (x1, y1), (x2, y2), (255, 255, 255), -1)
+            ix1, iy1 = x1 + 12, y1 + 12
+            ix2, iy2 = x2 - 12, y2 - 12
+            if ix2 > ix1 and iy2 > iy1:
+                cv2.rectangle(bg, (ix1, iy1), (ix2, iy2), (18, 18, 18), -1)
+            cx1, cy1 = x1 + 24, y1 + 24
+            cx2, cy2 = x2 - 24, y2 - 24
+            if cx2 > cx1 and cy2 > cy1:
+                cv2.rectangle(bg, (cx1, cy1), (cx2, cy2), (220, 180, 90), -1)
+            return DetBox(float(x1), float(y1), float(x2), float(y2), score=0.95)
+
+        b_huge = _make_halo_box(30, 500, 1050, 1441)   # hn=0.490
+        b_tall = _make_halo_box(300, 600, 670, 974)    # hn=0.195
+        b_prop = _make_halo_box(280, 800, 740, 1103)   # hn=0.158
+        b_top_edge = _make_halo_box(380, 0, 720, 401)  # y1=0, hn=0.209
+        b_top_tall = _make_halo_box(380, 38, 600, 224) # y1=38, hn=0.097
+        b_ok = _make_halo_box(150, 1200, 930, 1440)    # hn=0.125, wn=0.722 (wide expressive dialogue)
+
+        for bad in (b_huge, b_tall, b_prop, b_top_edge, b_top_tall):
+            self.assertEqual(classify_box_kind(bad, bg, cfg, [bad], sec=20.0), "decor")
+        self.assertEqual(classify_box_kind(b_ok, bg, cfg, [b_ok], sec=20.0), "dialogue")
+
+    def test_stray_single_ascii_letter_ghost_filter(self):
+        from autosub.timing.det_track import _is_stray_single_ascii_ghost
+        peer_a = Track("p1", "dialogue", 5125, 5958, (0.20, 0.65, 0.80, 0.74), jp_text="わ、わかった", ocr_conf=0.98)
+        peer_b = Track("p2", "dialogue", 24625, 25333, (0.20, 0.65, 0.80, 0.74), jp_text="塗りに来たんだ!", ocr_conf=0.97)
+        peer_c = Track("p3", "dialogue", 12000, 13200, (0.20, 0.65, 0.80, 0.74), jp_text="うわー……", ocr_conf=0.95)
+        peers = [peer_a, peer_b, peer_c]
+
+        g_n = Track("gn", "dialogue", 5208, 5667, (0.30, 0.65, 0.42, 0.72), jp_text="N", ocr_conf=0.74)
+        g_m = Track("gm", "dialogue", 24875, 25167, (0.30, 0.60, 0.56, 0.73), jp_text="m", ocr_conf=0.97)
+        g_t = Track("gt", "dialogue", 12100, 12800, (0.30, 0.65, 0.40, 0.72), jp_text="T", ocr_conf=0.95)
+        self.assertTrue(_is_stray_single_ascii_ghost(g_n, peers))
+        self.assertTrue(_is_stray_single_ascii_ghost(g_m, peers))
+        self.assertTrue(_is_stray_single_ascii_ghost(g_t, peers))
+
+        keep_num = Track("kn", "dialogue", 5200, 5500, (0.30, 0.65, 0.40, 0.72), jp_text="1", ocr_conf=0.96)
+        keep_ok = Track("ko", "dialogue", 5200, 5500, (0.30, 0.65, 0.45, 0.72), jp_text="OK", ocr_conf=0.96)
+        keep_jp = Track("kj", "dialogue", 5200, 5500, (0.30, 0.65, 0.40, 0.72), jp_text="あ", ocr_conf=0.96)
+        keep_solo = Track("ks", "dialogue", 40000, 40800, (0.30, 0.65, 0.42, 0.72), jp_text="A", ocr_conf=0.96)
+        for tr in (keep_num, keep_ok, keep_jp, keep_solo):
+            self.assertFalse(_is_stray_single_ascii_ghost(tr, peers))
 
 
 if __name__ == "__main__":
