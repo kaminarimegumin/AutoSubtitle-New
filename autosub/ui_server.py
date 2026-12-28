@@ -2,7 +2,7 @@
 """Zero-dependency local desktop UI server for AutoSubtitle v2 (stdlib ThreadingHTTPServer).
 
 Works identically in the local RTX 5070 Ti CUDA environment and the Python 3.12 Embeddable
-portable green package. Launches as a clean borderless Edge/Chrome `--app` desktop window.
+portable green package. Opens in the system default browser by default (with optional `--app` desktop window).
 """
 from __future__ import annotations
 
@@ -10,9 +10,11 @@ import json
 import mimetypes
 import os
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from http import HTTPStatus
@@ -247,6 +249,17 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         _update_job(job_id, done=True, error=str(exc), log=f"[错误] {type(exc).__name__}: {exc}")
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that avoids silent Windows double-bind and silences client aborts."""
+
+    allow_reuse_address = os.name != "nt"
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTTPServer:
     probe_cache = _gather_probe_info()
     probe_cache["sample_preview"] = _find_sample_preview()
@@ -339,7 +352,7 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
                             break
                         try:
                             self.wfile.write(chunk)
-                        except (BrokenPipeError, ConnectionResetError):
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                             break
                         rem -= len(chunk)
                 return
@@ -386,9 +399,24 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
             self.send_error(HTTPStatus.NOT_FOUND, "not found")
 
     try:
-        return ThreadingHTTPServer((host, port), Handler)
+        return _QuietThreadingHTTPServer((host, port), Handler)
     except OSError:
-        return ThreadingHTTPServer((host, 0), Handler)
+        return _QuietThreadingHTTPServer((host, 0), Handler)
+
+
+def _is_existing_ui_server(host: str, port: int, timeout: float = 0.6) -> bool:
+    if port <= 0:
+        return False
+    url = f"http://{host}:{port}/api/probe"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+        return isinstance(data, dict) and "gpu_available" in data and "profiles" in data
+    except Exception:
+        return False
 
 
 def _open_app_window(url: str) -> None:
@@ -408,16 +436,47 @@ def _open_app_window(url: str) -> None:
                     return
                 except Exception:
                     pass
+    webbrowser.open_new_tab(url)
+
+
+def _open_in_browser(url: str, app_window: bool = False) -> None:
+    if app_window:
+        _open_app_window(url)
+        return
+    try:
+        if webbrowser.open_new_tab(url):
+            return
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            os.startfile(url)  # type: ignore[attr-defined]
+            return
+        except Exception:
+            pass
     webbrowser.open(url)
 
 
-def launch_ui(host: str = "127.0.0.1", port: int = 18765, open_window: bool = True) -> int:
+def launch_ui(
+    host: str = "127.0.0.1",
+    port: int = 18765,
+    open_window: bool = True,
+    app_window: bool = False,
+) -> int:
+    if port > 0 and _is_existing_ui_server(host, port):
+        url = f"http://{host}:{port}"
+        print(f"AutoSubtitle v2 已在运行，直接打开：{url}", flush=True)
+        if open_window:
+            _open_in_browser(url, app_window=app_window)
+        return 0
+
     srv = create_ui_server(host, port)
     actual_port = srv.server_address[1]
     url = f"http://{host}:{actual_port}"
     print(f"AutoSubtitle v2 界面已启动：{url}", flush=True)
+    print("提示：请保持此黑框窗口开启，关闭本窗口将停止本地打轴服务。", flush=True)
     if open_window:
-        threading.Timer(0.25, _open_app_window, args=(url,)).start()
+        threading.Timer(0.25, _open_in_browser, args=(url, app_window)).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

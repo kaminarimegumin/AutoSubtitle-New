@@ -75,7 +75,13 @@ def _write_portable_launchers(out_dir: Path) -> None:
 chcp 65001 >nul
 title AutoSubtitle v2 打轴机（通用 GPU/CPU 版）
 cd /d "%~dp0"
+echo 正在启动 AutoSubtitle v2，稍后将自动在默认浏览器中打开 http://127.0.0.1:18765 ...
 "%~dp0python\\python.exe" -m autosub ui
+if errorlevel 1 (
+  echo.
+  echo [启动失败] 请把上方错误信息截图反馈。
+  pause
+)
 """
     _write_crlf(out_dir / "启动打轴机.bat", interactive_bat)
 
@@ -99,7 +105,7 @@ pause
 ================================================================================
 
 1. 快速使用
-   - 方法 A（推荐）：双击「启动打轴机.bat」按提示选择：
+   - 方法 A（推荐）：双击「启动打轴机.bat」会自动在系统默认浏览器中打开本地界面（http://127.0.0.1:18765），在界面内可选择：
        1) 开启 GPU 加速（自动检测 NVIDIA/AMD/Intel 显卡；失败自动切换纯 CPU）
        2) 不使用 GPU 加速（纯 CPU）
        3) CPU 高精度（较慢，需先解压 HQ 模型扩展包到 models/ 目录）
@@ -125,7 +131,13 @@ def _write_local_cuda_launchers(app_root: Path, dist_root: Path) -> None:
 chcp 65001 >nul
 title AutoSubtitle v2 本机 5070 Ti CUDA 满血版
 cd /d "{app_root}"
+echo 正在启动 AutoSubtitle v2，稍后将自动在默认浏览器中打开 http://127.0.0.1:18765 ...
 "{LOCAL_CUDA_PYTHON}" -m autosub ui
+if errorlevel 1 (
+  echo.
+  echo [启动失败] 请检查 Python 环境或上方错误信息。
+  pause
+)
 """
     _write_crlf(dist_root / "5070Ti_CUDA_启动打轴机.bat", bat_menu)
 

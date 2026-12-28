@@ -271,14 +271,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ui = sub.add_parser("ui", help="启动干净的本地桌面打轴机界面")
     sp_ui.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     sp_ui.add_argument("--port", type=int, default=18765, help="监听端口（默认 18765）")
-    sp_ui.add_argument("--no-browser", action="store_true", help="仅启动服务不自动弹窗")
+    sp_ui.add_argument("--no-browser", action="store_true", help="仅启动服务，不自动打开浏览器")
+    sp_ui.add_argument("--app", action="store_true", help="使用 Edge/Chrome 无地址栏独立应用窗口打开（默认在系统默认浏览器新标签页打开）")
     sp_ui.set_defaults(func=_cmd_ui)
     return p
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
     from autosub.ui_server import launch_ui
-    return launch_ui(host=args.host, port=args.port, open_window=not args.no_browser)
+    return launch_ui(
+        host=args.host,
+        port=args.port,
+        open_window=not args.no_browser,
+        app_window=bool(args.app),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

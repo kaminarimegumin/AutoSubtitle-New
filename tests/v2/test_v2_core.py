@@ -1888,6 +1888,70 @@ class TestUniversalAndTranslate(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_ui_open_in_browser_defaults_to_browser_tab_and_supports_app_flag(self):
+        from unittest.mock import patch
+        from autosub.cli import build_parser
+        from autosub.ui_server import _open_in_browser
+
+        url = "http://127.0.0.1:18765"
+        with patch("autosub.ui_server.webbrowser.open_new_tab", return_value=True) as m_tab, \
+             patch("autosub.ui_server._open_app_window") as m_app:
+            _open_in_browser(url, app_window=False)
+            m_tab.assert_called_once_with(url)
+            m_app.assert_not_called()
+
+        with patch("autosub.ui_server.webbrowser.open_new_tab", return_value=True) as m_tab, \
+             patch("autosub.ui_server._open_app_window") as m_app:
+            _open_in_browser(url, app_window=True)
+            m_app.assert_called_once_with(url)
+            m_tab.assert_not_called()
+
+        parser = build_parser()
+        default_args = parser.parse_args(["ui"])
+        self.assertFalse(default_args.app)
+        self.assertFalse(default_args.no_browser)
+        app_args = parser.parse_args(["ui", "--app", "--no-browser"])
+        self.assertTrue(app_args.app)
+        self.assertTrue(app_args.no_browser)
+
+    def test_ui_launch_reuses_running_server_on_same_port(self):
+        import socket, threading
+        from unittest.mock import patch
+        from autosub.ui_server import _is_existing_ui_server, create_ui_server, launch_ui
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+        self.assertFalse(_is_existing_ui_server("127.0.0.1", closed_port, timeout=0.2))
+
+        srv = create_ui_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            self.assertTrue(_is_existing_ui_server("127.0.0.1", port, timeout=1.0))
+            with patch("autosub.ui_server._open_in_browser") as m_open:
+                rc = launch_ui("127.0.0.1", port, open_window=True, app_window=False)
+                self.assertEqual(rc, 0)
+                m_open.assert_called_once_with(f"http://127.0.0.1:{port}", app_window=False)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_portable_launchers_have_error_pause_and_ui_cmd(self):
+        import tempfile
+        from autosub.packaging.build_portable import _write_local_cuda_launchers, _write_portable_launchers
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _write_portable_launchers(tmp)
+            _write_local_cuda_launchers(tmp, tmp)
+            for name in ("启动打轴机.bat", "5070Ti_CUDA_启动打轴机.bat"):
+                content = (tmp / name).read_text(encoding="utf-8")
+                self.assertIn("-m autosub ui", content)
+                self.assertIn("if errorlevel 1", content)
+                self.assertIn("pause", content)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
