@@ -15,7 +15,13 @@ import cv2
 import numpy as np
 
 from autosub.config.schema import ProjectConfig
-from autosub.core.color import extract_subtitle_color, extract_track_color_multiframe, stabilize_video_speaker_colors
+from autosub.core.color import (
+    assign_direct_sample_colors,
+    cluster_speaker_colors,
+    extract_subtitle_color,
+    extract_track_color_multiframe,
+    stabilize_video_speaker_colors,
+)
 from autosub.core.models import DetBox, Track, TrackKind
 from autosub.core.video_io import FrameRingBuffer, RawFrameWindow, iter_video_frames, probe_video
 from autosub.timing.det_track import (
@@ -273,21 +279,33 @@ def run_legacy_visual_with_telemetry(
             continue
         if at.top_crops:
             mf_res = extract_track_color_multiframe(
-                [c for _, c in at.top_crops], cfg.palette, max_delta_e=cfg.max_color_delta_e
+                [c for _, c in at.top_crops],
+                cfg.palette if cfg.color_policy == "palette" else [],
+                max_delta_e=cfg.max_color_delta_e,
+                hue_rescues=cfg.hue_rescues if cfg.color_policy == "palette" else [],
             )
             if mf_res is not None and mf_res.confidence >= 0.36:
                 tr.speaker_style = mf_res.matched_style
                 tr.color_hex = mf_res.hex_rgb
                 tr.color_mode = mf_res.mode
         # In pure zero-model mode, reject uncolored wide noise blobs that lack real subtitle tint
-        if tr.kind == "dialogue" and tr.speaker_style == "原文同色#正文#1" and dur_ms < 450:
+        if tr.kind == "dialogue" and tr.color_mode == "uncolored" and dur_ms < 450:
             decor_box_count += 1
             continue
         polished.append(tr)
 
     polished = merge_multiline_tracks(polished, time_tol_ms=160)
     polished = snap_hard_cut_boundaries(polished, snap_tol_ms=85)
-    polished = stabilize_video_speaker_colors(polished, cfg.palette, snap_delta_e=14.0)
+    if cfg.color_policy == "direct_sample":
+        polished = assign_direct_sample_colors(
+            polished,
+            cluster_delta_e=cfg.color_cluster_delta_e,
+            palette=cfg.palette,
+        )
+    elif cfg.color_policy == "palette":
+        polished = stabilize_video_speaker_colors(polished, cfg.palette, snap_delta_e=14.0)
+    elif cfg.color_policy == "auto_cluster":
+        polished = cluster_speaker_colors(polished, delta_e_thresh=cfg.color_cluster_delta_e)
     polished.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
     for i, tr in enumerate(polished, 1):
         tr.id = f"t_{i:04d}"

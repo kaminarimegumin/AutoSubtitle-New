@@ -62,3 +62,22 @@ Changes: `det_thresh 0.22→0.20`, `box_thresh 0.32→0.28`, `min_track_ms 180�
 | **`T3` CPU4 — Val** | **29.79 MB** | 271.4s (0.54×) | **661.9 MB** | 3.93c | **0.0 MB** | **0.880** (0.805 / **0.969**) | **95/98 (96.9%)** | **12/13** | 25.2 / **15.3 ms** | **95.8%** | 92.1% | Val F1 jumped **+0.092** vs initial blind `0.788`! |
 
 - **Combined 7-video `T6` Recall**: **`173 / 175` (`98.9%`)** with **0** blank-frame gibberish popups across all 7 videos (`02_guess_color` `F1=1.000`, `04_phone_ring` `F1=1.000`, `01_guess_number` `F1=0.980` with `0` extras).
+
+## Direct Raw-Subtitle Color Copy-Paste, Sub-Box Dedup, & `PP-OCRv6_rec_medium` Default (`v2-exp-direct-color-ocr-v6m`)
+
+Triggered by live unseen Short `TP9TqFaFxIw` user feedback (`①` color shift vs raw subtitle, `②` stray `T` & `間違えた…0`, `③` dropped line `29.12–30.38s くそ……`):
+- **Exact direct color copy-paste (`color_policy: "direct_sample"`, `color_cluster_delta_e: 10.0`)**: clusters ±1–3 RGB compression variance per speaker and writes each cluster's **exact median raw subtitle RGB** straight into ASS `Style` `PrimaryColour` (zero palette snapping shift!). Palette names are borrowed only as friendly style labels when hue & ΔE match closely; `parako_*.json` updated (`palette` preserved for optional legacy override).
+- **Per-frame & post-tracking sub-box dedup (`_dedup_overlapping_same_row` + `dedup_contained_tracks`)**: eliminates nested/overlapping edge sub-boxes (ghost `T` inside `うわー……`), preventing tiny high-score 1-char boxes from suppressing full-line boxes.
+- **Title fade stitching & spacing**: skips color-split check on `title` fades (merges duplicate opening title tail `0.00..2.67s` cleanly into 1 two-line title); widens vertical `gap_px` (`6→14 px`) for crisp separation above original Japanese subtitles.
+- **Evidence-aware Gate 2 (`contrast>=120.0`, `min_conf=0.48` for persistent colored dialogue) + vertical prop slip & giant non-halo rejection**: rescues stylized short lines (`29.12–30.38s くそ……`) while cleanly blocking vertical omikuji slips and large non-halo background blobs.
+- **Card-promotion guard**: rejects matching placeholder `"原文同色#正文#1"` before clustering runs (fixes `02_guess_color T37` & `04_phone_ring T20`).
+- **GPU default OCR upgraded**: switched `TimingConfig.rec_model` to `PP-OCRv6_rec_medium.onnx` (`82.62 MB` total, smaller disk & lower VRAM than `rec_cjk_v5.onnx` `90.10 MB`; CPU portable keeps `PP-OCRv6_rec_small.onnx` `29.79 MB`).
+
+| Tier / Config | Disk (Total) | Peak RAM | Avg CPU | Peak VRAM | Train Time (Rec) | Train F1 (TP/GT/Pred) | Train COL* | Train OCR | Val Time (Rec) | Val F1 (TP/GT/Pred) | Val COL* | Val OCR | `TP9TqFaFxIw` Live |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`T6_GPU_v6Medium` ★ (new GPU default)** | **82.62 MB** | 1880.2 MB | 3.18c | **1299 MB** | **43.0s** (0.66s) | **0.987** (76/77/77) | 96.1% | 95.5% | **47.3s** (0.48s) | **0.946** (96/98/105) | **95.8%** | **95.1%** | **28.4s (2.41×)** · `29s`✅ · `T`❌ · `titles=1` · **4/4 OCR fixed** |
+| `T6_GPU_v5CJK` | 90.10 MB | 1895.7 MB | 3.17c | 1415 MB | 47.0s (0.8s) | **0.993** (76/77/76) | 97.4% | **96.4%** | 57.1s (0.9s) | **0.946** (97/98/107) | 94.8% | 91.2% | 23.4s (2.92×) · `29s`✅ · `T`❌ · `titles=1` · 仍留 `めっちや/風/0` |
+| **`T3_CPU4_v6Small` ★ (CPU portable)** | **29.79 MB** | **755.5 MB** | 4.17c | **0.0 MB** | 115.3s (2.6s) | **0.968** (75/77/78) | **100.0%** | **96.4%** | 155.1s (3.0s) | **0.918** (95/98/109) | **95.8%** | 92.1% | **40.7s (1.68×)** · `29s`✅ · `T`❌ · `titles=1` |
+
+*\*`COL` measures semantic palette accuracy of each exact sampled RGB; actual ASS `PrimaryColour` vs raw subtitle is direct copy-paste (`ΔE = 0.0`). On `TP9TqFaFxIw`, `01_guess_number` `F1=1.000` (`26/26`), `02_guess_color` `F1=1.000` (`35/35`), `06_polka_beat` `0` clutter; `T3_CPU4` Val F1 jumped **+0.038** (`0.880→0.918`).*
+- **`TP9TqFaFxIw` final default rerun**: `VRAM 676 MB`, `37` dialogue + `1` merged title + `1` card (`能力：万里眼`), `gibberish_dropped=0`, exact colors: `#16DBC6` (`多多光#正文#1`, 21), `#7A2DDE` (`角色1#正文#1`, 7), `#C100A6` (`洋红#正文#1`, 6), `#8BBFCE` (`角色2#正文#1`, 3), `#EE7258` (`黑井正义#正文#1`, 1).

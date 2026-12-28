@@ -157,7 +157,7 @@ def classify_box_kind(
     hn = box.bh / max(1.0, h)
 
     # --- Trap 3 & 5: Vertical orientation (exam prose / manuscript / omikuji slips / kanji props) ---
-    if box.bh > 1.75 * box.bw and hn > 0.06:
+    if (box.bh > 1.75 * box.bw and hn > 0.06) or (box.bh > 1.25 * box.bw and hn >= 0.095):
         return "decor"
 
     # --- Trap 4: Steeply angled / radial rotated wheel digits or tilted SFX ---
@@ -202,6 +202,8 @@ def classify_box_kind(
     if y_lo <= yc <= y_hi:
         # Very narrow tiny isolated blobs (e.g., stray 1-digit UI counters) without halo -> decor
         if wn < 0.06 and hn < 0.028 and not halo:
+            return "decor"
+        if not halo and (hn > 0.11 or (cfg.classifier.require_white_halo and wn > 0.18 and hn > 0.095)):
             return "decor"
         if not halo and len(siblings) >= 6:
             return "decor"

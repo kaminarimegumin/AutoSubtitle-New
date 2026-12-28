@@ -24,7 +24,7 @@ def _fmt_ass_time(ms: int) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> list[str]:
+def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tuple[list[str], dict[str, str]]:
     pw, ph = cfg.reference_resolution
     sm, sn, st = cfg.style_main, cfg.style_note, cfg.style_title
     lines = [
@@ -46,48 +46,50 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> list
     inner_ass = rgb_to_ass_bgr(sm.inner_color)
     outer_ass = rgb_to_ass_bgr(sm.outer_color)
     bold_i = -1 if sm.bold else 0
-    emitted: set[str] = set()
+    emitted: dict[str, str] = {}
     lines.append(
         f"Style: {sm.name},{sm.font_name},{sm.font_size},{primary_ass},&H00FFFFFF,{inner_ass},&H00000000,"
         f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
         f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
     )
-    emitted.add(sm.name)
+    emitted[sm.name] = sm.primary_color.upper()
     if "原文同色#正文#1" not in emitted and tracks and any(t.speaker_style == "原文同色#正文#1" for t in tracks):
         lines.append(
             f"Style: 原文同色#正文#1,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{inner_ass},&H00000000,"
             f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
             f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
         )
-        emitted.add("原文同色#正文#1")
+        emitted["原文同色#正文#1"] = "#FFFFFF"
     if sm.outer_bord > 0:
         lines.append(
             f"Style: 白边框#正文#2,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{outer_ass},&H00000000,"
             f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.outer_bord},0,{sm.alignment},"
             f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
         )
-        emitted.add("白边框#正文#2")
-    # Named speaker palette styles
-    for p in cfg.palette:
-        if p.style_name in emitted:
-            continue
-        lines.append(
-            f"Style: {p.style_name},{sm.font_name},{sm.font_size},{p.ass_bgr},&H00FFFFFF,{inner_ass},&H00000000,"
-            f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
-            f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
-        )
-        emitted.add(p.style_name)
-    # Dynamic auto-clustered speaker styles (e.g. 角色1#正文#1, 角色2#正文#1)
+        emitted["白边框#正文#2"] = "#FFFFFF"
+    # Emit hardcoded palette styles ONLY when color_policy == "palette"
+    if cfg.color_policy == "palette":
+        for p in cfg.palette:
+            if p.style_name in emitted:
+                continue
+            lines.append(
+                f"Style: {p.style_name},{sm.font_name},{sm.font_size},{p.ass_bgr},&H00FFFFFF,{inner_ass},&H00000000,"
+                f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
+                f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+            )
+            emitted[p.style_name] = p.hex_rgb.upper()
+    # Dynamic exact-sampled or auto-clustered speaker styles (raw subtitle hex!)
     if tracks:
         for tr in tracks:
             if tr.kind not in ("dialogue", "card") or not tr.speaker_style or tr.speaker_style in emitted:
                 continue
+            hx = tr.color_hex.upper()
             lines.append(
-                f"Style: {tr.speaker_style},{sm.font_name},{sm.font_size},{rgb_to_ass_bgr(tr.color_hex)},&H00FFFFFF,{inner_ass},&H00000000,"
+                f"Style: {tr.speaker_style},{sm.font_name},{sm.font_size},{rgb_to_ass_bgr(hx)},&H00FFFFFF,{inner_ass},&H00000000,"
                 f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
                 f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
             )
-            emitted.add(tr.speaker_style)
+            emitted[tr.speaker_style] = hx
     # Note & title styles
     lines.append(
         f"Style: {sn.name},{sn.font_name},{sn.font_size},&H00FFFFFF,&H00FFFFFF,{rgb_to_ass_bgr(sn.inner_color)},"
@@ -104,7 +106,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> list
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    return lines
+    return lines, emitted
 
 
 def write_master_ass(
@@ -114,7 +116,7 @@ def write_master_ass(
     out_path: str | Path,
 ) -> Path:
     """Write single-layer editable .master.ass (preserving JP text in Effect field for review/translation)."""
-    lines = _build_header(cfg, tracks=tracks)
+    lines, emitted_style_hex = _build_header(cfg, tracks=tracks)
     # Optional JackBlock opening date watermark
     if cfg.date_watermark:
         wm_txt = f"原视频发布于{cfg.date_watermark}"
@@ -143,7 +145,9 @@ def write_master_ass(
         if tr.kind in ("dialogue", "card"):
             if cfg.style_main.white_core_mode or tr.color_mode == "white_core_ring":
                 tags += f"\\1c&H00FFFFFF&\\3c{rgb_to_ass_bgr(tr.color_hex)}"
-            elif style == "原文同色#正文#1" and tr.color_hex != "#FFFFFF":
+            elif style == "原文同色#正文#1" and tr.color_hex.upper() != "#FFFFFF":
+                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}"
+            elif cfg.color_policy == "direct_sample" and tr.color_hex.upper() != emitted_style_hex.get(style, ""):
                 tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}"
         prefix = f"{{{tags}}}" if tags else ""
         # On horizontal native bilingual, emit CN above JP

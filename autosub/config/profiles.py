@@ -83,7 +83,8 @@ def load_profile(key: str, overrides: dict[str, Any] | None = None) -> ProjectCo
     ]
     hue_rescues = [HueRescueRule(**r) for r in data.get("hue_rescues", [])]
     classifier = ClassifierConfig(**data.get("classifier", {}))
-    color_policy = data.get("color_policy", "palette")
+    color_policy = data.get("color_policy", "direct_sample")
+    color_cluster_delta_e = float(data.get("color_cluster_delta_e", 10.0))
     timing = TimingConfig(**data.get("timing", {}))
     translation = TranslationConfig(**data.get("translation", {}))
     ref_res = tuple(data["reference_resolution"])
@@ -100,6 +101,7 @@ def load_profile(key: str, overrides: dict[str, Any] | None = None) -> ProjectCo
         timing=timing,
         translation=translation,
         color_policy=color_policy,
+        color_cluster_delta_e=color_cluster_delta_e,
         hue_rescues=hue_rescues,
         classifier=classifier,
         date_watermark=data.get("date_watermark"),

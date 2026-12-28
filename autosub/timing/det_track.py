@@ -16,6 +16,7 @@ import numpy as np
 from autosub.config.schema import ProjectConfig
 from autosub.core.color import (
     ColorResult,
+    assign_direct_sample_colors,
     cie_delta_e,
     cluster_speaker_colors,
     extract_subtitle_color,
@@ -105,10 +106,83 @@ def _dedup_overlapping_same_row(boxes: list[DetBox]) -> list[DetBox]:
     kept: list[DetBox] = []
     for b in sorted(boxes, key=lambda x: x.score, reverse=True):
         bt = (b.x1, b.y1, b.x2, b.y2)
-        if any(_bbox_iou(bt, (k.x1, k.y1, k.x2, k.y2)) > 0.65 for k in kept):
-            continue
-        kept.append(b)
+        area_b = max(1e-6, b.bw * b.bh)
+        drop = False
+        replace_idx: int | None = None
+        for idx, k in enumerate(kept):
+            kt = (k.x1, k.y1, k.x2, k.y2)
+            if _bbox_iou(bt, kt) > 0.65:
+                drop = True
+                break
+            ix1, iy1 = max(b.x1, k.x1), max(b.y1, k.y1)
+            ix2, iy2 = min(b.x2, k.x2), min(b.y2, k.y2)
+            iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+            inter = iw * ih
+            if inter <= 0.0:
+                continue
+            y_ov = ih / max(1e-6, min(b.bh, k.bh))
+            if y_ov < 0.60:
+                continue
+            area_k = max(1e-6, k.bw * k.bh)
+            # Never let a tiny high-score 1-char sub-box kill a full-line box on the same row
+            if b.bw > k.bw * 1.8 and (inter / area_k) >= 0.65:
+                replace_idx = idx
+                break
+            if (inter / min(area_b, area_k)) >= 0.65:
+                drop = True
+                break
+            if (inter / area_b) >= 0.42 and b.bw < k.bw * 0.55:
+                drop = True
+                break
+        if replace_idx is not None:
+            kept[replace_idx] = b
+        elif not drop:
+            kept.append(b)
     kept.sort(key=lambda b: (b.y1, b.x1))
+    return kept
+
+
+def dedup_contained_tracks(tracks: list[Track]) -> list[Track]:
+    """Drop smaller sub-boxes / overlapping edge fragments contained inside a concurrent full-line track."""
+    if len(tracks) <= 1:
+        return tracks
+
+    def _area(t: Track) -> float:
+        return max(0.0, t.bbox[2] - t.bbox[0]) * max(0.0, t.bbox[3] - t.bbox[1])
+
+    kept: list[Track] = []
+    for tr in sorted(tracks, key=lambda t: (_area(t), t.ocr_conf), reverse=True):
+        if tr.kind not in ("dialogue", "title", "card"):
+            kept.append(tr)
+            continue
+        tr_w = max(1e-6, tr.bbox[2] - tr.bbox[0])
+        tr_h = max(1e-6, tr.bbox[3] - tr.bbox[1])
+        area_tr = tr_w * tr_h
+        drop = False
+        for k in kept:
+            if k.kind != tr.kind:
+                continue
+            t_ov = min(tr.end_ms, k.end_ms) - max(tr.start_ms, k.start_ms)
+            min_dur = max(1, min(tr.end_ms - tr.start_ms, k.end_ms - k.start_ms))
+            if (t_ov / float(min_dur)) < 0.60:
+                continue
+            ix1, iy1 = max(tr.bbox[0], k.bbox[0]), max(tr.bbox[1], k.bbox[1])
+            ix2, iy2 = min(tr.bbox[2], k.bbox[2]), min(tr.bbox[3], k.bbox[3])
+            iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+            inter = iw * ih
+            if inter <= 0.0:
+                continue
+            k_w = max(1e-6, k.bbox[2] - k.bbox[0])
+            k_h = max(1e-6, k.bbox[3] - k.bbox[1])
+            y_ov = ih / max(1e-6, min(tr_h, k_h))
+            if (inter / area_tr) >= 0.65:
+                drop = True
+                break
+            if y_ov >= 0.65 and (inter / area_tr) >= 0.42 and tr_w < k_w * 0.55:
+                drop = True
+                break
+        if not drop:
+            kept.append(tr)
     return kept
 
 
@@ -374,8 +448,8 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
             if abs(py - ty) > 0.65 * ph:
                 continue
             if _text_similar(prev.jp_text, tr.jp_text):
-                # Do not merge obviously different speakers
-                if prev.color_mode != "uncolored" and tr.color_mode != "uncolored":
+                # Do not merge obviously different speakers (titles can fade/shift color at their tail)
+                if prev.kind != "title" and prev.color_mode != "uncolored" and tr.color_mode != "uncolored":
                     if cie_delta_e(hex_to_rgb(prev.color_hex), hex_to_rgb(tr.color_hex)) > 26.0:
                         continue
                 hit = prev
@@ -877,11 +951,22 @@ def run_det_track(
                 empty_dropped += 1
                 continue
             # Gate 1: blank/smooth low-contrast crop hallucination
-            if tr.kind != "decor" and _crop_luma_contrast(at.best_crop) < cfg.timing.min_crop_contrast:
+            contrast = _crop_luma_contrast(at.best_crop)
+            if tr.kind != "decor" and contrast < cfg.timing.min_crop_contrast:
                 gibberish_dropped += 1
                 continue
-            # Gate 2: global low-confidence gibberish (runs AFTER multi-crop recheck!)
-            if tr.kind != "decor" and tr.ocr_conf < cfg.timing.min_ocr_conf:
+            # Gate 2: evidence-aware low-confidence gibberish (runs AFTER multi-crop recheck!)
+            # Persistent, high-contrast, colored halo subtitles stay kept even on stylized short lines (e.g. くそ……)
+            dur_ms = tr.end_ms - tr.start_ms
+            strong_visual_sub = (
+                tr.kind == "dialogue"
+                and tr.obs_count >= 3
+                and dur_ms >= 350
+                and contrast >= 120.0
+                and (cfg.color_policy == "monochrome" or tr.color_mode != "uncolored")
+            )
+            effective_min_conf = min(cfg.timing.min_ocr_conf, 0.48) if strong_visual_sub else cfg.timing.min_ocr_conf
+            if tr.kind != "decor" and tr.ocr_conf < effective_min_conf:
                 gibberish_dropped += 1
                 continue
             # Gate 3: fleeting 1-2 frame short-token garbage (e.g., transient 'A'/'DO' popups)
@@ -920,7 +1005,7 @@ def run_det_track(
         if (
             cfg.color_policy != "monochrome"
             and tr.kind == "dialogue"
-            and tr.speaker_style == "原文同色#正文#1"
+            and tr.color_mode == "uncolored"
             and _ascii_noise_re.match(txt)
         ):
             decor_box_count += 1
@@ -938,7 +1023,7 @@ def run_det_track(
                 or (-0.012 <= (c.bbox[1] - t.bbox[3]) <= 0.045)
             )
             and (
-                t.speaker_style == c.speaker_style
+                (t.speaker_style == c.speaker_style and t.speaker_style != "原文同色#正文#1")
                 or cie_delta_e(hex_to_rgb(t.color_hex), hex_to_rgb(c.color_hex)) <= 24.0
             )
             for c in cards_ref
@@ -951,25 +1036,32 @@ def run_det_track(
             abs(t.start_ms - c.start_ms) <= 250 and abs(t.end_ms - c.end_ms) <= 300
             and (-0.012 <= (c.bbox[1] - t.bbox[3]) <= 0.045)
             and (
-                t.speaker_style == c.speaker_style
+                (t.speaker_style == c.speaker_style and t.speaker_style != "原文同色#正文#1")
                 or cie_delta_e(hex_to_rgb(t.color_hex), hex_to_rgb(c.color_hex)) <= 24.0
             )
             for c in cards_ref2
         ):
             t.kind = "card"
 
-    # Timing polish pipeline + series-configurable color consistency / auto-clustering
+    # Timing polish pipeline + series-configurable color consistency / exact direct sampling
     polished = filtered if cfg.timing.skip_rec else merge_split_same_text_tracks(filtered, max_gap_ms=300)
+    polished = dedup_contained_tracks(polished)
     polished = merge_multiline_tracks(
         polished,
         time_tol_ms=160,
         allow_monochrome=(cfg.color_policy == "monochrome"),
     )
     polished = snap_hard_cut_boundaries(polished, snap_tol_ms=85)
-    if cfg.color_policy == "palette":
+    if cfg.color_policy == "direct_sample":
+        polished = assign_direct_sample_colors(
+            polished,
+            cluster_delta_e=cfg.color_cluster_delta_e,
+            palette=cfg.palette,
+        )
+    elif cfg.color_policy == "palette":
         polished = stabilize_video_speaker_colors(polished, cfg.palette, snap_delta_e=14.0)
     elif cfg.color_policy == "auto_cluster":
-        polished = cluster_speaker_colors(polished, delta_e_thresh=22.0)
+        polished = cluster_speaker_colors(polished, delta_e_thresh=cfg.color_cluster_delta_e)
 
     polished.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
     for i, tr in enumerate(polished, 1):

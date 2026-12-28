@@ -818,6 +818,161 @@ class TestUniversalAndTranslate(unittest.TestCase):
             self.assertEqual(len(dlgs), 1)
             self.assertEqual(dlgs[0].jp_text, "はい")
 
+    def test_direct_sample_exact_color_zero_shift(self):
+        from autosub.core.color import assign_direct_sample_colors
+        cfg = load_profile("parako_vertical_jackblock")
+        self.assertEqual(cfg.color_policy, "direct_sample")
+        t_p = Track("t1", "dialogue", 0, 1000, (0.2, 0.68, 0.8, 0.74), color_hex="#7A2DDE", color_mode="core_fill", jp_text="ひかるが黒で")
+        t_gb = Track("t2", "dialogue", 1000, 2000, (0.2, 0.68, 0.8, 0.74), color_hex="#8BBFCE", color_mode="core_fill", jp_text="平均化したら")
+        t_c1 = Track("t3", "dialogue", 2000, 3000, (0.2, 0.68, 0.8, 0.74), color_hex="#16DBC6", color_mode="core_fill", jp_text="1")
+        t_c2 = Track("t4", "dialogue", 3000, 4000, (0.2, 0.68, 0.8, 0.74), color_hex="#15DAC5", color_mode="core_fill", jp_text="ん?")
+        t_m = Track("t5", "dialogue", 4000, 5000, (0.2, 0.68, 0.8, 0.74), color_hex="#C100A6", color_mode="core_fill", jp_text="さあ")
+        assign_direct_sample_colors([t_p, t_gb, t_c1, t_c2, t_m], cluster_delta_e=cfg.color_cluster_delta_e, palette=cfg.palette)
+        self.assertEqual(t_c1.speaker_style, t_c2.speaker_style)
+        self.assertNotEqual(t_c1.color_hex, "#05C8C7")
+        self.assertNotEqual(t_gb.speaker_style, t_c1.speaker_style)
+        self.assertEqual(t_gb.color_hex, "#8BBFCE")
+        self.assertEqual(t_p.color_hex, "#7A2DDE")
+        self.assertEqual(t_m.color_hex, "#C100A6")
+        meta = VideoMeta("ds.mp4", 1080, 1920, 24.0, 120, 5000)
+        with tempfile.TemporaryDirectory() as td:
+            m = write_master_ass([t_p, t_gb, t_c1, t_c2, t_m], meta, cfg, Path(td) / "ds.master.ass")
+            f = embed_multiborder(m, cfg, Path(td) / "ds.final.ass")
+            m_txt = m.read_text(encoding="utf-8-sig")
+            f_txt = f.read_text(encoding="utf-8-sig")
+            self.assertIn("&H00CEBF8B", m_txt)
+            self.assertIn("&H00DE2D7A", m_txt)
+            self.assertIn("&H00A600C1", m_txt)
+            self.assertIn("&H00CEBF8B", f_txt)
+            self.assertIn("&H00DE2D7A", f_txt)
+            self.assertNotIn("&H00C7C805", m_txt)
+            self.assertNotIn("&H00FA5356", m_txt)
+
+    def test_nested_subbox_and_edge_fragment_suppressed(self):
+        from autosub.timing.det_track import _dedup_overlapping_same_row, dedup_contained_tracks
+        main_b = DetBox(0.305 * 1080, 0.687 * 1920, 0.687 * 1080, 0.747 * 1920, score=0.47)
+        edge_b = DetBox(0.257 * 1080, 0.692 * 1920, 0.351 * 1080, 0.738 * 1920, score=0.30)
+        kept_b = _dedup_overlapping_same_row([edge_b, main_b])
+        self.assertEqual(len(kept_b), 1)
+        self.assertGreater(kept_b[0].bw, 300.0)
+        # Even if tiny 1-char sub-box has higher score, full-line box wins
+        tiny_hi = DetBox(0.340 * 1080, 0.692 * 1920, 0.420 * 1080, 0.738 * 1920, score=0.92)
+        kept_hi = _dedup_overlapping_same_row([tiny_hi, main_b])
+        self.assertEqual(len(kept_hi), 1)
+        self.assertGreater(kept_hi[0].bw, 300.0)
+
+        t_main = Track("u1", "dialogue", 12080, 13210, (0.244, 0.684, 0.689, 0.750), jp_text="うわー……", ocr_conf=0.89)
+        t_ghost = Track("u2", "dialogue", 12080, 13210, (0.257, 0.692, 0.351, 0.738), jp_text="T", ocr_conf=0.78)
+        s1 = Track("s1", "dialogue", 32900, 35300, (0.45, 0.62, 0.55, 0.66), jp_text="1")
+        s2 = Track("s2", "dialogue", 32900, 35300, (0.39, 0.66, 0.61, 0.70), jp_text="666")
+        s3 = Track("s3", "dialogue", 32900, 35300, (0.29, 0.70, 0.71, 0.75), jp_text="1億")
+        res = dedup_contained_tracks([t_main, t_ghost, s1, s2, s3])
+        self.assertEqual(len(res), 4)
+        self.assertNotIn("T", [t.jp_text for t in res])
+
+    def test_persistent_colored_stylized_subtitle_not_dropped(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = False
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "stylized.mp4"
+            w, h, fps = 360, 640, 24.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            for i in range(72):  # 3.0s: 0.25..1.25s real colored sub, 2.0..2.2s fleeting glitch
+                f = np.full((h, w, 3), (45, 45, 45), dtype=np.uint8)
+                if 6 <= i < 30:
+                    cv2.rectangle(f, (110, 410), (250, 452), (255, 255, 255), -1)
+                    cv2.rectangle(f, (116, 416), (244, 446), (20, 20, 20), -1)
+                    cv2.rectangle(f, (122, 422), (238, 440), (199, 200, 5), -1)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def __init__(self):
+                    self.f = 0
+                def detect(self, bgr):
+                    self.f += 1
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) >= 200:
+                        return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.70)]
+                    if self.f in (12, 13):
+                        return [DetBox(100, 410, 210, 448, score=0.30)]
+                    return []
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    out = []
+                    for c in crops:
+                        gray = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY)
+                        if float(gray.max() - gray.min()) > 100:
+                            out.append(("《そ…", 0.50))
+                        else:
+                            out.append(("DO", 0.50))
+                    return out
+
+            tracks, _ = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=FakeRec())
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlgs), 1)
+            self.assertEqual(dlgs[0].jp_text, "《そ…")
+
+    def test_title_fade_same_text_stitches_across_color_shift(self):
+        t1 = Track("t1", "title", 0, 2500, (0.262, 0.166, 0.735, 0.232), speaker_style="角色1#正文#1", color_hex="#E9840D", color_mode="core_fill", jp_text="わかるのは", ocr_conf=0.999)
+        t2 = Track("t2", "title", 2380, 2667, (0.260, 0.166, 0.735, 0.232), speaker_style="角色2#正文#1", color_hex="#7A6853", color_mode="core_fill", jp_text="わかるのは", ocr_conf=0.995)
+        stitched = merge_split_same_text_tracks([t1, t2], max_gap_ms=300)
+        self.assertEqual(len(stitched), 1)
+        self.assertEqual((stitched[0].start_ms, stitched[0].end_ms), (0, 2667))
+
+    def test_direct_sample_keeps_colored_single_digit_dialogue(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = False
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "digit.mp4"
+            w, h, fps = 360, 640, 24.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            for i in range(48):
+                f = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+                if 10 <= i < 24:
+                    cv2.rectangle(f, (140, 400), (220, 444), (255, 255, 255), -1)
+                    cv2.rectangle(f, (146, 406), (214, 438), (20, 20, 20), -1)
+                    cv2.rectangle(f, (152, 412), (208, 432), (221, 126, 251), -1)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 150:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.92)]
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    return [("666", 0.96) for _ in crops]
+
+            tracks, _ = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=FakeRec())
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlgs), 1)
+            self.assertEqual(dlgs[0].jp_text, "666")
+
+    def test_vertical_prop_slip_and_giant_non_halo_rejected(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        bg = np.full((1920, 1080, 3), (70, 60, 55), dtype=np.uint8)
+        # Tall vertical prop slip (ar=0.61, hn=0.115)
+        slip = DetBox(820, 1080, 955, 1300, score=0.72)
+        self.assertEqual(classify_box_kind(slip, bg, cfg, [slip], sec=12.0), "decor")
+        # Giant non-halo background blob (wn=0.68, hn=0.21, halo=False)
+        giant = DetBox(150, 900, 885, 1303, score=0.71)
+        self.assertEqual(classify_box_kind(giant, bg, cfg, [giant], sec=8.0), "decor")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

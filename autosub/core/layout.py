@@ -14,7 +14,7 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
     """Assign JackBlock-compliant placement & pixel coordinates (zero JP masking)."""
     pw, ph = cfg.reference_resolution
     line_step = int(round(cfg.style_main.font_size * 1.18))
-    gap_px = 6 if cfg.is_vertical else 24
+    gap_px = 14 if cfg.is_vertical else 24
     center_x = pw // 2
 
     # Group concurrent dialogue tracks for vertical grouped CN-above-JP stacking

@@ -9,6 +9,7 @@
   "face_flip_y_thresh": 0.50,
   "max_color_delta_e": 34.0,
   "color_policy": "auto_cluster",
+  "color_cluster_delta_e": 12.0,
   "hue_rescues": [],
   "classifier": {
     "require_white_halo": false,

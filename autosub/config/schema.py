@@ -8,7 +8,7 @@ from typing import Literal
 TimingMode = Literal["det_track", "legacy_visual"]
 DeviceMode = Literal["auto", "cuda", "cpu"]
 PlacementMode = Literal["above_jp", "below_jp", "bilingual_bottom"]
-ColorPolicy = Literal["palette", "auto_cluster", "monochrome"]
+ColorPolicy = Literal["direct_sample", "palette", "auto_cluster", "monochrome"]
 
 
 @dataclass
@@ -66,8 +66,8 @@ class TimingConfig:
     mode: TimingMode = "det_track"
     sample_fps: float = 5.0
     det_model: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\PP-OCRv6_det_small.onnx"
-    rec_model: str = r"d:\AutoSubtitle\AutoSubtitle_New\models\ppocrv5\rec_cjk_v5.onnx"
-    rec_dict: str = r"d:\AutoSubtitle\AutoSubtitle_New\models\ppocrv5\dict_cjk_v5.txt"
+    rec_model: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\PP-OCRv6_rec_medium.onnx"
+    rec_dict: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\ppocrv6_dict.txt"
     det_limit_side_len: int = 960
     det_thresh: float = 0.20
     box_thresh: float = 0.28
@@ -122,7 +122,8 @@ class ProjectConfig:
     palette: list[PaletteEntry]
     timing: TimingConfig = field(default_factory=TimingConfig)
     translation: TranslationConfig = field(default_factory=TranslationConfig)
-    color_policy: ColorPolicy = "palette"
+    color_policy: ColorPolicy = "direct_sample"
+    color_cluster_delta_e: float = 10.0
     hue_rescues: list[HueRescueRule] = field(default_factory=list)
     classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
     date_watermark: str | None = None

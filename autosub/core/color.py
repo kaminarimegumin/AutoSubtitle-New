@@ -290,9 +290,85 @@ def extract_track_color_multiframe(
     return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
 
 
+def assign_direct_sample_colors(
+    tracks: list[Track],
+    cluster_delta_e: float = 10.0,
+    palette: list[PaletteEntry] | None = None,
+    label_delta_e: float = 18.0,
+    label_hue_deg: float = 18.0,
+    prefix: str = "角色",
+) -> list[Track]:
+    """Direct raw-subtitle color copy-paste with tight per-video clustering (zero color shift).
+
+    Groups colored dialogue/card tracks within `cluster_delta_e` to absorb ±1-3 RGB compression
+    jitter for the same speaker, then assigns each cluster its EXACT median raw RGB hex.
+    Optionally borrows friendly style names from `palette` ONLY for naming without ever altering
+    the sampled color value.
+    """
+    clusters: list[dict] = []
+    for t in tracks:
+        if t.kind not in ("dialogue", "card") or t.color_mode == "uncolored":
+            continue
+        rgb = hex_to_rgb(t.color_hex)
+        best_c = None
+        best_de = 999.0
+        for cl in clusters:
+            de = cie_delta_e(rgb, cl["median"])
+            if de < best_de:
+                best_de = de
+                best_c = cl
+        if best_c is not None and best_de <= cluster_delta_e:
+            best_c["rgbs"].append(rgb)
+            arr = np.array(best_c["rgbs"], dtype=np.float32)
+            best_c["median"] = tuple(int(round(float(x))) for x in np.median(arr, axis=0))
+            best_c["tracks"].append(t)
+        else:
+            clusters.append({"rgbs": [rgb], "median": rgb, "tracks": [t]})
+
+    clusters.sort(key=lambda c: len(c["tracks"]), reverse=True)
+    used_names: set[str] = set()
+    auto_idx = 1
+    pal = palette or []
+    for cl in clusters:
+        med_rgb = cl["median"]
+        hex_exact = rgb_to_hex(med_rgb)
+        style: str | None = None
+        if pal:
+            ch_deg, _, _ = _rgb_to_hsv_deg(med_rgb)
+            best_name = None
+            best_de = 999.0
+            for entry in pal:
+                if entry.style_name in used_names:
+                    continue
+                e_rgb = hex_to_rgb(entry.hex_rgb)
+                e_deg, _, _ = _rgb_to_hsv_deg(e_rgb)
+                de = cie_delta_e(med_rgb, e_rgb)
+                if de <= label_delta_e and hue_diff_deg(ch_deg, e_deg) <= label_hue_deg and de < best_de:
+                    best_de = de
+                    best_name = entry.style_name
+            if best_name is not None:
+                style = best_name
+                used_names.add(best_name)
+        if style is None:
+            while f"{prefix}{auto_idx}#正文#1" in used_names:
+                auto_idx += 1
+            style = f"{prefix}{auto_idx}#正文#1"
+            used_names.add(style)
+            auto_idx += 1
+        for t in cl["tracks"]:
+            t.speaker_style = style
+            t.color_hex = hex_exact
+
+    for t in tracks:
+        if t.kind in ("dialogue", "card") and t.color_mode == "uncolored":
+            t.speaker_style = "原文同色#正文#1"
+            t.color_hex = "#FFFFFF"
+    return tracks
+
+
 def cluster_speaker_colors(
     tracks: list[Track],
-    delta_e_thresh: float = 22.0,
+    delta_e_thresh: float = 12.0,
     prefix: str = "角色",
 ) -> list[Track]:
     """Palette-free automatic speaker color clustering for ANY multi-color show/series.

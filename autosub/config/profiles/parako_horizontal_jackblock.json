@@ -8,7 +8,8 @@
   "dialogue_y_range": [0.72, 0.99],
   "face_flip_y_thresh": 0.50,
   "max_color_delta_e": 34.0,
-  "color_policy": "palette",
+  "color_policy": "direct_sample",
+  "color_cluster_delta_e": 10.0,
   "hue_rescues": [
     {"style_name": "红色#正文#1", "h_min": 340.0, "h_max": 3.0, "min_sat": 68.0, "min_val": 90.0, "override_from": ""},
     {"style_name": "绿色#正文#1", "h_min": 104.0, "h_max": 152.0, "min_sat": 85.0, "min_val": 100.0, "override_from": ""},
