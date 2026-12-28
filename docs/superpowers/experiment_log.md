@@ -91,3 +91,20 @@ Built `autosub/translate/api_translator.py` (zero extra deps, uses `httpx`) with
   - Latency: **`4.68s`** API / **`5.24s`** total (1 single batch for all 39 lines)
   - Match rate: **`39 / 39` (`100%`)**, `missing_ids = []`
   - Burned output: `TP9TqFaFxIw_cn_preview.mp4` (`720×1280` H.264/AAC, `2.98 MB`), timings & exact sampled raw colors untouched.
+
+## Universal Pastel Dark-Core Color Extraction, Generic Filters, & Zero-LLM Auto-Profile (`v2-exp-pastel-color-autoprofile`)
+
+Triggered by live unseen Short `HDD7yvq8sfk` (《全力回避 Flag 酱》, 47.25s) where pastel teacher green (`#B9DDC4`, `S≈39`) was swallowed by the old `white_mask` (`S<52, V>208`) and rejected by `chroma_mask` (`S>=62`), splitting 1 speaker into 4 wrong wall/shadow colors (`#425C4A`, `#517673`, `#70ABBA`, `#8596B5`):
+- **Dark-stroke-enclosed pastel-safe glyph core isolation (`autosub/core/color.py`)**: Added ROI-sliced `_extract_dark_core_pixels` (closes 1px AA breaks in dark outlines, isolates 4-connected interior glyph cores strictly enclosed by black stroke, skips border background and pure-white counter holes, preserves pastel `S>=20`), disabled unconditional `sats>=115` culling for dark-enclosed cores, switched crop padding to outward `+2px`, and prioritized dark-core pixels in `extract_track_color_multiframe`.
+- **Generic classifier, filter, & layout upgrades**: Added `ClassifierConfig.require_dark_outline` (`black_ratio=(V<48)>=0.095 & white_strict>=0.08`) to reject red-ink paper props (`100`/`U100`/`Wiee`/`三`); added top-edge `note` size/halo guards, right-corner 1-char `note` drop, and micro-dot (`●`) filtering; rescued centered upper-middle vertical speech (`0:03 なんで!?`); restricted `layout.py` concurrent vertical stacking to vertically proximate BFS clusters (`vgap<=0.16`); lowered `generic_vertical_auto.json` `face_flip_y_thresh` from `0.50` to `0.38`.
+- **Zero-LLM 2-stage Auto-Profile (`autosub/config/auto_profile.py`)**: Samples 24 evenly spaced frames (no LLM/network imports), detects orientation, halo/outline stack, `dialogue_y_range`, color policy (`direct_sample` vs `monochrome`), and speaker hex clusters, and saves/loads reusable JSON profiles via `save_profile_json` and `load_profile(path)`.
+- **Verification**:
+  - **Unit tests**: **56/56 PASS** (`tests/v2`, zero-LLM & zero-series-hardcoding AST checks extended to cover `config/`; verified on base Python 3.56s and CUDA `GPTSoVits312` Python 5.49s).
+  - **Parako 6-video regression (`01, 02, 04, 06, TP9, v0j`)**: Zero regression — `02` exact 3 speakers, `TP9` exact 39 tracks / 5 speakers / 0 noise, `06` 0 polka explosion, `v0j@7s` `カゲチヨ` + `能力：ゾンビ×吸血鬼` both `card` `#ED2737`.
+  - **Flag-chan `HDD7yvq8sfk.mp4` E2E (zero manual Flag config, pure `auto_generate_profile`, RTX 5070 Ti CUDA)**:
+    - Auto-profile: `11.01s`, `1080×1920`, `white_halo_ratio=0.923`, `dark_outline_ratio=0.923`, `colored_ratio=1.0`, `dialogue_y_range=(0.43, 0.81)`, `outline_preset='jackblock_default'`, `color_policy='direct_sample'`, saved to `HDD7yvq8sfk.auto_profile.json`.
+    - Det-Track: `CUDAExecutionProvider`, `det=9.2s`, `rec=0.66s`, `total=32.17s`, `rec_recheck_improved=10`, `decor_boxes_filtered=150`.
+    - Speakers collapsed **`9 → 3`**: `#F9DAA0` (`角色1#正文#1`, 24), `#B9DDC4` (`角色2#正文#1`, 18 — teacher 100% unified across all backgrounds!), `#88F4FB` (`角色3#正文#1`, 14 — incl. `0:03 なんで!?` centered below JP).
+    - Garbage collapsed **`21 → 1`** (`0` `●` dots, `0` red-ink `100/U100/Wiee/三/111`, only 1 tiny 0.4s `note` `'北北'`).
+    - Free Gemini `...8LVA` (`gemini-3.5-flash-lite` HTTP 200): **`57/57`**, `missing_ids=[]`, `9.92s`, ¥0 cost.
+    - Visual inspection (`Flag-chan Fixed Visual Verifier`, 8 burned frames `1.2s–45.2s`): **8/8 PASS**.

@@ -71,9 +71,15 @@ def has_translucent_card_behind(bgr: np.ndarray, box: DetBox) -> bool:
     return True
 
 
-def has_subtitle_halo(bgr: np.ndarray, box: DetBox, require_white_halo: bool = True) -> bool:
+def has_subtitle_halo(
+    bgr: np.ndarray,
+    box: DetBox,
+    require_white_halo: bool = True,
+    require_dark_outline: bool = False,
+) -> bool:
     """Check whether box exhibits outlined/contrasted subtitle glyph characteristics.
 
+    When `require_dark_outline=True`, demands a 3-layer stack (outer white halo + inner dark stroke).
     When `require_white_halo=True`, targets double-outlined variety/short-drama captions
     (white outer ring + dark or chromatic inner stroke). When `False`, also accepts classic
     white-text-with-thin-black-outline/shadow captions used in anime, movies, and tutorials.
@@ -87,9 +93,13 @@ def has_subtitle_halo(bgr: np.ndarray, box: DetBox, require_white_halo: bool = T
         return False
     crop = bgr[y1:y2, x1:x2]
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    white_strict = float(((hsv[:, :, 1] < 36) & (hsv[:, :, 2] > 208)).mean())
     white_ratio = float(((hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 205)).mean())
-    dark_ratio = float((hsv[:, :, 2] < 75).mean())
+    dark_ratio = float((hsv[:, :, 2] < 85).mean())
+    black_ratio = float((hsv[:, :, 2] < 48).mean())
     chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
+    if require_dark_outline:
+        return black_ratio >= 0.095 and white_strict >= 0.08
     double_halo = (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15)
     if require_white_halo or double_halo:
         return double_halo
@@ -181,12 +191,23 @@ def classify_box_kind(
         return "title"
 
     # --- Dense frame guard: during >10-box clutter scenes, strictly demand subtitle halo ---
-    halo = has_subtitle_halo(bgr, box, require_white_halo=cfg.classifier.require_white_halo)
+    halo = has_subtitle_halo(
+        bgr,
+        box,
+        require_white_halo=cfg.classifier.require_white_halo,
+        require_dark_outline=cfg.classifier.require_dark_outline,
+    )
     if len(siblings) >= 10 and not halo:
         return "decor"
 
     # --- Top-left / top-edge unboxed notes & date watermark ---
     if yc < 0.14 and (xc < 0.45 or wn < 0.35):
+        if wn < 0.055 and hn < 0.025:
+            return "decor"
+        if cfg.classifier.require_white_halo and not halo:
+            return "decor"
+        if (not halo) and xc >= 0.45:
+            return "decor"
         return "note"
 
     # --- Semi-transparent wide card / nameplate ---
@@ -200,8 +221,13 @@ def classify_box_kind(
     # --- Dialogue zone check ---
     y_lo, y_hi = cfg.dialogue_y_range
     if y_lo <= yc <= y_hi:
+        # Ultra-micro specks (e.g., stray dots) -> decor unconditionally
+        if wn < 0.045 and hn < 0.022:
+            return "decor"
         # Very narrow tiny isolated blobs (e.g., stray 1-digit UI counters) without halo -> decor
         if wn < 0.06 and hn < 0.028 and not halo:
+            return "decor"
+        if cfg.classifier.require_dark_outline and not halo:
             return "decor"
         if not halo and (hn > 0.11 or (cfg.classifier.require_white_halo and wn > 0.18 and hn > 0.095)):
             return "decor"
@@ -216,6 +242,10 @@ def classify_box_kind(
 
     # --- Horizontal top-avoid dialogue (e.g., BV1BUcPzFEr8@94s when bottom nameplate appears) ---
     if (not cfg.is_vertical) and yc < 0.18 and halo and wn >= 0.10:
+        return "dialogue"
+
+    # --- Centered upper-middle vertical dialogue / punchline rescue ---
+    if cfg.is_vertical and 0.26 <= yc < y_lo and abs(xc - 0.5) <= 0.12 and halo and wn >= 0.18 and hn >= 0.048:
         return "dialogue"
 
     # --- Everything else outside dialogue/title/card safe bands defaults to decor ---

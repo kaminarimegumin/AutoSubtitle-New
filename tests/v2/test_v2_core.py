@@ -524,7 +524,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
         import ast
         forbidden = {"openai", "google", "anthropic", "requests", "httpx", "aiohttp", "urllib", "litellm"}
         root = Path(r"d:\AutoSubtitle\AutoSubtitle_New\autosub")
-        for sub in ("timing", "core"):
+        for sub in ("timing", "core", "config"):
             for pyf in (root / sub).rglob("*.py"):
                 tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf))
                 for node in ast.walk(tree):
@@ -539,7 +539,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
     def test_core_has_zero_series_hardcoding(self):
         forbidden_tokens = ["能力：", "能力:", "超能力高校", "富樫", "富極", "深蓝#", "绿色#", "红色#"]
         root = Path(r"d:\AutoSubtitle\AutoSubtitle_New\autosub")
-        for sub in ("core", "timing", "translate"):
+        for sub in ("core", "timing", "translate", "config"):
             for pyf in (root / sub).rglob("*.py"):
                 txt = pyf.read_text(encoding="utf-8")
                 for tok in forbidden_tokens:
@@ -1097,6 +1097,111 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertEqual(tel["matched"], 3)
         self.assertEqual(tel["missing_ids"], [])
         self.assertEqual([t.cn_text for t in out], ["一", "二", "三"])
+
+    def test_pastel_dark_core_ignores_vivid_classroom_background(self):
+        from autosub.core.color import cie_delta_e
+        pastel_rgb = hex_to_rgb("#B7D8C4")
+        vivid_bg = hex_to_rgb("#6CA8BD")
+        crop = _make_outlined_glyph_crop(
+            fill_rgb=pastel_rgb,
+            inner_rgb=(20, 20, 20),
+            outer_rgb=(255, 255, 255),
+            bg_rgb=vivid_bg,
+            size=(72, 220),
+        )
+        res = extract_subtitle_color(crop, DetBox(0, 0, 220, 72), [])
+        self.assertEqual(res.mode, "core_fill")
+        de = cie_delta_e(res.rgb, pastel_rgb)
+        self.assertLessEqual(de, 4.0, f"Pastel drifted too far: got {res.hex_rgb}, ΔE={de:.2f}")
+
+    def test_require_dark_outline_blocks_red_ink_paper_props(self):
+        cfg = load_profile("generic_vertical_auto")
+        cfg.classifier.require_dark_outline = True
+        cfg.classifier.require_white_halo = True
+        # White paper with red ink (no black outline -> dk < 0.05)
+        paper = np.full((1920, 1080, 3), (248, 248, 248), dtype=np.uint8)
+        cv2.rectangle(paper, (460, 1280), (620, 1340), (65, 55, 210), 6)
+        cv2.rectangle(paper, (480, 1295), (600, 1325), (65, 55, 210), -1)
+        b_prop = DetBox(450, 1270, 630, 1350, score=0.90)
+        self.assertEqual(classify_box_kind(b_prop, paper, cfg, [b_prop], sec=22.0), "decor")
+
+        # Real 3-layer outlined subtitle over gray wall
+        wall = np.full((1920, 1080, 3), (90, 105, 110), dtype=np.uint8)
+        cv2.rectangle(wall, (240, 1270), (840, 1370), (255, 255, 255), -1)
+        cv2.rectangle(wall, (254, 1284), (826, 1356), (18, 18, 18), -1)
+        cv2.rectangle(wall, (268, 1298), (812, 1342), (196, 216, 183), -1)
+        b_sub = DetBox(240, 1270, 840, 1370, score=0.95)
+        self.assertEqual(classify_box_kind(b_sub, wall, cfg, [b_sub], sec=22.0), "dialogue")
+
+    def test_centered_upper_vertical_dialogue_and_top_note_guard(self):
+        cfg = load_profile("generic_vertical_auto")
+        bg = np.full((1920, 1080, 3), (75, 80, 85), dtype=np.uint8)
+        # Centered upper-middle haloed punchline at yc=0.33
+        cv2.rectangle(bg, (280, 560), (800, 700), (255, 255, 255), -1)
+        cv2.rectangle(bg, (295, 575), (785, 685), (18, 18, 18), -1)
+        cv2.rectangle(bg, (310, 590), (770, 670), (253, 234, 126), -1)
+        b_high = DetBox(280, 560, 800, 700, score=0.95)
+        self.assertEqual(classify_box_kind(b_high, bg, cfg, [b_high], sec=3.4), "dialogue")
+
+        # Micro top-edge dot -> decor
+        b_dot = DetBox(220, 120, 245, 145, score=0.80)
+        self.assertEqual(classify_box_kind(b_dot, bg, cfg, [b_dot], sec=5.0), "decor")
+
+        # Off-center right top-edge non-halo blob -> decor
+        b_right = DetBox(650, 80, 880, 220, score=0.80)
+        self.assertEqual(classify_box_kind(b_right, bg, cfg, [b_right], sec=16.0), "decor")
+
+    def test_layout_distant_upper_track_does_not_flip_bottom_dialogue(self):
+        cfg = load_profile("generic_vertical_auto")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 10000)
+        upper = Track("u1", "dialogue", 1000, 2000, (0.35, 0.36, 0.65, 0.44), jp_text="上")
+        lower = Track("l1", "dialogue", 1000, 2000, (0.20, 0.66, 0.80, 0.75), jp_text="下")
+        layout_tracks([upper, lower], meta, cfg)
+        self.assertEqual(upper.placement, "below_jp")
+        self.assertEqual(lower.placement, "above_jp")
+
+    def test_auto_profile_generates_and_saves_reusable_json(self):
+        from autosub.config.auto_profile import auto_generate_profile
+        from autosub.config.profiles import save_profile_json
+
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "synth_pastel.mp4"
+            w, h, fps = 360, 640, 24.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            c_mint = _make_outlined_glyph_crop(hex_to_rgb("#B7D8C4"), (18, 18, 18), (255, 255, 255), (108, 168, 189), (56, 220))
+            c_apricot = _make_outlined_glyph_crop(hex_to_rgb("#FDD99D"), (18, 18, 18), (255, 255, 255), (70, 90, 110), (56, 220))
+            for i in range(48):
+                fr = np.full((h, w, 3), (189, 168, 108) if i < 24 else (110, 90, 70), dtype=np.uint8)
+                fr[420:476, 70:290] = c_mint if i < 24 else c_apricot
+                vw.write(fr)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    return [DetBox(88, 432, 272, 464, score=0.96)]
+
+            cfg, rep = auto_generate_profile(
+                mp4,
+                profile_key="auto_test_show",
+                display_name="自动测试剧",
+                detector=FakeDet(),
+                sample_count=16,
+            )
+            self.assertTrue(rep.is_vertical)
+            self.assertTrue(cfg.classifier.require_white_halo)
+            self.assertTrue(cfg.classifier.require_dark_outline)
+            self.assertEqual(cfg.color_policy, "direct_sample")
+            self.assertEqual(cfg.outline_preset, "jackblock_default")
+            self.assertGreaterEqual(len(rep.detected_speaker_hexes), 2)
+
+            out_json = save_profile_json(cfg, Path(td) / "auto_test_show.json")
+            self.assertTrue(out_json.exists())
+            cfg2 = load_profile(out_json)
+            self.assertEqual(cfg2.profile_key, "auto_test_show")
+            self.assertTrue(cfg2.classifier.require_dark_outline)
+            self.assertEqual(cfg2.color_policy, "direct_sample")
+            self.assertEqual(cfg2.dialogue_y_range, cfg.dialogue_y_range)
 
 
 if __name__ == "__main__":

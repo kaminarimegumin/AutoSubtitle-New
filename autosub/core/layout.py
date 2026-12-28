@@ -89,20 +89,29 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             tr.pos_x = center_x
             tr.pos_y = max(line_step, int(round(y1 * ph)) - gap_px)
 
-    # Resolve simultaneous vertical dialogue stacking: group ALL CN lines above the highest JP line!
+    # Resolve simultaneous vertical dialogue stacking: group nearby concurrent CN lines only!
     if cfg.is_vertical and len(dlg_tracks) > 1:
         visited: set[str] = set()
         for t in dlg_tracks:
             if t.id in visited:
                 continue
-            cluster = [o for o in dlg_tracks if _overlaps_ms(t, o)]
+            cluster = [t]
+            visited.add(t.id)
+            queue = [t]
+            while queue:
+                cur = queue.pop()
+                for o in dlg_tracks:
+                    if o.id in visited or not _overlaps_ms(cur, o):
+                        continue
+                    vgap = max(cur.bbox[1] - o.bbox[3], o.bbox[1] - cur.bbox[3])
+                    if vgap <= 0.16:
+                        visited.add(o.id)
+                        cluster.append(o)
+                        queue.append(o)
             if len(cluster) <= 1:
-                visited.add(t.id)
                 continue
             # Sort top-to-bottom matching JP speaker order
             cluster.sort(key=lambda o: (o.bbox[1], o.bbox[0]))
-            for o in cluster:
-                visited.add(o.id)
             if all(o.placement == "above_jp" for o in cluster):
                 top_jp_y = int(round(min(o.bbox[1] for o in cluster) * ph))
                 n = len(cluster)

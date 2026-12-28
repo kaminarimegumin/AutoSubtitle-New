@@ -37,7 +37,7 @@ from autosub.timing.ocr_runtime import (
 from autosub.timing.track_classifier import classify_box_kind
 
 _PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+]+$")
-_RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○×✕△▽□■!！]+$")
+_RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！]+$")
 
 
 def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -979,6 +979,15 @@ def run_det_track(
                 gibberish_dropped += 1
                 continue
             if tr.kind in ("note", "title") and _PURE_NUM_RE.match(txt):
+                decor_box_count += 1
+                continue
+            if tr.kind == "note" and len(txt) <= 1 and (txt in "•●・·-—_.,!?" or txt.isascii()):
+                decor_box_count += 1
+                continue
+            if tr.kind == "note" and len(txt) <= 1 and tr.bbox[0] >= 0.50:
+                decor_box_count += 1
+                continue
+            if tr.kind == "note" and len(txt) <= 2 and tr.obs_count <= 2 and tr.ocr_conf < 0.85:
                 decor_box_count += 1
                 continue
             # Giant low-confidence single-character background blob (e.g., そ at hn=0.184, conf=0.094)

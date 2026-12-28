@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -59,10 +60,15 @@ def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def load_profile(key: str, overrides: dict[str, Any] | None = None) -> ProjectConfig:
-    path = PROFILES_DIR / f"{key}.json"
+def load_profile(key: str | Path, overrides: dict[str, Any] | None = None) -> ProjectConfig:
+    key_str = str(key)
+    cand_path = Path(key_str)
+    if key_str.lower().endswith(".json") and cand_path.exists():
+        path = cand_path
+    else:
+        path = PROFILES_DIR / f"{key_str}.json"
     if not path.exists():
-        raise FileNotFoundError(f"Unknown profile '{key}'. Available: {list_profiles()}")
+        raise FileNotFoundError(f"Unknown profile '{key_str}'. Available: {list_profiles()}")
     data = json.loads(path.read_text(encoding="utf-8"))
     if overrides:
         data = _deep_merge(data, overrides)
@@ -112,3 +118,14 @@ def load_profile(key: str, overrides: dict[str, Any] | None = None) -> ProjectCo
         face_flip_y_thresh=float(data.get("face_flip_y_thresh", 0.50)),
         max_color_delta_e=float(data.get("max_color_delta_e", 34.0)),
     )
+
+
+def save_profile_json(cfg: ProjectConfig, out_path: str | Path) -> Path:
+    """Persist a ProjectConfig (e.g. from auto_generate_profile) as a reusable JSON profile."""
+    data = dataclasses.asdict(cfg)
+    data["reference_resolution"] = list(cfg.reference_resolution)
+    data["dialogue_y_range"] = list(cfg.dialogue_y_range)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out
