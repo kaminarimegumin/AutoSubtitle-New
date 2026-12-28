@@ -24,7 +24,7 @@ def _fmt_ass_time(ms: int) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def _build_header(cfg: ProjectConfig) -> list[str]:
+def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> list[str]:
     pw, ph = cfg.reference_resolution
     sm, sn, st = cfg.style_main, cfg.style_note, cfg.style_title
     lines = [
@@ -41,27 +41,53 @@ def _build_header(cfg: ProjectConfig) -> list[str]:
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
     ]
-    # Core main & outer white border styles
+    # Core main & optional outer border styles
+    primary_ass = rgb_to_ass_bgr(sm.primary_color)
     inner_ass = rgb_to_ass_bgr(sm.inner_color)
     outer_ass = rgb_to_ass_bgr(sm.outer_color)
     bold_i = -1 if sm.bold else 0
+    emitted: set[str] = set()
     lines.append(
-        f"Style: 原文同色#正文#1,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{inner_ass},&H00000000,"
+        f"Style: {sm.name},{sm.font_name},{sm.font_size},{primary_ass},&H00FFFFFF,{inner_ass},&H00000000,"
         f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
         f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
     )
-    lines.append(
-        f"Style: 白边框#正文#2,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{outer_ass},&H00000000,"
-        f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.outer_bord},0,{sm.alignment},"
-        f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
-    )
+    emitted.add(sm.name)
+    if "原文同色#正文#1" not in emitted and tracks and any(t.speaker_style == "原文同色#正文#1" for t in tracks):
+        lines.append(
+            f"Style: 原文同色#正文#1,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{inner_ass},&H00000000,"
+            f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
+            f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+        )
+        emitted.add("原文同色#正文#1")
+    if sm.outer_bord > 0:
+        lines.append(
+            f"Style: 白边框#正文#2,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{outer_ass},&H00000000,"
+            f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.outer_bord},0,{sm.alignment},"
+            f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+        )
+        emitted.add("白边框#正文#2")
     # Named speaker palette styles
     for p in cfg.palette:
+        if p.style_name in emitted:
+            continue
         lines.append(
             f"Style: {p.style_name},{sm.font_name},{sm.font_size},{p.ass_bgr},&H00FFFFFF,{inner_ass},&H00000000,"
             f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
             f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
         )
+        emitted.add(p.style_name)
+    # Dynamic auto-clustered speaker styles (e.g. 角色1#正文#1, 角色2#正文#1)
+    if tracks:
+        for tr in tracks:
+            if tr.kind not in ("dialogue", "card") or not tr.speaker_style or tr.speaker_style in emitted:
+                continue
+            lines.append(
+                f"Style: {tr.speaker_style},{sm.font_name},{sm.font_size},{rgb_to_ass_bgr(tr.color_hex)},&H00FFFFFF,{inner_ass},&H00000000,"
+                f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
+                f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+            )
+            emitted.add(tr.speaker_style)
     # Note & title styles
     lines.append(
         f"Style: {sn.name},{sn.font_name},{sn.font_size},&H00FFFFFF,&H00FFFFFF,{rgb_to_ass_bgr(sn.inner_color)},"
@@ -88,7 +114,7 @@ def write_master_ass(
     out_path: str | Path,
 ) -> Path:
     """Write single-layer editable .master.ass (preserving JP text in Effect field for review/translation)."""
-    lines = _build_header(cfg)
+    lines = _build_header(cfg, tracks=tracks)
     # Optional JackBlock opening date watermark
     if cfg.date_watermark:
         wm_txt = f"原视频发布于{cfg.date_watermark}"

@@ -9,8 +9,8 @@ from autosub.config.schema import ProjectConfig
 from autosub.core.models import DetBox, TrackKind
 
 
-def has_orange_banner_around(bgr: np.ndarray, box: DetBox) -> bool:
-    """True if box sits inside or immediately on an orange rounded title banner (anywhere vertically)."""
+def has_orange_banner_around(bgr: np.ndarray, box: DetBox, min_v: int = 185) -> bool:
+    """True if box sits inside or immediately on a bright flat rounded title banner."""
     h, w = bgr.shape[:2]
     pad_y = max(4, int(box.bh * 0.45))
     pad_x = max(6, int(box.bw * 0.15))
@@ -22,12 +22,12 @@ def has_orange_banner_around(bgr: np.ndarray, box: DetBox) -> bool:
         return False
     roi = bgr[y1:y2, x1:x2]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    orange = (hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 150)
+    orange = (hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= min_v)
     orange_ratio = float(orange.mean())
     if orange_ratio <= 0.36:
         return False
-    # Real flat orange rounded title cards produce uniformly orange top/bottom bands;
-    # warm clothing or sunlit classroom backgrounds behind dialogue do not.
+    # Real flat bright rounded title cards produce uniformly colored top/bottom bands;
+    # warm clothing or dim brown walls behind dialogue do not.
     row_means = orange.mean(axis=1)
     uniform_rows = int((row_means >= 0.52).sum())
     return uniform_rows >= max(2, int(roi.shape[0] * 0.14))
@@ -61,8 +61,13 @@ def has_translucent_card_behind(bgr: np.ndarray, box: DetBox) -> bool:
     return pale_card or luma_jump_card or dark_card
 
 
-def has_subtitle_halo(bgr: np.ndarray, box: DetBox) -> bool:
-    """Real 《超能力高校》 dialogue subtitles carry a bright white outer ring or chromatic+dark halo."""
+def has_subtitle_halo(bgr: np.ndarray, box: DetBox, require_white_halo: bool = True) -> bool:
+    """Check whether box exhibits outlined/contrasted subtitle glyph characteristics.
+
+    When `require_white_halo=True`, targets double-outlined variety/short-drama captions
+    (white outer ring + dark or chromatic inner stroke). When `False`, also accepts classic
+    white-text-with-thin-black-outline/shadow captions used in anime, movies, and tutorials.
+    """
     h, w = bgr.shape[:2]
     x1 = max(0, int(box.x1))
     y1 = max(0, int(box.y1))
@@ -75,9 +80,11 @@ def has_subtitle_halo(bgr: np.ndarray, box: DetBox) -> bool:
     white_ratio = float(((hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 205)).mean())
     dark_ratio = float((hsv[:, :, 2] < 75).mean())
     chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
-    # Standard JackBlock/Lowe: chromatic fill + dark inner + white outer
-    # PainHee / white-core: white core + thick chroma inner + white outer
-    return (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15)
+    double_halo = (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15)
+    if require_white_halo or double_halo:
+        return double_halo
+    bright_ratio = float((hsv[:, :, 2] > 185).mean())
+    return (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_ratio >= 0.08 and dark_ratio >= 0.08)
 
 
 def is_tiny_repeating_clutter(box: DetBox, siblings: list[DetBox], frame_w: int, frame_h: int) -> bool:
@@ -155,12 +162,16 @@ def classify_box_kind(
     if is_calendar_or_grid_cell(box, siblings, w, h):
         return "decor"
 
-    # --- Title banner: orange rounded card anywhere vertically (handles lower-middle BV1wVzhBpEDa!) ---
-    if sec <= 3.8 and has_orange_banner_around(bgr, box):
+    # --- Optional bright flat rounded title banner (series-configurable via cfg.classifier) ---
+    if (
+        cfg.classifier.enable_orange_title_banner
+        and sec <= cfg.classifier.opening_title_sec
+        and has_orange_banner_around(bgr, box, min_v=cfg.classifier.orange_banner_min_v)
+    ):
         return "title"
 
     # --- Dense frame guard: during >10-box clutter scenes, strictly demand subtitle halo ---
-    halo = has_subtitle_halo(bgr, box)
+    halo = has_subtitle_halo(bgr, box, require_white_halo=cfg.classifier.require_white_halo)
     if len(siblings) >= 10 and not halo:
         return "decor"
 
@@ -168,13 +179,12 @@ def classify_box_kind(
     if yc < 0.14 and (xc < 0.45 or wn < 0.35):
         return "note"
 
-    # --- Semi-transparent wide card / ability nameplate / tall green category pill ---
-    if cfg.is_vertical and 0.56 <= yc <= 0.88 and has_translucent_card_behind(bgr, box):
+    # --- Semi-transparent wide card / nameplate ---
+    if cfg.classifier.enable_translucent_card and cfg.is_vertical and 0.56 <= yc <= 0.88 and has_translucent_card_behind(bgr, box):
         return "card"
 
-    # Big centered category badges (e.g., 脳筋系 / 操作系 / 増殖系 / 氷雪系 / 毒系 / 平行移動系 in 04_phone_ring)
-    # These are noticeably taller (hn >= 0.076) than normal 1-line vertical dialogue (~0.055) and centered!
-    if cfg.is_vertical and 0.64 <= yc <= 0.78 and hn >= 0.078 and 0.20 <= wn <= 0.68 and abs(xc - 0.5) < 0.08:
+    # Optional centered tall category badge rule (enabled only in series profiles that use it)
+    if cfg.classifier.enable_category_pill_rule and cfg.is_vertical and 0.64 <= yc <= 0.78 and hn >= 0.078 and 0.20 <= wn <= 0.68 and abs(xc - 0.5) < 0.08:
         return "card"
 
     # --- Dialogue zone check ---
@@ -187,8 +197,9 @@ def classify_box_kind(
             return "decor"
         return "dialogue"
 
-    # --- Top-zone opening unboxed title (first 2.8s) or top-avoid dialogue ---
-    if yc < 0.25 and sec <= 2.8 and hn >= 0.03:
+    # --- Top-zone opening unboxed title or top-avoid dialogue ---
+    unboxed_title_sec = min(2.8, cfg.classifier.opening_title_sec)
+    if yc < 0.25 and sec <= unboxed_title_sec and hn >= 0.03:
         return "title"
 
     # --- Horizontal top-avoid dialogue (e.g., BV1BUcPzFEr8@94s when bottom nameplate appears) ---

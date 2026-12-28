@@ -43,16 +43,24 @@ def export_web_prompt_pack(
         }
         for t in _translatable_tracks(tracks)
     ]
+    series_label = cfg.translation.series_name.strip() or cfg.display_name
+    style_hint = cfg.translation.style_instructions.strip() or (
+        "自然、流畅、贴合原片语气的中文；句尾不要加句号 `。`；需要换行时用 `\\N`（不要用空格代替标点）；"
+        "如果某句有谐音双关或文化梗，可在 `note` 字段写一句极简译注候选，否则留空字符串 `\"\"`。"
+    )
+    extra_lines = []
+    if cfg.translation.glossary:
+        pairs = "、".join(f"「{k}」→「{v}」" for k, v in cfg.translation.glossary.items())
+        extra_lines.append(f"5. 术语/常见 OCR 修正参考：{pairs}。\n")
+    glossary_block = "".join(extra_lines)
     rules = (
-        f"你是《超能力高校》（{cfg.display_name}）的资深中文字幕组翻译。\n"
-        "请把下面 JSON 里的日文字幕翻译成自然、地道、好笑的二次元短剧口语中文：\n"
+        f"你是{series_label}的资深中文字幕组翻译。\n"
+        "请把下面 JSON 里的外文字幕翻译成符合以下要求的中文：\n"
         "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行或改变顺序。\n"
-        "2. 句尾不要加句号 `。`；感叹号、问号、省略号保留。\n"
-        "3. 竖屏单行尽量 4–9 个汉字；需要换行时用 `\\N`（不要用空格代替标点）。\n"
-        "4. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留角色名/能力名格式。\n"
-        "5. 遇到明显的日文 OCR 小错字（如人名「富極」应为「富樫」）请在心里结合上下文修正后翻译。\n"
-        "6. 如果某句有谐音双关/冷梗，可在 `note` 字段写一句极简译注候选；否则 `note` 留空字符串 `\"\"`。\n"
-        "7. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
+        f"2. 翻译风格：{style_hint}\n"
+        "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留人名/标题/标签格式。\n"
+        "4. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
+        f"{glossary_block}"
         "```json\n"
         "[{\"id\": \"t_0001\", \"cn\": \"示例译文\", \"note\": \"\"}]\n"
         "```\n\n"

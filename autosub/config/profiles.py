@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from autosub.config.schema import (
+    ClassifierConfig,
+    HueRescueRule,
     PaletteEntry,
     ProjectConfig,
     StylePreset,
@@ -33,6 +35,10 @@ OUTLINE_PRESETS: dict[str, dict[str, Any]] = {
     "noir_thick_black": {
         "vertical": {"inner_color": "#000000", "inner_bord": 7.0, "outer_color": "#FFFFFF", "outer_bord": 10.5, "shadow": 0.0, "white_core_mode": False},
         "horizontal": {"inner_color": "#000000", "inner_bord": 7.0, "outer_color": "#FFFFFF", "outer_bord": 10.5, "shadow": 0.0, "white_core_mode": False},
+    },
+    "classic_white_shadow": {
+        "vertical": {"inner_color": "#000000", "inner_bord": 2.5, "outer_color": "#FFFFFF", "outer_bord": 0.0, "shadow": 2.0, "white_core_mode": False},
+        "horizontal": {"inner_color": "#000000", "inner_bord": 2.5, "outer_color": "#FFFFFF", "outer_bord": 0.0, "shadow": 2.0, "white_core_mode": False},
     },
 }
 
@@ -75,6 +81,9 @@ def load_profile(key: str, overrides: dict[str, Any] | None = None) -> ProjectCo
         PaletteEntry(style_name=p["style_name"], hex_rgb=p["hex_rgb"], ass_bgr=p["ass_bgr"])
         for p in data.get("palette", [])
     ]
+    hue_rescues = [HueRescueRule(**r) for r in data.get("hue_rescues", [])]
+    classifier = ClassifierConfig(**data.get("classifier", {}))
+    color_policy = data.get("color_policy", "palette")
     timing = TimingConfig(**data.get("timing", {}))
     translation = TranslationConfig(**data.get("translation", {}))
     ref_res = tuple(data["reference_resolution"])
@@ -90,6 +99,9 @@ def load_profile(key: str, overrides: dict[str, Any] | None = None) -> ProjectCo
         palette=palette,
         timing=timing,
         translation=translation,
+        color_policy=color_policy,
+        hue_rescues=hue_rescues,
+        classifier=classifier,
         date_watermark=data.get("date_watermark"),
         date_watermark_note=data.get("date_watermark_note"),
         default_placement=data.get("default_placement", "above_jp" if is_vert else "bilingual_bottom"),

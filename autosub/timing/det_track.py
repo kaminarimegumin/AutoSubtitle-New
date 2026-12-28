@@ -17,6 +17,7 @@ from autosub.config.schema import ProjectConfig
 from autosub.core.color import (
     ColorResult,
     cie_delta_e,
+    cluster_speaker_colors,
     extract_subtitle_color,
     extract_track_color_multiframe,
     hex_to_rgb,
@@ -373,7 +374,24 @@ def snap_hard_cut_boundaries(tracks: list[Track], snap_tol_ms: int = 85) -> list
     return tracks
 
 
-def merge_multiline_tracks(tracks: list[Track], time_tol_ms: int = 160) -> list[Track]:
+def _monochrome_color(cfg: ProjectConfig) -> ColorResult:
+    hx = cfg.style_main.primary_color
+    return ColorResult(
+        hex_rgb=hx,
+        rgb=hex_to_rgb(hx),
+        mode="uncolored",
+        matched_style=cfg.style_main.name,
+        delta_e=0.0,
+        hue_deg=0.0,
+        confidence=1.0,
+    )
+
+
+def merge_multiline_tracks(
+    tracks: list[Track],
+    time_tol_ms: int = 160,
+    allow_monochrome: bool = False,
+) -> list[Track]:
     """Merge vertically adjacent concurrent tracks from the SAME speaker into 1 multi-line track.
 
     Strictly refuses to merge tracks with different speakers/colors (preserves 3-speaker stacks!).
@@ -401,7 +419,10 @@ def merge_multiline_tracks(tracks: list[Track], time_tol_ms: int = 160) -> list[
                     continue
                 # Require compatible speaker color!
                 de = cie_delta_e(hex_to_rgb(a.color_hex), hex_to_rgb(b.color_hex))
-                same_style = (a.speaker_style == b.speaker_style and a.speaker_style != "原文同色#正文#1")
+                same_style = (
+                    a.speaker_style == b.speaker_style
+                    and (allow_monochrome or a.speaker_style != "原文同色#正文#1")
+                )
                 if not (same_style or de <= 20.0):
                     continue
                 # Must sit directly above/below one member of group with small vertical gap
@@ -566,8 +587,12 @@ def run_det_track(
                             if _halo_sim_score(at.last_halo, chalo) < 0.86:
                                 all_ok = False
                                 break
-                            if at.color.mode != "uncolored":
-                                ccol = extract_subtitle_color(frame, bx, cfg.palette, max_delta_e=cfg.max_color_delta_e)
+                            if cfg.color_policy != "monochrome" and at.color.mode != "uncolored":
+                                ccol = extract_subtitle_color(
+                                    frame, bx, cfg.palette,
+                                    max_delta_e=cfg.max_color_delta_e,
+                                    hue_rescues=cfg.hue_rescues,
+                                )
                                 if ccol.mode != "uncolored" and hue_diff_deg(at.color.hue_deg, ccol.hue_deg) > 16.0:
                                     all_ok = False
                                     break
@@ -604,7 +629,16 @@ def run_det_track(
             nbox = b.normalized(frame.shape[1], frame.shape[0])
             tgray = _crop_thumb_gray(frame, b)
             thalo = _crop_thumb_halo(frame, b)
-            color = extract_subtitle_color(frame, b, cfg.palette, max_delta_e=cfg.max_color_delta_e)
+            if cfg.color_policy == "monochrome":
+                color = _monochrome_color(cfg)
+            else:
+                color = extract_subtitle_color(
+                    frame,
+                    b,
+                    cfg.palette if cfg.color_policy == "palette" else [],
+                    max_delta_e=cfg.max_color_delta_e,
+                    hue_rescues=cfg.hue_rescues if cfg.color_policy == "palette" else [],
+                )
             sharp = _crop_sharpness(frame, b)
 
             match_at: _ActiveTrack | None = None
@@ -687,9 +721,16 @@ def run_det_track(
         if dur_ms < 250 and tr.kind in ("title", "card", "note"):
             continue
         # Pool clean interior pixels across up to 5 sharp representative crops (zero extra seeks!)
-        if at.top_crops:
+        if cfg.color_policy == "monochrome":
+            tr.speaker_style = cfg.style_main.name
+            tr.color_hex = cfg.style_main.primary_color
+            tr.color_mode = "uncolored"
+        elif at.top_crops:
             mf_res = extract_track_color_multiframe(
-                [c for _, c in at.top_crops], cfg.palette, max_delta_e=cfg.max_color_delta_e
+                [c for _, c in at.top_crops],
+                cfg.palette if cfg.color_policy == "palette" else [],
+                max_delta_e=cfg.max_color_delta_e,
+                hue_rescues=cfg.hue_rescues if cfg.color_policy == "palette" else [],
             )
             if mf_res is not None and mf_res.confidence >= 0.36:
                 tr.speaker_style = mf_res.matched_style
@@ -759,15 +800,21 @@ def run_det_track(
             if not has_real_peer:
                 decor_box_count += 1
                 continue
-        if tr.kind == "dialogue" and tr.speaker_style == "原文同色#正文#1" and _ascii_noise_re.match(txt):
+        if (
+            cfg.color_policy != "monochrome"
+            and tr.kind == "dialogue"
+            and tr.speaker_style == "原文同色#正文#1"
+            and _ascii_noise_re.match(txt)
+        ):
             decor_box_count += 1
             continue
         filtered.append(tr)
 
-    # Promote paired lines directly BELOW (e.g., 能力：コピペ) OR directly ABOVE (e.g., 豪田 / 富樫 / 里美未来) a static `card`
+    # Promote paired lines directly BELOW or ABOVE a static `card` (keywords come strictly from cfg.classifier.card_keywords)
+    card_kws = cfg.classifier.card_keywords
     cards_ref = [t for t in filtered if t.kind == "card"]
     for t in filtered:
-        if t.kind == "dialogue" and (("能力：" in t.jp_text or "能力:" in t.jp_text) or any(
+        if t.kind == "dialogue" and (any(kw in t.jp_text for kw in card_kws) or any(
             abs(t.start_ms - c.start_ms) <= 250 and abs(t.end_ms - c.end_ms) <= 300
             and (
                 (-0.005 <= (t.bbox[1] - c.bbox[3]) <= 0.045)
@@ -780,7 +827,7 @@ def run_det_track(
             for c in cards_ref
         )):
             t.kind = "card"
-    # Second pass: catch explicit `能力：...` newly promoted in pass 1 pulling its name line above
+    # Second pass: catch keyword-promoted cards pulling their paired header line above
     cards_ref2 = [t for t in filtered if t.kind == "card"]
     for t in filtered:
         if t.kind == "dialogue" and any(
@@ -794,11 +841,18 @@ def run_det_track(
         ):
             t.kind = "card"
 
-    # Timing polish pipeline + per-video speaker color consistency stabilization
+    # Timing polish pipeline + series-configurable color consistency / auto-clustering
     polished = filtered if cfg.timing.skip_rec else merge_split_same_text_tracks(filtered, max_gap_ms=300)
-    polished = merge_multiline_tracks(polished, time_tol_ms=160)
+    polished = merge_multiline_tracks(
+        polished,
+        time_tol_ms=160,
+        allow_monochrome=(cfg.color_policy == "monochrome"),
+    )
     polished = snap_hard_cut_boundaries(polished, snap_tol_ms=85)
-    polished = stabilize_video_speaker_colors(polished, cfg.palette, snap_delta_e=14.0)
+    if cfg.color_policy == "palette":
+        polished = stabilize_video_speaker_colors(polished, cfg.palette, snap_delta_e=14.0)
+    elif cfg.color_policy == "auto_cluster":
+        polished = cluster_speaker_colors(polished, delta_e_thresh=22.0)
 
     polished.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
     for i, tr in enumerate(polished, 1):

@@ -8,6 +8,7 @@ from typing import Literal
 TimingMode = Literal["det_track", "legacy_visual"]
 DeviceMode = Literal["auto", "cuda", "cpu"]
 PlacementMode = Literal["above_jp", "below_jp", "bilingual_bottom"]
+ColorPolicy = Literal["palette", "auto_cluster", "monochrome"]
 
 
 @dataclass
@@ -35,6 +36,29 @@ class PaletteEntry:
     style_name: str
     hex_rgb: str
     ass_bgr: str
+
+
+@dataclass
+class HueRescueRule:
+    """Data-driven hue rescue/disambiguation rule (lives in series profile JSON, never hardcoded)."""
+    style_name: str
+    h_min: float
+    h_max: float
+    min_sat: float = 70.0
+    min_val: float = 90.0
+    override_from: str = ""
+
+
+@dataclass
+class ClassifierConfig:
+    """Series-configurable box classification switches (zero hardcoded show tropes in core)."""
+    require_white_halo: bool = True
+    enable_orange_title_banner: bool = False
+    orange_banner_min_v: int = 185
+    enable_category_pill_rule: bool = False
+    enable_translucent_card: bool = True
+    card_keywords: list[str] = field(default_factory=list)
+    opening_title_sec: float = 3.8
 
 
 @dataclass
@@ -77,6 +101,9 @@ class TranslationConfig:
     enable_gtx_fallback: bool = True
     allow_paid_deepseek: bool = False
     batch_size: int = 60
+    series_name: str = ""
+    style_instructions: str = ""
+    glossary: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -91,6 +118,9 @@ class ProjectConfig:
     palette: list[PaletteEntry]
     timing: TimingConfig = field(default_factory=TimingConfig)
     translation: TranslationConfig = field(default_factory=TranslationConfig)
+    color_policy: ColorPolicy = "palette"
+    hue_rescues: list[HueRescueRule] = field(default_factory=list)
+    classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
     date_watermark: str | None = None
     date_watermark_note: str | None = None
     default_placement: PlacementMode = "above_jp"

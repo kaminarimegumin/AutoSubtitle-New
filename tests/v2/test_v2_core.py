@@ -189,7 +189,9 @@ class TestColorExtractor(unittest.TestCase):
 
     def test_dark_crimson_teacher_hue_rescue(self):
         crop = _make_outlined_glyph_crop((159, 107, 115), (20, 20, 20), (255, 255, 255))
-        res = extract_subtitle_color(crop, DetBox(0, 0, 180, 64), self.cfg.palette)
+        res = extract_subtitle_color(
+            crop, DetBox(0, 0, 180, 64), self.cfg.palette, hue_rescues=self.cfg.hue_rescues
+        )
         self.assertEqual(res.matched_style, "红色#正文#1")
 
 
@@ -497,10 +499,13 @@ class TestUniversalAndTranslate(unittest.TestCase):
     def test_compressed_indigo_and_green_hue_rescue(self):
         from autosub.core.color import _match_palette
         cfg = load_profile("parako_vertical_jackblock")
-        s_blue, _ = _match_palette((0x54, 0x5F, 0xB0), cfg.palette, max_delta_e=cfg.max_color_delta_e)
-        s_green, _ = _match_palette((0x67, 0xBC, 0x63), cfg.palette, max_delta_e=cfg.max_color_delta_e)
+        s_blue, _ = _match_palette((0x54, 0x5F, 0xB0), cfg.palette, max_delta_e=cfg.max_color_delta_e, hue_rescues=cfg.hue_rescues)
+        s_green, _ = _match_palette((0x67, 0xBC, 0x63), cfg.palette, max_delta_e=cfg.max_color_delta_e, hue_rescues=cfg.hue_rescues)
         self.assertEqual(s_blue, "深蓝#正文#1")
         self.assertEqual(s_green, "绿色#正文#1")
+        # Without profile hue_rescues, core must NOT hardcode series-specific rescues!
+        s_green_raw, _ = _match_palette((0x67, 0xBC, 0x63), cfg.palette, max_delta_e=cfg.max_color_delta_e, hue_rescues=[])
+        self.assertEqual(s_green_raw, "原文同色#正文#1")
 
     def test_patchy_orange_background_not_title(self):
         # Dialogue sitting over partial warm orange patch (<36% uniform) must stay dialogue, not title
@@ -530,6 +535,121 @@ class TestUniversalAndTranslate(unittest.TestCase):
                     elif isinstance(node, ast.ImportFrom) and node.module:
                         top = node.module.split(".")[0]
                         self.assertNotIn(top, forbidden, f"Forbidden import {node.module} in {pyf}")
+
+    def test_core_has_zero_series_hardcoding(self):
+        forbidden_tokens = ["能力：", "能力:", "超能力高校", "富樫", "富極", "深蓝#", "绿色#", "红色#"]
+        root = Path(r"d:\AutoSubtitle\AutoSubtitle_New\autosub")
+        for sub in ("core", "timing", "translate"):
+            for pyf in (root / sub).rglob("*.py"):
+                txt = pyf.read_text(encoding="utf-8")
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, txt, f"Hardcoded series token {tok!r} found in {pyf}")
+
+    def test_generic_profiles_load_cleanly(self):
+        from autosub.config.profiles import list_profiles
+        keys = set(list_profiles())
+        for need in (
+            "parako_vertical_jackblock",
+            "parako_horizontal_jackblock",
+            "generic_horizontal_white",
+            "generic_horizontal_auto",
+            "generic_vertical_auto",
+        ):
+            self.assertIn(need, keys)
+        gw = load_profile("generic_horizontal_white")
+        self.assertEqual(gw.color_policy, "monochrome")
+        self.assertFalse(gw.classifier.require_white_halo)
+        self.assertFalse(gw.classifier.enable_orange_title_banner)
+        self.assertEqual(gw.style_main.outer_bord, 0.0)
+        ga = load_profile("generic_vertical_auto")
+        self.assertEqual(ga.color_policy, "auto_cluster")
+        self.assertEqual(ga.palette, [])
+
+    def test_monochrome_white_subtitle_mode(self):
+        cfg = load_profile("generic_horizontal_white")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.skip_rec = True
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "mono_h.mp4"
+            w, h, fps = 640, 360, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(48):  # 2.0s: 2 white-on-black-outline subtitles
+                f = np.full((h, w, 3), (35, 35, 35), dtype=np.uint8)
+                txt = "HELLO" if i < 24 else "WORLD"
+                cv2.putText(f, txt, (210, 315), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (0, 0, 0), 6, cv2.LINE_AA)
+                cv2.putText(f, txt, (210, 315), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 2, cv2.LINE_AA)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                    ys, xs = np.where(gray > 200)
+                    if len(xs) < 40:
+                        return []
+                    return [DetBox(float(xs.min()) - 4, float(ys.min()) - 4, float(xs.max()) + 4, float(ys.max()) + 4, score=0.95)]
+
+            tracks, _ = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=None)
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertGreaterEqual(len(dlgs), 1)
+            self.assertTrue(all(t.speaker_style == "正文#1" for t in dlgs))
+            meta = VideoMeta(str(mp4), w, h, fps, 48, 2000)
+            layout_tracks(dlgs, meta, cfg)
+            m = write_master_ass(dlgs, meta, cfg, Path(td) / "mono.master.ass")
+            fin = embed_multiborder(m, cfg, Path(td) / "mono.final.ass")
+            fin_txt = fin.read_text(encoding="utf-8-sig")
+            self.assertNotIn("白边框#正文#2", fin_txt)
+
+    def test_auto_cluster_speaker_colors_without_palette(self):
+        cfg = load_profile("generic_vertical_auto")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.skip_rec = True
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "auto_col.mp4"
+            w, h, fps = 360, 640, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(60):  # 2.5s: gold (#E8B020 -> BGR 32,176,232) and mint (#20D890 -> BGR 144,216,32)
+                f = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+                col = (32, 176, 232) if i < 36 else (144, 216, 32)
+                cv2.rectangle(f, (80, 400), (280, 444), (255, 255, 255), -1)
+                cv2.rectangle(f, (86, 406), (274, 438), (20, 20, 20), -1)
+                cv2.rectangle(f, (92, 412), (268, 432), col, -1)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            tracks, _ = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=None)
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            styles = {t.speaker_style for t in dlgs}
+            self.assertIn("角色1#正文#1", styles)
+            self.assertIn("角色2#正文#1", styles)
+            meta = VideoMeta(str(mp4), w, h, fps, 60, 2500)
+            m = write_master_ass(dlgs, meta, cfg, Path(td) / "auto.master.ass")
+            m_txt = m.read_text(encoding="utf-8-sig")
+            self.assertIn("Style: 角色1#正文#1,", m_txt)
+            self.assertIn("Style: 角色2#正文#1,", m_txt)
+
+    def test_prompt_pack_uses_profile_series_config(self):
+        from autosub.translate.prompt_pack import export_web_prompt_pack
+        tracks = [Track("t_0001", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8), jp_text="こんにちは")]
+        gen_prompt = export_web_prompt_pack(tracks, load_profile("generic_horizontal_white"))
+        self.assertNotIn("超能力高校", gen_prompt)
+        self.assertNotIn("富樫", gen_prompt)
+        pk_prompt = export_web_prompt_pack(tracks, load_profile("parako_vertical_jackblock"))
+        self.assertIn("超能力高校", pk_prompt)
+        self.assertIn("富樫", pk_prompt)
 
 
 if __name__ == "__main__":

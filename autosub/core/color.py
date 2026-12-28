@@ -12,7 +12,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
-from autosub.config.schema import PaletteEntry
+from autosub.config.schema import HueRescueRule, PaletteEntry
 from autosub.core.models import DetBox, Track
 
 
@@ -67,13 +67,21 @@ def hue_diff_deg(h1: float, h2: float) -> float:
     return min(d, 360.0 - d)
 
 
+def _hue_in_range(h_deg: float, h_min: float, h_max: float) -> bool:
+    if h_min <= h_max:
+        return h_min <= h_deg <= h_max
+    return h_deg >= h_min or h_deg <= h_max
+
+
 def _match_palette(
     rgb: tuple[int, int, int],
     palette: list[PaletteEntry],
     max_delta_e: float = 34.0,
+    hue_rescues: list[HueRescueRule] | None = None,
 ) -> tuple[str, float]:
     if not palette:
         return "原文同色#正文#1", 999.0
+    palette_map = {e.style_name: e for e in palette}
     best_name = "原文同色#正文#1"
     best_de = 999.0
     for entry in palette:
@@ -82,30 +90,29 @@ def _match_palette(
             best_de = de
             best_name = entry.style_name
     h_deg, sat, val = _rgb_to_hsv_deg(rgb)
+    rules = hue_rescues or []
     if best_de <= max_delta_e:
-        # Disambiguate indigo/deep-blue (222-262 deg, e.g. #545FB0) vs sky-blue (206 deg, #2A9DF7)
-        if best_name.startswith("蓝色#") and 222.0 <= h_deg <= 262.0 and sat >= 80.0:
-            for entry in palette:
-                if entry.style_name.startswith("深蓝#"):
-                    return entry.style_name, round(cie_delta_e(rgb, hex_to_rgb(entry.hex_rgb)), 2)
+        for r in rules:
+            if (
+                r.override_from
+                and best_name.startswith(r.override_from)
+                and r.style_name in palette_map
+                and sat >= r.min_sat
+                and val >= r.min_val
+                and _hue_in_range(h_deg, r.h_min, r.h_max)
+            ):
+                target_de = cie_delta_e(rgb, hex_to_rgb(palette_map[r.style_name].hex_rgb))
+                return r.style_name, round(target_de, 2)
         return best_name, round(best_de, 2)
 
-    # Secondary hue-angle rescue for compressed/desaturated palette colors:
-    # 1) Dark crimson teacher lines (e.g., #6C3A42 / #9F6B73 -> 红色#正文#1)
-    if sat >= 68.0 and val >= 90.0 and (h_deg >= 340.0 or h_deg <= 3.0):
-        for entry in palette:
-            if "红色#" in entry.style_name:
-                return entry.style_name, round(best_de, 2)
-    # 2) Compressed pure green (e.g., #67BC63 -> 绿色#正文#1)
-    if sat >= 85.0 and val >= 100.0 and 104.0 <= h_deg <= 152.0:
-        for entry in palette:
-            if entry.style_name.startswith("绿色#"):
-                return entry.style_name, round(best_de, 2)
-    # 3) Compressed deep blue / indigo (e.g., #545FB0 -> 深蓝#正文#1)
-    if sat >= 85.0 and val >= 100.0 and 222.0 <= h_deg <= 262.0:
-        for entry in palette:
-            if entry.style_name.startswith("深蓝#"):
-                return entry.style_name, round(best_de, 2)
+    for r in rules:
+        if (
+            r.style_name in palette_map
+            and sat >= r.min_sat
+            and val >= r.min_val
+            and _hue_in_range(h_deg, r.h_min, r.h_max)
+        ):
+            return r.style_name, round(best_de, 2)
 
     return "原文同色#正文#1", round(best_de, 2)
 
@@ -206,6 +213,7 @@ def extract_subtitle_color(
     palette: list[PaletteEntry],
     prev_hex: str | None = None,
     max_delta_e: float = 34.0,
+    hue_rescues: list[HueRescueRule] | None = None,
 ) -> ColorResult:
     """Extract speaker fill or ring color inside box, ignoring dark inner & white outer halos."""
     h, w = bgr.shape[:2]
@@ -234,7 +242,7 @@ def extract_subtitle_color(
         if cie_delta_e(rgb, prgb) < 8.0:
             rgb = tuple(int(round(0.65 * rgb[i] + 0.35 * prgb[i])) for i in range(3))  # type: ignore[assignment]
     hex_c = rgb_to_hex(rgb)
-    style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e)
+    style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e, hue_rescues=hue_rescues)
     mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if is_white_core else "core_fill"
     return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
 
@@ -243,6 +251,7 @@ def extract_track_color_multiframe(
     crops: list[np.ndarray],
     palette: list[PaletteEntry],
     max_delta_e: float = 34.0,
+    hue_rescues: list[HueRescueRule] | None = None,
 ) -> ColorResult | None:
     """Pool clean closed-halo interior pixels across up to 5 sharp crops from the same track.
 
@@ -276,9 +285,54 @@ def extract_track_color_multiframe(
         return None
     rgb, med_h, purity = picked
     hex_c = rgb_to_hex(rgb)
-    style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e)
+    style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e, hue_rescues=hue_rescues)
     mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if (white_core_votes * 2 > valid_n) else "core_fill"
     return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
+
+
+def cluster_speaker_colors(
+    tracks: list[Track],
+    delta_e_thresh: float = 22.0,
+    prefix: str = "角色",
+) -> list[Track]:
+    """Palette-free automatic speaker color clustering for ANY multi-color show/series.
+
+    Groups colored dialogue/card tracks by CIE Lab ΔE, sorts clusters by frequency descending
+    (so main protagonist becomes `角色1#正文#1`, co-lead `角色2#正文#1`, ...), and assigns
+    each cluster its median hex RGB for rock-solid consistency across the whole video.
+    """
+    clusters: list[dict] = []  # {"rgbs": [...], "median": (r,g,b), "tracks": [...]}
+    for t in tracks:
+        if t.kind not in ("dialogue", "card") or t.color_mode == "uncolored":
+            continue
+        rgb = hex_to_rgb(t.color_hex)
+        best_c = None
+        best_de = 999.0
+        for cl in clusters:
+            de = cie_delta_e(rgb, cl["median"])
+            if de < best_de:
+                best_de = de
+                best_c = cl
+        if best_c is not None and best_de <= delta_e_thresh:
+            best_c["rgbs"].append(rgb)
+            arr = np.array(best_c["rgbs"], dtype=np.float32)
+            best_c["median"] = tuple(int(round(float(x))) for x in np.median(arr, axis=0))
+            best_c["tracks"].append(t)
+        else:
+            clusters.append({"rgbs": [rgb], "median": rgb, "tracks": [t]})
+
+    clusters.sort(key=lambda c: len(c["tracks"]), reverse=True)
+    for idx, cl in enumerate(clusters, 1):
+        style = f"{prefix}{idx}#正文#1"
+        hx = rgb_to_hex(cl["median"])
+        for t in cl["tracks"]:
+            t.speaker_style = style
+            t.color_hex = hx
+
+    for t in tracks:
+        if t.kind in ("dialogue", "card") and t.color_mode == "uncolored":
+            t.speaker_style = "原文同色#正文#1"
+    return tracks
 
 
 def stabilize_video_speaker_colors(
