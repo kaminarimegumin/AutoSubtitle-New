@@ -34,7 +34,11 @@ from autosub.timing.ocr_runtime import (
     hash_bytes,
     model_fingerprint,
 )
-from autosub.timing.track_classifier import classify_box_kind
+from autosub.timing.track_classifier import (
+    classify_box_kind,
+    compute_halo_score,
+    filter_tracks_by_fingerprint,
+)
 
 _PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+]+$")
 _RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！]+$")
@@ -249,6 +253,20 @@ def _halo_sim_score(a: np.ndarray, b: np.ndarray) -> float:
     return inter / float(max(1, union)) if union > 0 else 1.0
 
 
+def _halo_shift_sim(a: np.ndarray, b: np.ndarray, max_shift: int = 4) -> float:
+    """Shift-tolerant zero-mean NCC on 48x16 binary white-halo thumbs. Returns 0.0 for flat templates."""
+    af = (a > 64).astype(np.float32)
+    bf = (b > 64).astype(np.float32)
+    if af.size == 0 or bf.size == 0 or af.shape != bf.shape:
+        return 0.0
+    if float(af.std()) < 1e-4 or float(bf.std()) < 1e-4:
+        return 0.0
+    pad = cv2.copyMakeBorder(bf, max_shift, max_shift, max_shift, max_shift, cv2.BORDER_CONSTANT, value=0.0)
+    res = cv2.matchTemplate(pad, af, cv2.TM_CCOEFF_NORMED)
+    val = float(np.max(res))
+    return val if np.isfinite(val) else 0.0
+
+
 def _same_track_match(
     active: "_ActiveTrack",
     norm_box: tuple[float, float, float, float],
@@ -257,10 +275,13 @@ def _same_track_match(
     thumb_halo: np.ndarray,
     color: ColorResult,
     cfg: ProjectConfig,
+    shake_ncc_thresh: float = 0.64,
 ) -> bool:
     if active.kind != kind:
         return False
     iou = _bbox_iou(active.last_norm_box, norm_box)
+    axc = 0.5 * (active.last_norm_box[0] + active.last_norm_box[2])
+    nxc = 0.5 * (norm_box[0] + norm_box[2])
     ayc = 0.5 * (active.last_norm_box[1] + active.last_norm_box[3])
     nyc = 0.5 * (norm_box[1] + norm_box[3])
     ah = max(0.01, active.last_norm_box[3] - active.last_norm_box[1])
@@ -270,8 +291,15 @@ def _same_track_match(
     aw = max(1e-4, active.last_norm_box[2] - active.last_norm_box[0])
     nw = max(1e-4, norm_box[2] - norm_box[0])
     w_ratio = min(aw, nw) / max(aw, nw)
+    h_ratio = min(ah, nh) / max(ah, nh)
+    shake_geom_ok = (
+        w_ratio >= 0.70
+        and h_ratio >= 0.70
+        and abs(ayc - nyc) <= 0.48 * max(ah, nh)
+        and abs(axc - nxc) <= 0.14
+    )
     spatial_ok = iou >= 0.30 or (y_close and x_overlap > 0 and w_ratio >= 0.48)
-    if not spatial_ok:
+    if not (spatial_ok or shake_geom_ok):
         return False
 
     # Forced split on speaker COLOR HUE shift (catches 0.42s micro-flashes!)
@@ -283,8 +311,32 @@ def _same_track_match(
     # Background-invariant silhouette IoU check FIRST — keep strict (>= 0.78) so
     # different same-width same-color sentences (e.g. お前の母ちゃんの -> 好み知らないから) NEVER merge!
     h_iou = _halo_sim_score(active.last_halo, thumb_halo)
-    if h_iou >= 0.78 and w_ratio >= 0.85:
+    if spatial_ok and h_iou >= 0.78 and w_ratio >= 0.85:
         return True
+
+    # Anti-shake match (Experiment 1: POS 0.674..0.891 vs NEG 28/28 max=0.618 -> thresh=0.64)
+    ncc_sim = -1.0
+    if shake_geom_ok:
+        ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
+        if ncc_sim >= shake_ncc_thresh:
+            return True
+
+    # Zoom-in onset match (uncolored white card/title popping from smaller to full size, e.g. ギリシャ 66.54->66.75)
+    if (
+        active.obs_count <= 2
+        and active.color.mode == "uncolored"
+        and color.mode == "uncolored"
+        and abs(axc - nxc) <= 0.05
+        and abs(ayc - nyc) <= 0.04
+        and 0.55 <= w_ratio <= 0.95
+    ):
+        if ncc_sim < 0.0:
+            ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
+        if ncc_sim >= max(0.55, shake_ncc_thresh - 0.12):
+            return True
+
+    if not spatial_ok:
+        return False
 
     diff = float(np.mean(cv2.absdiff(active.last_thumb, thumb_gray)))
     if diff > cfg.timing.pixel_split_diff * 0.90 and w_ratio < 0.88:
@@ -362,6 +414,7 @@ class _ActiveTrack:
     best_crop: np.ndarray = field(default_factory=lambda: np.zeros((8, 8, 3), dtype=np.uint8))
     top_crops: list[tuple[float, np.ndarray]] = field(default_factory=list)
     diverse_crops: list[np.ndarray] = field(default_factory=list)
+    obs_crops: list[tuple[int, float, float, np.ndarray]] = field(default_factory=list)
     last_flash_gap: int = 0
     boxes_accum: list[tuple[float, float, float, float]] = field(default_factory=list)
     refined_start_fidx: int | None = None
@@ -382,6 +435,43 @@ class _ActiveTrack:
             # Replace oldest middle slot while preserving first observation
             self.diverse_crops.pop(1)
             self.diverse_crops.append(crop)
+
+    def add_obs_crop(self, fidx: int, sharp: float, area: float, crop: np.ndarray, max_keep: int = 12) -> None:
+        """Keep up to `max_keep` temporally spread (fidx, sharp, area, crop) entries spanning start..end."""
+        self.obs_crops.append((fidx, sharp, float(area), crop))
+        if len(self.obs_crops) > max_keep:
+            # Always keep first & last observations and evenly thin interior slots
+            first = self.obs_crops[0]
+            last = self.obs_crops[-1]
+            mid = self.obs_crops[1:-1]
+            # Drop the interior item closest in index spacing to its neighbor
+            del_idx = len(mid) // 2
+            best_span = float("inf")
+            for k in range(len(mid)):
+                prev_f = first[0] if k == 0 else mid[k - 1][0]
+                next_f = last[0] if k == len(mid) - 1 else mid[k + 1][0]
+                span = next_f - prev_f
+                if span < best_span:
+                    best_span = span
+                    del_idx = k
+            del mid[del_idx]
+            self.obs_crops = [first] + mid + [last]
+
+
+def _select_steady_best_crop(at: _ActiveTrack) -> None:
+    """Prefer steady mid-life frames (skipping partial fade-in/out edges) weighted by sharpness & area ratio."""
+    if len(at.obs_crops) < 4:
+        return
+    mids = at.obs_crops[1:-1]
+    areas = sorted(item[2] for item in mids)
+    med_area = max(1.0, areas[len(areas) // 2])
+    best_item = max(
+        mids,
+        key=lambda item: item[1] * min(1.0, item[2] / med_area),
+    )
+    at.best_frame_idx = best_item[0]
+    at.best_sharpness = best_item[1]
+    at.best_crop = best_item[3]
 
 
 def _crop_luma_contrast(crop: np.ndarray) -> float:
@@ -512,6 +602,74 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
         else:
             merged.append(tr)
     return merged
+
+
+def _same_speaker_for_shake_absorb(a: Track, b: Track) -> bool:
+    if (
+        a.color_hex.upper() == "#FFFFFF"
+        and b.color_hex.upper() == "#FFFFFF"
+        and a.color_mode == "uncolored"
+        and b.color_mode == "uncolored"
+    ):
+        return True
+    return cie_delta_e(hex_to_rgb(a.color_hex), hex_to_rgb(b.color_hex)) <= 16.0
+
+
+def consolidate_shaking_fragments(
+    tracks: list[Track],
+    max_frag_ms: int = 240,
+    max_frag_conf: float = 0.85,
+    min_host_ms: int = 350,
+) -> tuple[list[Track], int]:
+    """Absorb ultra-short, lower-confidence shaking glitches into an adjacent longer same-row same-color host.
+
+    Strictly preserves short high-confidence lines and different-speaker interjections (e.g. おい!/あっ!).
+    """
+    if len(tracks) <= 1:
+        return tracks, 0
+    ordered = sorted(tracks, key=lambda t: (t.start_ms, t.bbox[1]))
+    absorbed: set[int] = set()
+    for i, frag in enumerate(ordered):
+        if i in absorbed or frag.kind != "dialogue":
+            continue
+        f_dur = frag.end_ms - frag.start_ms
+        if f_dur > max_frag_ms or frag.ocr_conf >= max_frag_conf:
+            continue
+        f_yc = 0.5 * (frag.bbox[1] + frag.bbox[3])
+        f_h = max(0.01, frag.bbox[3] - frag.bbox[1])
+        best_j: int | None = None
+        best_score = -1.0
+        for j, host in enumerate(ordered):
+            if j == i or j in absorbed or host.kind != "dialogue":
+                continue
+            h_dur = host.end_ms - host.start_ms
+            if h_dur < min_host_ms:
+                continue
+            if not (host.ocr_conf > frag.ocr_conf or h_dur >= max(min_host_ms, f_dur * 2)):
+                continue
+            if not _same_speaker_for_shake_absorb(frag, host):
+                continue
+            h_yc = 0.5 * (host.bbox[1] + host.bbox[3])
+            h_h = max(0.01, host.bbox[3] - host.bbox[1])
+            if abs(f_yc - h_yc) > 0.50 * max(f_h, h_h):
+                continue
+            # Adjacent (-120..85ms gap) or overlapping >= 60ms
+            ov = min(frag.end_ms, host.end_ms) - max(frag.start_ms, host.start_ms)
+            gap = max(frag.start_ms - host.end_ms, host.start_ms - frag.end_ms)
+            if not (ov >= 60 or (-120 <= gap <= 85)):
+                continue
+            sc = host.ocr_conf * 1000.0 + float(h_dur)
+            if sc > best_score:
+                best_score = sc
+                best_j = j
+        if best_j is not None:
+            host = ordered[best_j]
+            host.start_ms = min(host.start_ms, frag.start_ms)
+            host.end_ms = max(host.end_ms, frag.end_ms)
+            host.obs_count += frag.obs_count
+            absorbed.add(i)
+    kept = [t for idx, t in enumerate(ordered) if idx not in absorbed]
+    return kept, len(absorbed)
 
 
 def snap_hard_cut_boundaries(tracks: list[Track], snap_tol_ms: int = 85) -> list[Track]:
@@ -885,6 +1043,7 @@ def run_det_track(
                 crop = _crop_box(frame, b)
                 match_at.add_sharp_crop(sharp, crop)
                 match_at.add_diverse_crop(crop, match_at.obs_count)
+                match_at.add_obs_crop(fidx, sharp, b.bw * b.bh, crop)
                 if sharp > match_at.best_sharpness:
                     match_at.best_sharpness = sharp
                     match_at.best_frame_idx = fidx
@@ -911,6 +1070,7 @@ def run_det_track(
                     best_crop=crop,
                     top_crops=[(sharp, crop)],
                     diverse_crops=[crop],
+                    obs_crops=[(fidx, sharp, float(b.bw * b.bh), crop)],
                     boxes_accum=[nbox],
                 )
                 # Refine exact 1-frame START boundary right now while prev frames are in RawFrameWindow!
@@ -935,9 +1095,10 @@ def run_det_track(
         at.refined_end_fidx = _refine_end_frame(raw_win, at.last_fidx, step, at.last_norm_box)
         finished.append(at)
 
-    # Filter ultra-short glitches & upgrade track color using multi-frame crop pooling!
+    # Filter ultra-short glitches, prefer steady mid-life crops & upgrade color via multi-frame pooling!
     kept_ats: list[tuple[Track, _ActiveTrack]] = []
     for at in finished:
+        _select_steady_best_crop(at)
         tr = _finalize_track(at, fps=fps, step_ms=step_ms)
         dur_ms = tr.end_ms - tr.start_ms
         if dur_ms < cfg.timing.min_track_ms and tr.kind == "dialogue":
@@ -1127,6 +1288,27 @@ def run_det_track(
             continue
         filtered.append(tr)
 
+    # P1: Whole-video style fingerprint + 8-feature soft-scorer debris removal (before card promotion / merge)
+    halo_scores: dict[str, float] = {}
+    at_by_id = {tr.id: at for tr, at in kept_ats}
+    for tr in filtered:
+        at = at_by_id.get(tr.id)
+        if at is not None and at.best_crop is not None and at.best_crop.size > 0:
+            halo_scores[tr.id] = compute_halo_score(
+                at.best_crop,
+                None,
+                require_white_halo=cfg.classifier.require_white_halo,
+                require_dark_outline=cfg.classifier.require_dark_outline,
+            )
+    filtered, fp_dropped = filter_tracks_by_fingerprint(
+        filtered,
+        cfg,
+        halo_scores=halo_scores,
+        min_track_score=0.72,
+        skip_rec=cfg.timing.skip_rec,
+    )
+    decor_box_count += fp_dropped
+
     # Promote paired lines directly BELOW or ABOVE a static `card` (keywords come strictly from cfg.classifier.card_keywords)
     card_kws = cfg.classifier.card_keywords
     cards_ref = [t for t in filtered if t.kind == "card"]
@@ -1161,6 +1343,9 @@ def run_det_track(
     # Timing polish pipeline + series-configurable color consistency / exact direct sampling
     polished = filtered if cfg.timing.skip_rec else merge_split_same_text_tracks(filtered, max_gap_ms=300)
     polished = dedup_contained_tracks(polished)
+    shake_absorbed = 0
+    if not cfg.timing.skip_rec:
+        polished, shake_absorbed = consolidate_shaking_fragments(polished)
     polished = merge_multiline_tracks(
         polished,
         time_tol_ms=160,
@@ -1194,6 +1379,8 @@ def run_det_track(
         "decor_boxes_filtered": decor_box_count,
         "empty_dropped": empty_dropped,
         "gibberish_dropped": gibberish_dropped,
+        "fingerprint_dropped": fp_dropped,
+        "shake_fragments_absorbed": shake_absorbed,
         "det_provider": getattr(detector, "provider", "custom"),
         "rec_provider": getattr(recognizer, "provider", "none" if cfg.timing.skip_rec else "custom"),
         "det_sec": round(det_time, 2),

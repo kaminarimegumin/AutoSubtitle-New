@@ -1541,6 +1541,135 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertEqual(tel["matched"], 12)
         self.assertEqual(tel["missing_ids"], [])
 
+    def test_anti_shake_shift_sim_merges_shaken_text_and_splits_different_lines(self):
+        from autosub.core.color import ColorResult
+        from autosub.timing.det_track import _ActiveTrack, _halo_shift_sim, _same_track_match
+        cfg = load_profile("flag_chan_vertical")
+        # Construct crisp asymmetric 48x16 binary halo silhouette for sentence A vs distinct sentence B
+        a_halo = np.zeros((16, 48), dtype=np.uint8)
+        a_halo[3:13, 4:10] = 255
+        a_halo[3:13, 14:18] = 255
+        a_halo[6:10, 22:34] = 255
+        a_halo[2:14, 38:42] = 255
+
+        # Shaken copy of A shifted right by 3px and down by 1px
+        a_shaken = np.zeros((16, 48), dtype=np.uint8)
+        a_shaken[4:14, 7:13] = 255
+        a_shaken[4:14, 17:21] = 255
+        a_shaken[7:11, 25:37] = 255
+        a_shaken[3:15, 41:45] = 255
+
+        # Distinct sentence B with different stroke structure
+        b_halo = np.zeros((16, 48), dtype=np.uint8)
+        b_halo[2:6, 4:24] = 255
+        b_halo[10:14, 10:30] = 255
+        b_halo[2:14, 34:38] = 255
+        b_halo[6:12, 42:46] = 255
+
+        # Flat template guard returns 0.0
+        self.assertEqual(_halo_shift_sim(np.zeros((16, 48), dtype=np.uint8), a_halo), 0.0)
+        self.assertGreaterEqual(_halo_shift_sim(a_halo, a_shaken, max_shift=4), 0.85)
+        self.assertLess(_halo_shift_sim(a_halo, b_halo, max_shift=4), 0.50)
+
+        col_blue = ColorResult("#3BA3F4", hex_to_rgb("#3BA3F4"), "core_fill", "男主蓝#正文#1", 0.0, 206.0, 1.0)
+        t_gray_a = np.full((16, 48), 90, dtype=np.uint8)
+        t_gray_b = np.full((16, 48), 160, dtype=np.uint8)
+        at = _ActiveTrack(
+            track_id="t1", kind="dialogue", start_ms=1000, last_ms=1200, start_fidx=24, last_fidx=29,
+            last_norm_box=(0.25, 0.61, 0.75, 0.72), last_thumb=t_gray_a, last_halo=a_halo,
+            color=col_blue, color_votes=[col_blue], obs_count=3,
+        )
+        # Shaken same text merges even when bbox drifts slightly and raw gray diff is large
+        self.assertTrue(_same_track_match(at, (0.28, 0.62, 0.78, 0.73), "dialogue", t_gray_b, a_shaken, col_blue, cfg))
+        # Distinct same-color same-width text MUST split
+        self.assertFalse(_same_track_match(at, (0.25, 0.61, 0.75, 0.72), "dialogue", t_gray_b, b_halo, col_blue, cfg))
+
+        # Zoom-in onset match on uncolored white card (obs_count <= 2)
+        col_w = ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 1.0)
+        at_zoom = _ActiveTrack(
+            track_id="tz", kind="dialogue", start_ms=66500, last_ms=66500, start_fidx=1596, last_fidx=1596,
+            last_norm_box=(0.30, 0.42, 0.70, 0.50), last_thumb=t_gray_a, last_halo=a_halo,
+            color=col_w, color_votes=[col_w], obs_count=1,
+        )
+        self.assertTrue(_same_track_match(at_zoom, (0.22, 0.40, 0.78, 0.52), "dialogue", t_gray_b, a_shaken, col_w, cfg))
+
+    def test_steady_midlife_best_crop_skips_partial_edge_frames(self):
+        from autosub.core.color import ColorResult
+        from autosub.timing.det_track import _ActiveTrack, _select_steady_best_crop
+        col = ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 1.0)
+        dummy_t = np.zeros((16, 48), dtype=np.uint8)
+        c_edge_start = np.full((30, 80, 3), 10, dtype=np.uint8)
+        c_mid_small = np.full((30, 60, 3), 20, dtype=np.uint8)
+        c_mid_best = np.full((40, 160, 3), 30, dtype=np.uint8)
+        c_mid_ok = np.full((40, 150, 3), 40, dtype=np.uint8)
+        c_edge_end = np.full((40, 160, 3), 50, dtype=np.uint8)
+        at = _ActiveTrack(
+            track_id="ts", kind="dialogue", start_ms=0, last_ms=1000, start_fidx=0, last_fidx=24,
+            last_norm_box=(0.2, 0.6, 0.8, 0.7), last_thumb=dummy_t, last_halo=dummy_t,
+            color=col, best_sharpness=999.0, best_frame_idx=0, best_crop=c_edge_start,
+            obs_crops=[
+                (0, 999.0, 6400.0, c_edge_start),   # ultra-sharp fade-in edge -> skipped
+                (6, 500.0, 1800.0, c_mid_small),    # tiny mid-life box -> penalized by area/med_area
+                (12, 420.0, 6400.0, c_mid_best),    # steady full-area sharp frame -> WINNER
+                (18, 300.0, 6000.0, c_mid_ok),
+                (24, 950.0, 6400.0, c_edge_end),    # ultra-sharp fade-out edge -> skipped
+            ],
+        )
+        _select_steady_best_crop(at)
+        self.assertEqual(at.best_frame_idx, 12)
+        self.assertEqual(int(at.best_crop[0, 0, 0]), 30)
+
+    def test_consolidate_shaking_fragments_absorbs_glitch_and_keeps_short_speaker(self):
+        from autosub.timing.det_track import consolidate_shaking_fragments
+        frag = Track("f1", "dialogue", 126375, 126542, (0.26, 0.61, 0.74, 0.72), color_hex="#3BA3F4", jp_text="才欠一！", ocr_conf=0.74, obs_count=2)
+        host = Track("h1", "dialogue", 126542, 127333, (0.26, 0.61, 0.75, 0.72), color_hex="#3BA3F4", jp_text="オーケー！", ocr_conf=0.82, obs_count=5)
+        diff_spk = Track("d1", "dialogue", 127333, 127540, (0.30, 0.61, 0.70, 0.72), color_hex="#F8FF42", jp_text="おい!", ocr_conf=0.78, obs_count=2)
+        high_conf_short = Track("hc", "dialogue", 126180, 126375, (0.30, 0.61, 0.70, 0.72), color_hex="#3BA3F4", jp_text="あっ!", ocr_conf=0.95, obs_count=2)
+
+        out, absorbed = consolidate_shaking_fragments([high_conf_short, frag, host, diff_spk])
+        self.assertEqual(absorbed, 1)
+        texts = [t.jp_text for t in out]
+        self.assertNotIn("才欠一！", texts)
+        self.assertIn("オーケー！", texts)
+        self.assertIn("おい!", texts)
+        self.assertIn("あっ!", texts)
+        merged_host = next(t for t in out if t.jp_text == "オーケー！")
+        self.assertEqual((merged_host.start_ms, merged_host.end_ms), (126375, 127333))
+        self.assertEqual(merged_host.obs_count, 7)
+
+    def test_video_style_fingerprint_dual_peaks_and_8_feature_soft_scorer(self):
+        from autosub.timing.track_classifier import (
+            build_video_style_fingerprint,
+            filter_tracks_by_fingerprint,
+        )
+        cfg = load_profile("flag_chan_vertical")
+        tracks = [
+            # 6 bottom-zone centered dialogues (y≈0.69)
+            Track(f"b{i}", "dialogue", i * 1000, i * 1000 + 900, (0.20, 0.65, 0.80, 0.73), jp_text=f"下{i}", ocr_conf=0.95)
+            for i in range(6)
+        ] + [
+            # 2 upper-zone centered dialogues (y≈0.19) -> second peak!
+            Track("u0", "dialogue", 6000, 7000, (0.22, 0.15, 0.78, 0.23), jp_text="上0", ocr_conf=0.94),
+            Track("u1", "dialogue", 7000, 8000, (0.22, 0.15, 0.78, 0.23), jp_text="上1", ocr_conf=0.94),
+            # 1 true centered line right at a peak with relay neighbor
+            Track("ok_mid", "dialogue", 8000, 9000, (0.20, 0.40, 0.80, 0.48), jp_text="中真", ocr_conf=0.93),
+            # 1 off-center occluded debris like 93.04s 食味 (xc=0.820, isolated)
+            Track("debris", "dialogue", 2250, 3650, (0.72, 0.40, 0.92, 0.48), jp_text="食味", ocr_conf=0.74),
+        ]
+        fp = build_video_style_fingerprint(tracks)
+        self.assertTrue(fp.is_centered_style)
+        self.assertGreaterEqual(len(fp.y_peaks), 2)
+        self.assertTrue(any(abs(p - 0.69) < 0.04 for p in fp.y_peaks))
+        self.assertTrue(any(abs(p - 0.19) < 0.04 for p in fp.y_peaks))
+
+        kept, dropped = filter_tracks_by_fingerprint(tracks, cfg, halo_scores={"debris": 0.94})
+        ids = {t.id for t in kept}
+        self.assertEqual(dropped, 1)
+        self.assertNotIn("debris", ids)
+        self.assertIn("ok_mid", ids)
+        self.assertIn("u0", ids)
+        self.assertIn("b0", ids)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

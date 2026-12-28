@@ -2,11 +2,49 @@
 """5-track classifier (dialogue / title / card / note / decor) and 6-trap clutter rejection."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 
 from autosub.config.schema import ProjectConfig
-from autosub.core.models import DetBox, TrackKind
+from autosub.core.models import DetBox, Track, TrackKind
+
+
+@dataclass
+class BoxFeatures:
+    """8-dimension normalized subtitle confidence features (each in [0.0, 1.0])."""
+    f_halo: float = 0.0
+    f_y_band: float = 0.5
+    f_x_align: float = 0.5
+    f_height: float = 0.5
+    f_stability: float = 0.5
+    f_relay: float = 0.5
+    f_edge_clear: float = 1.0
+    f_ocr_quality: float = 0.85
+
+
+@dataclass
+class VideoStyleFingerprint:
+    """Data-driven per-video layout signature extracted from detected dialogue tracks."""
+    y_peaks: list[float]
+    median_hn: float
+    center_x_mean: float
+    center_x_std: float
+    is_centered_style: bool
+    total_dialogue: int
+
+
+DEFAULT_SOFT_WEIGHTS: dict[str, float] = {
+    "halo": 0.22,
+    "y_band": 0.14,
+    "x_align": 0.22,
+    "height": 0.10,
+    "stability": 0.10,
+    "relay": 0.08,
+    "edge_clear": 0.05,
+    "ocr_quality": 0.09,
+}
 
 
 def has_orange_banner_around(bgr: np.ndarray, box: DetBox, min_v: int = 185) -> bool:
@@ -71,6 +109,83 @@ def has_translucent_card_behind(bgr: np.ndarray, box: DetBox) -> bool:
     return True
 
 
+def _crop_halo_metrics(
+    bgr: np.ndarray,
+    box: DetBox | None = None,
+) -> tuple[float, float, float, float, float]:
+    """Return (white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio)."""
+    if bgr is None or bgr.size == 0:
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+    if box is not None:
+        h, w = bgr.shape[:2]
+        x1 = max(0, int(box.x1))
+        y1 = max(0, int(box.y1))
+        x2 = min(w, int(box.x2))
+        y2 = min(h, int(box.y2))
+        if x2 - x1 < 10 or y2 - y1 < 8:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        crop = bgr[y1:y2, x1:x2]
+    else:
+        if bgr.shape[1] < 10 or bgr.shape[0] < 8:
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        crop = bgr
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    white_strict = float(((hsv[:, :, 1] < 36) & (hsv[:, :, 2] > 208)).mean())
+    white_ratio = float(((hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 205)).mean())
+    dark_ratio = float((hsv[:, :, 2] < 85).mean())
+    black_ratio = float((hsv[:, :, 2] < 48).mean())
+    chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
+    return (white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio)
+
+
+def compute_halo_score(
+    bgr: np.ndarray,
+    box: DetBox | None = None,
+    require_white_halo: bool = True,
+    require_dark_outline: bool = False,
+) -> float:
+    """Smooth [0.0, 1.0] subtitle outline/halo confidence score."""
+    white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio = _crop_halo_metrics(bgr, box)
+    if require_dark_outline:
+        if white_strict > 0.72:
+            return 0.0
+        primary_ok = black_ratio >= 0.095 and white_strict >= 0.075
+        alt_ok = black_ratio >= 0.22 and white_ratio >= 0.055
+        if not (primary_ok or alt_ok):
+            return 0.0
+        raw = 0.5 * min(1.0, black_ratio / 0.14) + 0.5 * min(1.0, max(white_strict, white_ratio * 0.8) / 0.12)
+        return round(max(0.55, min(1.0, raw)), 4)
+    double_halo = (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15)
+    if require_white_halo or double_halo:
+        if not double_halo:
+            return 0.0
+        s_chroma = 0.5 * min(1.0, white_ratio / 0.14) + 0.5 * min(1.0, chroma_ratio / 0.10)
+        s_dark = 0.5 * min(1.0, white_ratio / 0.22) + 0.5 * min(1.0, dark_ratio / 0.18)
+        return round(max(0.55, min(1.0, max(s_chroma, s_dark))), 4)
+    bright_ratio = max(white_ratio, white_strict)
+    ok = (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_ratio >= 0.08 and dark_ratio >= 0.08)
+    if not ok:
+        return 0.0
+    return round(max(0.55, min(1.0, 0.5 * min(1.0, bright_ratio / 0.14) + 0.5 * min(1.0, dark_ratio / 0.14))), 4)
+
+
+def score_box_subtitle(feat: BoxFeatures, weights: dict[str, float] | None = None) -> float:
+    """Compute weighted soft confidence score in [0.0, 1.0] from 8 normalized BoxFeatures."""
+    w = weights or DEFAULT_SOFT_WEIGHTS
+    total = (
+        w["halo"] * max(0.0, min(1.0, feat.f_halo))
+        + w["y_band"] * max(0.0, min(1.0, feat.f_y_band))
+        + w["x_align"] * max(0.0, min(1.0, feat.f_x_align))
+        + w["height"] * max(0.0, min(1.0, feat.f_height))
+        + w["stability"] * max(0.0, min(1.0, feat.f_stability))
+        + w["relay"] * max(0.0, min(1.0, feat.f_relay))
+        + w["edge_clear"] * max(0.0, min(1.0, feat.f_edge_clear))
+        + w["ocr_quality"] * max(0.0, min(1.0, feat.f_ocr_quality))
+    )
+    wsum = sum(w.values())
+    return round(total / max(1e-6, wsum), 4)
+
+
 def has_subtitle_halo(
     bgr: np.ndarray,
     box: DetBox,
@@ -84,30 +199,25 @@ def has_subtitle_halo(
     (white outer ring + dark or chromatic inner stroke). When `False`, also accepts classic
     white-text-with-thin-black-outline/shadow captions used in anime, movies, and tutorials.
     """
-    h, w = bgr.shape[:2]
-    x1 = max(0, int(box.x1))
-    y1 = max(0, int(box.y1))
-    x2 = min(w, int(box.x2))
-    y2 = min(h, int(box.y2))
-    if x2 - x1 < 10 or y2 - y1 < 8:
-        return False
-    crop = bgr[y1:y2, x1:x2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    white_strict = float(((hsv[:, :, 1] < 36) & (hsv[:, :, 2] > 208)).mean())
-    white_ratio = float(((hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 205)).mean())
-    dark_ratio = float((hsv[:, :, 2] < 85).mean())
-    black_ratio = float((hsv[:, :, 2] < 48).mean())
-    chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
-    if require_dark_outline:
-        return (
-            (black_ratio >= 0.095 and white_strict >= 0.075)
-            or (black_ratio >= 0.22 and white_ratio >= 0.055)
-        ) and white_strict <= 0.72
-    double_halo = (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15)
-    if require_white_halo or double_halo:
-        return double_halo
-    bright_ratio = float((hsv[:, :, 2] > 185).mean())
-    return (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_ratio >= 0.08 and dark_ratio >= 0.08)
+    if not require_white_halo and not require_dark_outline:
+        h, w = bgr.shape[:2]
+        x1, y1, x2, y2 = max(0, int(box.x1)), max(0, int(box.y1)), min(w, int(box.x2)), min(h, int(box.y2))
+        if x2 - x1 < 10 or y2 - y1 < 8:
+            return False
+        hsv = cv2.cvtColor(bgr[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        white_ratio = float(((hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 205)).mean())
+        dark_ratio = float((hsv[:, :, 2] < 85).mean())
+        chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
+        if (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15):
+            return True
+        bright_ratio = float((hsv[:, :, 2] > 185).mean())
+        return (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_ratio >= 0.08 and dark_ratio >= 0.08)
+    return compute_halo_score(
+        bgr,
+        box,
+        require_white_halo=require_white_halo,
+        require_dark_outline=require_dark_outline,
+    ) > 0.0
 
 
 def is_tiny_repeating_clutter(box: DetBox, siblings: list[DetBox], frame_w: int, frame_h: int) -> bool:
@@ -286,3 +396,132 @@ def classify_box_kind(
     ):
         return "note"
     return "decor"
+
+
+def build_video_style_fingerprint(tracks: list[Track]) -> VideoStyleFingerprint:
+    """Extract multi-peak Y bands, line height, and horizontal alignment signature from a video's dialogues."""
+    dlg = [t for t in tracks if t.kind == "dialogue"]
+    if not dlg:
+        return VideoStyleFingerprint(
+            y_peaks=[0.70],
+            median_hn=0.085,
+            center_x_mean=0.5,
+            center_x_std=0.05,
+            is_centered_style=True,
+            total_dialogue=0,
+        )
+    ycs = sorted(0.5 * (t.bbox[1] + t.bbox[3]) for t in dlg)
+    clusters: list[list[float]] = []
+    for y in ycs:
+        hit = next((c for c in clusters if abs(y - float(np.median(c))) <= 0.06), None)
+        if hit is not None:
+            hit.append(y)
+        else:
+            clusters.append([y])
+    min_cnt = max(2, int(len(ycs) * 0.05))
+    peaks = [
+        round(float(np.median(c)), 4)
+        for c in sorted(clusters, key=lambda c: len(c), reverse=True)
+        if len(c) >= min_cnt
+    ]
+    if not peaks:
+        peaks = [round(float(np.median(ycs)), 4)]
+
+    single_hns = [
+        t.bbox[3] - t.bbox[1]
+        for t in dlg
+        if "\\N" not in (t.jp_text or "") and 0.02 <= (t.bbox[3] - t.bbox[1]) <= 0.16
+    ]
+    if not single_hns:
+        single_hns = [max(0.02, (t.bbox[3] - t.bbox[1]) / max(1, (t.jp_text or "").count("\\N") + 1)) for t in dlg]
+    median_hn = float(np.median(single_hns))
+
+    xcs = [0.5 * (t.bbox[0] + t.bbox[2]) for t in dlg]
+    xc_mean = float(np.mean(xcs))
+    xc_std = float(np.std(xcs))
+    is_centered = (xc_std <= 0.12) and (abs(xc_mean - 0.5) <= 0.08)
+    return VideoStyleFingerprint(
+        y_peaks=peaks,
+        median_hn=round(median_hn, 4),
+        center_x_mean=round(xc_mean, 4),
+        center_x_std=round(xc_std, 4),
+        is_centered_style=is_centered,
+        total_dialogue=len(dlg),
+    )
+
+
+def filter_tracks_by_fingerprint(
+    tracks: list[Track],
+    cfg: ProjectConfig,
+    halo_scores: dict[str, float] | None = None,
+    min_track_score: float = 0.72,
+    skip_rec: bool = False,
+) -> tuple[list[Track], int]:
+    """Filter off-center occluded debris / low-evidence clutter using whole-video fingerprint + 8-feature soft score.
+
+    Safely skips when fewer than 6 dialogue tracks exist so short clips are never over-pruned.
+    """
+    dlg = [t for t in tracks if t.kind == "dialogue"]
+    if len(dlg) < 6:
+        return tracks, 0
+
+    fp = build_video_style_fingerprint(tracks)
+    h_map = halo_scores or {}
+    kept: list[Track] = []
+    dropped = 0
+    for tr in tracks:
+        if tr.kind != "dialogue":
+            kept.append(tr)
+            continue
+        x1, y1, x2, y2 = tr.bbox
+        xc = 0.5 * (x1 + x2)
+        yc = 0.5 * (y1 + y2)
+        hn = max(0.005, y2 - y1)
+        dur_ms = max(0, tr.end_ms - tr.start_ms)
+
+        f_halo = float(h_map.get(tr.id, 0.90))
+        dist_y = min(abs(yc - p) for p in fp.y_peaks)
+        f_y = max(0.0, 1.0 - max(0.0, dist_y - 0.05) / 0.25)
+
+        dx_c = abs(xc - fp.center_x_mean)
+        raw_fx = max(0.0, 1.0 - max(0.0, dx_c - 0.08) / 0.24)
+        f_x = raw_fx if fp.is_centered_style else max(0.75, raw_fx)
+
+        n_lines = max(1, (tr.jp_text or "").count("\\N") + 1)
+        per_line_hn = hn / float(n_lines)
+        h_ratio = per_line_hn / max(0.02, fp.median_hn)
+        if 0.65 <= h_ratio <= 1.65:
+            f_h = 1.0
+        else:
+            f_h = max(0.15, 1.0 - abs(h_ratio - 1.0) * 0.5)
+
+        f_stab = min(1.0, dur_ms / 500.0)
+        has_relay = any(
+            o is not tr
+            and (abs(o.start_ms - tr.end_ms) <= 220 or abs(tr.start_ms - o.end_ms) <= 220)
+            and abs(0.5 * (o.bbox[0] + o.bbox[2]) - fp.center_x_mean) <= 0.16
+            for o in dlg
+        )
+        f_relay = 1.0 if has_relay else 0.20
+
+        edge_d = min(x1, 1.0 - x2, y1, 1.0 - y2)
+        f_edge = max(0.0, min(1.0, edge_d / 0.05))
+        f_ocr = 0.85 if skip_rec else max(0.0, min(1.0, float(tr.ocr_conf)))
+
+        score = score_box_subtitle(
+            BoxFeatures(
+                f_halo=f_halo,
+                f_y_band=f_y,
+                f_x_align=f_x,
+                f_height=f_h,
+                f_stability=f_stab,
+                f_relay=f_relay,
+                f_edge_clear=f_edge,
+                f_ocr_quality=f_ocr,
+            )
+        )
+        if score < min_track_score:
+            dropped += 1
+            continue
+        kept.append(tr)
+    return kept, dropped

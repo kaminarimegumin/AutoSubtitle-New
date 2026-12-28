@@ -21,7 +21,7 @@ def _rendered_line_count(tr: Track) -> int:
     return max(1, txt.count("\\N") + 1)
 
 
-def _quantize_row_anchors(tracks: list[Track], tol: float = 0.034) -> dict[str, tuple[float, float]]:
+def _quantize_row_anchors(tracks: list[Track], tol: float = 0.028) -> dict[str, tuple[float, float]]:
     """Stabilize Y anchors per original JP row so lines on the same baseline share ONE exact pos_y.
 
     Clusters single-line `above_jp` rows by bottom baseline `y2` (immune to tall `！`/`~` upward growth
