@@ -1220,7 +1220,8 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertTrue(fc.classifier.require_dark_outline)
         self.assertFalse(fc.classifier.enable_top_notes)
         self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
-        self.assertEqual(len(fc.palette), 10)
+        self.assertEqual(len(fc.palette), 14)
+        self.assertEqual(fc.classifier.opening_title_sec, 0.0)
 
     def test_top_frame_edge_hair_blob_rejected_universally(self):
         cfg = load_profile("_universal_base")
@@ -1394,6 +1395,60 @@ class TestUniversalAndTranslate(unittest.TestCase):
         keep_solo = Track("ks", "dialogue", 40000, 40800, (0.30, 0.65, 0.42, 0.72), jp_text="A", ocr_conf=0.96)
         for tr in (keep_num, keep_ok, keep_jp, keep_solo):
             self.assertFalse(_is_stray_single_ascii_ghost(tr, peers))
+
+    def test_centered_top_row_vertical_dialogue_rescued_across_010_to_026(self):
+        fc = load_profile("flag_chan_vertical")
+        pk = load_profile("parako_vertical_jackblock")
+        bg = np.full((1920, 1080, 3), (85, 95, 105), dtype=np.uint8)
+
+        def _make_box(x1: int, y1: int, x2: int, y2: int) -> DetBox:
+            cv2.rectangle(bg, (x1, y1), (x2, y2), (255, 255, 255), -1)
+            cv2.rectangle(bg, (x1 + 10, y1 + 10), (x2 - 10, y2 - 10), (18, 18, 18), -1)
+            cv2.rectangle(bg, (x1 + 22, y1 + 22), (x2 - 22, y2 - 22), (170, 210, 250), -1)
+            return DetBox(float(x1), float(y1), float(x2), float(y2), score=0.95)
+
+        b_line1 = _make_box(389, 175, 691, 319)  # yc=0.129, y1=0.091, wn=0.28, hn=0.075
+        b_line2 = _make_box(189, 277, 891, 446)  # yc=0.188, wn=0.65, hn=0.088
+        for sec in (1.0, 15.0):
+            self.assertEqual(classify_box_kind(b_line1, bg, fc, [b_line1], sec=sec), "dialogue")
+            self.assertEqual(classify_box_kind(b_line2, bg, fc, [b_line2], sec=sec), "dialogue")
+
+        # Parako top-left note, top-edge tall blob, and opening title remain untouched
+        b_note = _make_box(97, 100, 335, 168)    # yc=0.070, xc=0.20, wn=0.22, hn=0.035
+        b_edge = _make_box(300, 38, 600, 224)    # y1=0.020, hn=0.097
+        b_open = _make_box(200, 260, 880, 420)   # opening top title on Parako at sec=1.0
+        self.assertEqual(classify_box_kind(b_note, bg, pk, [b_note], sec=12.0), "note")
+        self.assertEqual(classify_box_kind(b_edge, bg, pk, [b_edge], sec=12.0), "decor")
+        self.assertEqual(classify_box_kind(b_open, bg, pk, [b_open], sec=1.0), "title")
+
+    def test_dark_outline_halo_rescues_thick_stroke_thin_white_and_blocks_white_shirt(self):
+        from autosub.timing.track_classifier import has_subtitle_halo
+        # Thick black stroke (~33%) + thin white halo (~6.8%) + pink fill
+        crop_thick = np.full((100, 200, 3), (180, 110, 240), dtype=np.uint8)
+        crop_thick[:33, :, :] = (12, 12, 12)          # 33% black stroke
+        crop_thick[33:40, :, :] = (250, 250, 250)     # 7% white halo
+        b = DetBox(0, 0, 200, 100, score=0.95)
+        self.assertTrue(has_subtitle_halo(crop_thick, b, require_white_halo=True, require_dark_outline=True))
+
+        # White T-shirt text (~85% pure white + ~11% black letters)
+        crop_shirt = np.full((100, 200, 3), (250, 250, 250), dtype=np.uint8)
+        crop_shirt[40:51, :, :] = (20, 20, 20)        # 11% black
+        self.assertFalse(has_subtitle_halo(crop_shirt, b, require_white_halo=True, require_dark_outline=True))
+
+    def test_overhead_numeric_prop_dropped_while_main_row_numbers_preserved(self):
+        from autosub.timing.det_track import _is_overhead_numeric_prop
+        pk = load_profile("parako_vertical_jackblock")
+        fc = load_profile("flag_chan_vertical")
+        p_forehead = Track("f1", "dialogue", 5920, 6670, (0.35, 0.18, 0.65, 0.26), jp_text="666")
+        p_timer = Track("f2", "dialogue", 14040, 18710, (0.30, 0.19, 0.70, 0.29), jp_text="6\\N000.00.304")
+        main_num = Track("m1", "dialogue", 32920, 35330, (0.35, 0.64, 0.65, 0.72), jp_text="666")
+        main_one = Track("m2", "dialogue", 33710, 35330, (0.40, 0.62, 0.60, 0.68), jp_text="1")
+        top_dlg = Track("t1", "dialogue", 3420, 4170, (0.30, 0.15, 0.70, 0.23), jp_text="なんで!?")
+        self.assertTrue(_is_overhead_numeric_prop(p_forehead, pk))
+        self.assertTrue(_is_overhead_numeric_prop(p_timer, pk))
+        self.assertFalse(_is_overhead_numeric_prop(main_num, pk))
+        self.assertFalse(_is_overhead_numeric_prop(main_one, pk))
+        self.assertFalse(_is_overhead_numeric_prop(top_dlg, fc))
 
 
 if __name__ == "__main__":

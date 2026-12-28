@@ -17,7 +17,7 @@
     "enable_category_pill_rule": false,
     "enable_translucent_card": false,
     "enable_top_notes": false,
-    "opening_title_sec": 2.5
+    "opening_title_sec": 0.0
   },
   "palette": [
     {"style_name": "女同学#正文#1", "hex_rgb": "#F9DAA0", "ass_bgr": "&H00A0DAF9"},
@@ -29,7 +29,11 @@
     {"style_name": "比利#正文#1", "hex_rgb": "#F8D92E", "ass_bgr": "&H002ED9F8"},
     {"style_name": "路人褐#正文#1", "hex_rgb": "#CE9789", "ass_bgr": "&H008997CE"},
     {"style_name": "路人紫#正文#1", "hex_rgb": "#7E6DD4", "ass_bgr": "&H00D46D7E"},
-    {"style_name": "路人绿#正文#1", "hex_rgb": "#78B871", "ass_bgr": "&H0071B878"}
+    {"style_name": "路人绿#正文#1", "hex_rgb": "#78B871", "ass_bgr": "&H0071B878"},
+    {"style_name": "男主蓝#正文#1", "hex_rgb": "#3BA3F4", "ass_bgr": "&H00F4A33B"},
+    {"style_name": "旁白黄#正文#1", "hex_rgb": "#F8FF42", "ass_bgr": "&H0042FFF8"},
+    {"style_name": "路人珊瑚#正文#1", "hex_rgb": "#F29895", "ass_bgr": "&H009598F2"},
+    {"style_name": "路人洋红#正文#1", "hex_rgb": "#CE0D85", "ass_bgr": "&H00850DCE"}
   ],
   "translation": {
     "series_name": "《全力回避 Flag 酱》",

@@ -99,7 +99,10 @@ def has_subtitle_halo(
     black_ratio = float((hsv[:, :, 2] < 48).mean())
     chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
     if require_dark_outline:
-        return black_ratio >= 0.095 and white_strict >= 0.08
+        return (
+            (black_ratio >= 0.095 and white_strict >= 0.075)
+            or (black_ratio >= 0.22 and white_ratio >= 0.055)
+        ) and white_strict <= 0.72
     double_halo = (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15)
     if require_white_halo or double_halo:
         return double_halo
@@ -204,11 +207,22 @@ def classify_box_kind(
     if len(siblings) >= 10 and not halo:
         return "decor"
 
+    # --- Centered upper-zone vertical dialogue (some series place speech at top yc=0.10..0.26) ---
+    y1_norm = box.y1 / max(1.0, h)
+    is_centered_upper_dlg = (
+        cfg.is_vertical
+        and 0.10 <= yc < cfg.dialogue_y_range[0]
+        and y1_norm >= 0.04
+        and abs(xc - 0.5) <= 0.12
+        and halo
+        and wn >= 0.14
+        and hn >= 0.052
+    )
+
     # --- Top-left / top-edge unboxed notes & date watermark ---
-    if yc < 0.14 and (xc < 0.45 or wn < 0.35):
+    if yc < 0.14 and (xc < 0.45 or wn < 0.35) and not is_centered_upper_dlg:
         if not cfg.classifier.enable_top_notes:
             return "decor"
-        y1_norm = box.y1 / max(1.0, h)
         if y1_norm < 0.015 or hn > 0.095:
             return "decor"
         if wn < 0.055 and hn < 0.025:
@@ -246,15 +260,17 @@ def classify_box_kind(
 
     # --- Top-zone opening unboxed title or top-avoid dialogue ---
     unboxed_title_sec = min(2.8, cfg.classifier.opening_title_sec)
-    if yc < 0.25 and sec <= unboxed_title_sec and hn >= 0.03:
+    if unboxed_title_sec > 0.0 and yc < 0.25 and sec <= unboxed_title_sec and hn >= 0.03:
         return "title"
 
     # --- Horizontal top-avoid dialogue (e.g., BV1BUcPzFEr8@94s when bottom nameplate appears) ---
     if (not cfg.is_vertical) and yc < 0.18 and halo and wn >= 0.10:
         return "dialogue"
 
-    # --- Centered upper-middle vertical dialogue / punchline rescue ---
-    if cfg.is_vertical and 0.26 <= yc < y_lo and abs(xc - 0.5) <= 0.12 and halo and wn >= 0.18 and hn >= 0.048:
+    # --- Centered upper-zone / upper-middle vertical dialogue rescue ---
+    if is_centered_upper_dlg or (
+        cfg.is_vertical and 0.26 <= yc < y_lo and abs(xc - 0.5) <= 0.12 and halo and wn >= 0.18 and hn >= 0.048
+    ):
         return "dialogue"
 
     # --- Everything else outside dialogue/title/card safe bands defaults to decor ---

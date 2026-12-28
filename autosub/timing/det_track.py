@@ -64,6 +64,17 @@ def _is_stray_single_ascii_ghost(tr: Track, peers: list[Track]) -> bool:
     )
 
 
+def _is_overhead_numeric_prop(tr: Track, cfg: ProjectConfig) -> bool:
+    """Drop pure-numeric props floating above the main dialogue band (e.g., forehead counters/scores/timers)."""
+    if not cfg.is_vertical or tr.kind != "dialogue":
+        return False
+    yc = 0.5 * (tr.bbox[1] + tr.bbox[3])
+    if yc >= cfg.dialogue_y_range[0]:
+        return False
+    txt = tr.jp_text.strip().replace("\\N", " ")
+    return bool(txt and _PURE_NUM_RE.match(txt))
+
+
 def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
     ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
@@ -1025,6 +1036,9 @@ def run_det_track(
                 gibberish_dropped += 1
                 continue
             if tr.kind in ("note", "title") and _PURE_NUM_RE.match(txt):
+                decor_box_count += 1
+                continue
+            if _is_overhead_numeric_prop(tr, cfg):
                 decor_box_count += 1
                 continue
             if tr.kind == "note" and len(txt) <= 1 and (txt in "•●・·-—_.,!?" or txt.isascii()):
