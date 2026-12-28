@@ -85,6 +85,7 @@ class TimingConfig:
     enable_keyframe_skip: bool = True
     keyframe_heartbeat: int = 4
     skip_rec: bool = False
+    rec_recheck_conf: float = 0.92
 
 
 @dataclass

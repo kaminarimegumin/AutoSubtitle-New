@@ -249,6 +249,7 @@ class _ActiveTrack:
     best_frame_idx: int = 0
     best_crop: np.ndarray = field(default_factory=lambda: np.zeros((8, 8, 3), dtype=np.uint8))
     top_crops: list[tuple[float, np.ndarray]] = field(default_factory=list)
+    diverse_crops: list[np.ndarray] = field(default_factory=list)
     last_flash_gap: int = 0
     boxes_accum: list[tuple[float, float, float, float]] = field(default_factory=list)
     refined_start_fidx: int | None = None
@@ -259,6 +260,45 @@ class _ActiveTrack:
         if len(self.top_crops) > max_keep:
             self.top_crops.sort(key=lambda x: x[0], reverse=True)
             del self.top_crops[max_keep:]
+
+    def add_diverse_crop(self, crop: np.ndarray, obs_count: int, max_keep: int = 4) -> None:
+        """Keep temporally spaced crops across the track's lifetime (never just 1 noisy peak)."""
+        if len(self.diverse_crops) < max_keep:
+            if obs_count == 1 or obs_count % 2 == 0 or len(self.diverse_crops) < 2:
+                self.diverse_crops.append(crop)
+        elif obs_count % 3 == 0:
+            # Replace oldest middle slot while preserving first observation
+            self.diverse_crops.pop(1)
+            self.diverse_crops.append(crop)
+
+
+def _tight_trim_crop(crop: np.ndarray, px: int = 3) -> np.ndarray | None:
+    if crop is None or crop.size == 0 or crop.shape[0] < 22 or crop.shape[1] < 28:
+        return None
+    return crop[px:-px, px:-px]
+
+
+def _vote_ocr_candidates(preds: list[tuple[str, float]]) -> tuple[str, float]:
+    """Vote across primary + alternate crops: score = max_conf + 0.06 * (votes - 1)."""
+    stats: dict[str, list[float]] = {}  # text -> [votes, max_conf]
+    for txt, conf in preds:
+        s = (txt or "").strip()
+        if not s:
+            continue
+        c = float(conf)
+        if s not in stats:
+            stats[s] = [1.0, c]
+        else:
+            stats[s][0] += 1.0
+            if c > stats[s][1]:
+                stats[s][1] = c
+    if not stats:
+        return "", 0.0
+    best_txt, (_, best_conf) = max(
+        stats.items(),
+        key=lambda kv: (kv[1][1] + 0.06 * (kv[1][0] - 1.0), kv[1][1]),
+    )
+    return best_txt, round(best_conf, 4)
 
 
 def _finalize_track(at: _ActiveTrack, fps: float, step_ms: int) -> Track:
@@ -662,6 +702,7 @@ def run_det_track(
                 match_at.boxes_accum.append(nbox)
                 crop = _crop_box(frame, b)
                 match_at.add_sharp_crop(sharp, crop)
+                match_at.add_diverse_crop(crop, match_at.obs_count)
                 if sharp > match_at.best_sharpness:
                     match_at.best_sharpness = sharp
                     match_at.best_frame_idx = fidx
@@ -687,6 +728,7 @@ def run_det_track(
                     best_frame_idx=fidx,
                     best_crop=crop,
                     top_crops=[(sharp, crop)],
+                    diverse_crops=[crop],
                     boxes_accum=[nbox],
                 )
                 # Refine exact 1-frame START boundary right now while prev frames are in RawFrameWindow!
@@ -738,8 +780,10 @@ def run_det_track(
                 tr.color_mode = mf_res.mode
         kept_ats.append((tr, at))
 
-    # Lazy batched Rec (with cache lookup) — skipped completely when skip_rec=True
+    # Lazy batched Rec (with cache lookup) + low-confidence multi-crop recheck voting
     tr0 = time.perf_counter()
+    rec_recheck_count = 0
+    rec_recheck_improved = 0
     if (not cfg.timing.skip_rec) and recognizer is not None:
         uncached_indices: list[int] = []
         uncached_crops: list[np.ndarray] = []
@@ -763,6 +807,53 @@ def run_det_track(
                 kept_ats[idx][0].ocr_conf = conf
                 if cache is not None:
                     cache.put(video_key, rec_hash, item_key, txt, conf)
+
+        # Low-confidence (< rec_recheck_conf) batched multi-crop recheck voting
+        recheck_thresh = float(cfg.timing.rec_recheck_conf)
+        if recheck_thresh > 0.0:
+            alt_crops: list[np.ndarray] = []
+            alt_slices: list[tuple[int, int, int]] = []  # (kept_idx, start, end)
+            for idx, (tr, at) in enumerate(kept_ats):
+                if tr.jp_text.strip() and tr.ocr_conf >= recheck_thresh:
+                    continue
+                seen_h = {hash_bytes(at.best_crop.tobytes())}
+                cands: list[np.ndarray] = []
+                tight = _tight_trim_crop(at.best_crop, px=3)
+                if tight is not None:
+                    th = hash_bytes(tight.tobytes())
+                    if th not in seen_h:
+                        seen_h.add(th)
+                        cands.append(tight)
+                pool = list(at.diverse_crops) + [c for _, c in at.top_crops]
+                for c in pool:
+                    if len(cands) >= 3:
+                        break
+                    if c is None or c.size == 0:
+                        continue
+                    ch = hash_bytes(c.tobytes())
+                    if ch in seen_h:
+                        continue
+                    seen_h.add(ch)
+                    cands.append(c)
+                if cands:
+                    s_i = len(alt_crops)
+                    alt_crops.extend(cands)
+                    alt_slices.append((idx, s_i, len(alt_crops)))
+
+            if alt_crops:
+                rec_recheck_count = len(alt_slices)
+                alt_preds = recognizer.recognize_batch(alt_crops)
+                for idx, s_i, e_i in alt_slices:
+                    tr, at = kept_ats[idx]
+                    orig_txt, orig_conf = tr.jp_text, tr.ocr_conf
+                    voted_txt, voted_conf = _vote_ocr_candidates([(orig_txt, orig_conf)] + alt_preds[s_i:e_i])
+                    if voted_txt and (voted_txt != orig_txt or voted_conf > orig_conf):
+                        if voted_txt != orig_txt:
+                            rec_recheck_improved += 1
+                        elif voted_conf > orig_conf + 0.05:
+                            rec_recheck_improved += 1
+                        tr.jp_text = voted_txt
+                        tr.ocr_conf = voted_conf
     rec_time = time.perf_counter() - tr0
 
     # Post-OCR cleanup: drop empty tracks and pure numeric prop boards (skip when skip_rec=True)
@@ -873,6 +964,8 @@ def run_det_track(
         "rec_provider": getattr(recognizer, "provider", "none" if cfg.timing.skip_rec else "custom"),
         "det_sec": round(det_time, 2),
         "rec_sec": round(rec_time, 2),
+        "rec_recheck_count": rec_recheck_count,
+        "rec_recheck_improved": rec_recheck_improved,
         "total_sec": round(total_s, 2),
         "speed_x": round((meta.duration_ms / 1000.0) / max(0.01, total_s), 2),
         "counts_by_kind": {

@@ -651,6 +651,63 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIn("超能力高校", pk_prompt)
         self.assertIn("富樫", pk_prompt)
 
+    def test_low_conf_multicrop_recheck_fixes_single_frame_misread(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = False
+        cfg.timing.rec_recheck_conf = 0.92
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "recheck.mp4"
+            w, h, fps = 360, 640, 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(mp4), fourcc, fps, (w, h))
+            for i in range(48):  # 2.0s static subtitle, frame ~24 has noisy background border
+                bg_val = 95 if 20 <= i <= 26 else 40
+                f = np.full((h, w, 3), (bg_val, bg_val, bg_val), dtype=np.uint8)
+                cv2.rectangle(f, (80, 400), (280, 444), (255, 255, 255), -1)
+                cv2.rectangle(f, (86, 406), (274, 438), (20, 20, 20), -1)
+                cv2.rectangle(f, (92, 412), (268, 432), (199, 200, 5), -1)
+                if 20 <= i <= 26:
+                    # High-frequency speckles along edge raise Laplacian sharpness score
+                    f[398:401, 80:280:4] = (255, 255, 255)
+                vw.write(f)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            class FakeRec:
+                provider = "fake"
+                def __init__(self):
+                    self.calls = 0
+                def recognize_batch(self, crops):
+                    self.calls += 1
+                    out = []
+                    for c in crops:
+                        # Primary noisy crop (bright bg border) misreads; trimmed/other crops read RIGHT
+                        border_luma = float(c[0, :, 0].mean()) if c.shape[0] >= 4 else 40.0
+                        if self.calls == 1 or border_luma > 70.0:
+                            out.append(("WRONG", 0.45))
+                        else:
+                            out.append(("RIGHT", 0.96))
+                    return out
+
+            rec = FakeRec()
+            tracks, tel = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=rec)
+            dlgs = [t for t in tracks if t.kind == "dialogue"]
+            self.assertEqual(len(dlgs), 1)
+            self.assertGreaterEqual(tel["rec_recheck_count"], 1)
+            self.assertGreaterEqual(tel["rec_recheck_improved"], 1)
+            self.assertEqual(dlgs[0].jp_text, "RIGHT")
+            self.assertGreaterEqual(dlgs[0].ocr_conf, 0.95)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

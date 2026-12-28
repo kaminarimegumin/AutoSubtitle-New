@@ -37,3 +37,15 @@
 | **`v2-exp-universal-core`** (`V03` auto) | `generic_vertical_auto` (0 palette!) | 90.10 MB | 11.9s (2.55×) | — | 1636.9 MB | — | 722.0 MB | `dlg=22` | — | — | 7 clusters | — | Zero Chaogao config: auto-discovered `角色1..7` matching all speakers |
 
 **Architectural Milestone (`v2-exp-universal-core`)**: ZERO series-specific hardcoding remains inside `autosub/core/`, `autosub/timing/`, or `autosub/translate/` (enforced by `test_core_has_zero_series_hardcoding`). Long-running series keep their dedicated JSON profiles (`parako_vertical_jackblock.json`, `parako_horizontal_jackblock.json`), while 3 generic profiles (`generic_horizontal_white.json`, `generic_horizontal_auto.json`, `generic_vertical_auto.json`) handle monochrome white captions and arbitrary new multi-color shows out of the box.
+
+## OCR Recheck (`rec_recheck_conf=0.92`) & Recognizer A/B Benchmark (`v2-exp-ocr-recheck`)
+
+| Config | Disk (Total) | Peak RAM | Avg CPU | Peak VRAM | Train Time (Rec) | Train F1 | Train COL | Train OCR | Val Time (Rec) | Val F1 | Val COL | Val OCR | `02@32s` っ / 富樫 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`GPU_v5_cjk_recheck` ★ (GPU default)** | 90.10 MB | 1871.4 MB | 2.80c | 3801 MB* | **58.2s** (1.2s) | **0.993** | **100.0%** | **97.8%** | **73.1s** (1.2s) | **0.919** | 94.8% | 91.2% | `つて` (0.94) / **`富樫`** (0.86) |
+| `GPU_v6_medium_recheck` (opt. high-kana) | 82.62 MB | 1866.0 MB | 2.62c | 1474 MB | 67.1s (1.3s) | 0.981 | **100.0%** | 96.9% | 78.8s (1.1s) | 0.865 | 94.8% | **94.2%** | **`ってたわ` (0.9996)** / **`富樫` (0.9798)** |
+| **`CPU4_v6_small_recheck` ★ (CPU winner)** | **29.79 MB** | **706.5 MB** | 4.09c | **0.0 MB** | 186.6s (**3.8s**) | 0.956 | **100.0%** | 95.3% | 158.8s (**4.5s**) | 0.793 | **95.7%** | 92.2% | **`ってたわ` (0.9928)** / `冨樫` (0.9212) |
+| `CPU4_v6_medium_recheck` | 82.62 MB | 908.5 MB | 3.96c | **0.0 MB** | 369.2s (211.7s) | 0.969 | 98.7% | 96.9% | 670.5s (411.4s) | 0.803 | **95.7%** | **94.5%** | **`ってたわ` (0.9990)** / **`富樫` (0.9685)** |
+
+*\*Note: `gpu_delta` for `GPU_v5_cjk_recheck` captured concurrent desktop GPU activity on WDDM (`nvidia-smi` per-PID returned 0).*
+- **Decision**: Kept `rec_cjk_v5.onnx` as GPU `TimingConfig` default (won Train F1 **0.993**, Train OCR **97.8%**, Val F1 **0.919**, and fixed `富樫` via multi-crop recheck). Kept `PP-OCRv6_rec_small.onnx` as the undisputed CPU portable winner (**56× faster Rec on CPU** than `v6_medium`: 3.8s vs 211.7s). Documented `PP-OCRv6_rec_medium.onnx` as an optional high-kana-accuracy GPU preset (`94.2%` unseen Val OCR, **99.96%** on `色が変わってたわ`).
