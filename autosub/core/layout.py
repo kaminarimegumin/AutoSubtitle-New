@@ -260,4 +260,75 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                     o.pos_y = cursor
                     cursor += h_px
 
+    # Post-clique pairwise residual collision resolver (handles staggered A-B-C overlaps
+    # such as pd5id 126.8s and concurrent dialogue/title/note pairs in quiz layouts).
+    if cfg.is_vertical and len(dlg_tracks) > 1:
+        safe_bottom_px = int(round(0.84 * ph))
+
+        def _band(tr: Track) -> tuple[int, int]:
+            h_px = _rendered_line_count(tr) * line_step
+            if tr.placement == "below_jp":
+                return (tr.pos_y, tr.pos_y + h_px)
+            return (tr.pos_y - h_px, tr.pos_y)
+
+        for _ in range(3):
+            moved = False
+            ordered_dlg = sorted(
+                [t for t in dlg_tracks if t.pos_y is not None],
+                key=lambda t: (t.start_ms, t.bbox[1], t.id),
+            )
+            for i in range(len(ordered_dlg)):
+                a = ordered_dlg[i]
+                for j in range(i + 1, len(ordered_dlg)):
+                    b = ordered_dlg[j]
+                    ov_ms = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+                    if ov_ms < 120:
+                        continue
+                    a0, a1 = _band(a)
+                    b0, b1 = _band(b)
+                    y_ov = min(a1, b1) - max(a0, b0)
+                    if y_ov <= 4:
+                        continue
+                    # Move the higher-origin track (or later-starting on tie) clear of the anchor
+                    if (a.bbox[1] < b.bbox[1] - 0.005) or (abs(a.bbox[1] - b.bbox[1]) <= 0.005 and a.start_ms > b.start_ms):
+                        mover, fixed = a, b
+                    else:
+                        mover, fixed = b, a
+                    f0, f1 = _band(fixed)
+                    m_h = _rendered_line_count(mover) * line_step
+                    if mover.placement == "above_jp":
+                        if f0 - m_h >= 24:
+                            mover.pos_y = f0
+                        else:
+                            mover.pos_y = min(safe_bottom_px, f1 + m_h)
+                    else:
+                        if f1 + m_h <= safe_bottom_px:
+                            mover.pos_y = f1
+                        else:
+                            mover.pos_y = max(24, f0 - m_h)
+                    moved = True
+            if not moved:
+                break
+
+    # Prevent concurrent title/note/card/dialogue collisions in the top band (e.g., quiz headers)
+    if cfg.is_vertical:
+        top_items = [t for t in tracks if t.kind in ("title", "note") and t.pos_y is not None]
+        for i in range(len(top_items)):
+            a = top_items[i]
+            ah = _rendered_line_count(a) * line_step
+            a0, a1 = (a.pos_y, a.pos_y + ah) if a.alignment in (7, 8, 9) else (a.pos_y - ah, a.pos_y)
+            for j in range(i + 1, len(top_items)):
+                b = top_items[j]
+                ov_ms = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+                if ov_ms < 120:
+                    continue
+                bh = _rendered_line_count(b) * line_step
+                b0, b1 = (b.pos_y, b.pos_y + bh) if b.alignment in (7, 8, 9) else (b.pos_y - bh, b.pos_y)
+                if min(a1, b1) - max(a0, b0) > 4:
+                    # Place lower-origin item cleanly below higher-origin item
+                    hi, lo = (a, b) if a.bbox[1] <= b.bbox[1] else (b, a)
+                    hi_h = _rendered_line_count(hi) * line_step
+                    hi_bot = (hi.pos_y + hi_h) if hi.alignment in (7, 8, 9) else hi.pos_y
+                    lo.pos_y = hi_bot + 6 if lo.alignment in (7, 8, 9) else hi_bot + _rendered_line_count(lo) * line_step + 6
+
     return tracks

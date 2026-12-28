@@ -41,8 +41,76 @@ from autosub.timing.track_classifier import (
 )
 
 _PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+]+$")
-_RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！]+$")
+_RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！+＋\-−－=＝÷*/／<>＜＞]+$")
 _SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
+_LANDOLT_RING_RE = re.compile(r"^[COo0c〇○●◎]+$")
+_PURE_LATIN_GIB_RE = re.compile(r"^[A-Za-z0-9\s\.\-_,:;!?'\"`~]+$")
+
+
+def _is_landolt_ring_prop(txt: str) -> bool:
+    """Reject eye-chart Landolt ring sequences (e.g., 'COOC', 'OCCO') containing both C and O/0 glyphs."""
+    s = txt.strip()
+    if len(s) < 3 or not _LANDOLT_RING_RE.match(s):
+        return False
+    has_c = ("C" in s) or ("c" in s)
+    has_o = any(ch in s for ch in "Oo0〇○●◎")
+    return has_c and has_o
+
+
+def _is_tiny_concurrent_digit_glitch(tr: Track, peers: list[Track]) -> bool:
+    """Drop fleeting tiny 1-digit false positives hugging a wider concurrent dialogue (e.g., hair/accessory '1'/'0')."""
+    if tr.kind != "dialogue":
+        return False
+    txt = tr.jp_text.strip()
+    if len(txt) != 1 or not txt.isdigit():
+        return False
+    dur_ms = tr.end_ms - tr.start_ms
+    wn = tr.bbox[2] - tr.bbox[0]
+    hn = tr.bbox[3] - tr.bbox[1]
+    if dur_ms > 280 or wn > 0.12 or hn > 0.06:
+        return False
+    return any(
+        o is not tr
+        and o.kind == "dialogue"
+        and len(o.jp_text.strip()) >= 2
+        and (o.bbox[2] - o.bbox[0]) >= 0.25
+        and o.start_ms < tr.end_ms - 40
+        and tr.start_ms < o.end_ms - 40
+        for o in peers
+    )
+
+
+def _resolve_secondary_rec_paths(cfg: ProjectConfig) -> tuple[str, str] | None:
+    """Return (model_path, dict_path) for optional secondary CJK recognizer if available on disk."""
+    m = (cfg.timing.secondary_rec_model or "").strip()
+    d = (cfg.timing.secondary_rec_dict or "").strip()
+    if m and d and Path(m).exists() and Path(d).exists():
+        return (m, d)
+    default_dir = Path(__file__).resolve().parents[2] / "models" / "ppocrv5"
+    dm = default_dir / "rec_cjk_v5.onnx"
+    dd = default_dir / "dict_cjk_v5.txt"
+    if dm.exists() and dd.exists():
+        return (str(dm), str(dd))
+    return None
+
+
+def _should_accept_secondary_ocr(orig_txt: str, orig_conf: float, sec_txt: str, sec_conf: float) -> bool:
+    """Adopt secondary recognizer result only on clear confidence/script improvement with length-drop guard."""
+    st = (sec_txt or "").strip()
+    ot = (orig_txt or "").strip()
+    if not st:
+        return False
+    if st == ot:
+        return sec_conf > orig_conf + 0.04
+    # Guard against symbol-dropping models (e.g., '○○と○○が' -> 'とが' at conf=1.00)
+    if len(ot) >= 4 and len(st) < len(ot) * 0.65:
+        return False
+    if not ot:
+        return sec_conf >= 0.55
+    has_cjk_sec = any("\u3040" <= ch <= "\u9fff" for ch in st)
+    if _PURE_LATIN_GIB_RE.match(ot) and has_cjk_sec and sec_conf >= max(0.65, orig_conf - 0.05):
+        return True
+    return sec_conf >= orig_conf + 0.04
 
 
 def _is_stray_single_ascii_ghost(tr: Track, peers: list[Track]) -> bool:
@@ -308,16 +376,25 @@ def _same_track_match(
         if dh > cfg.timing.color_split_hue_deg:
             return False
 
-    # Background-invariant silhouette IoU check FIRST — keep strict (>= 0.78) so
-    # different same-width same-color sentences (e.g. お前の母ちゃんの -> 好み知らないから) NEVER merge!
+    # Background-invariant silhouette IoU check FIRST — guarded by zero-mean NCC so solid white
+    # quiz/info cards with changing text (hiou=0.876, ncc=0.045..0.074) NEVER bleed across lines!
     h_iou = _halo_sim_score(active.last_halo, thumb_halo)
+    ncc_sim = -1.0
     if spatial_ok and h_iou >= 0.78 and w_ratio >= 0.85:
-        return True
+        a_flat = float((active.last_halo > 64).astype(np.float32).std()) < 1e-4
+        b_flat = float((thumb_halo > 64).astype(np.float32).std()) < 1e-4
+        if a_flat or b_flat:
+            return True
+        ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
+        if ncc_sim >= 0.50:
+            return True
+        # Card/white-halo text clearly changed despite high white-area IoU -> force split!
+        return False
 
     # Anti-shake match (Experiment 1: POS 0.674..0.891 vs NEG 28/28 max=0.618 -> thresh=0.64)
-    ncc_sim = -1.0
     if shake_geom_ok:
-        ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
+        if ncc_sim < 0.0:
+            ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
         if ncc_sim >= shake_ncc_thresh:
             return True
 
@@ -736,11 +813,27 @@ def _is_same_multiline_color(a: Track, b: Track, allow_monochrome: bool) -> bool
     return bool(same_style or de <= 20.0)
 
 
+def _pair_match_score(
+    active: "_ActiveTrack",
+    norm_box: tuple[float, float, float, float],
+    thumb_halo: np.ndarray,
+) -> float:
+    """Deterministic similarity score for bipartite active-track association (prevents adjacent-row stealing)."""
+    iou = _bbox_iou(active.last_norm_box, norm_box)
+    axc = 0.5 * (active.last_norm_box[0] + active.last_norm_box[2])
+    nxc = 0.5 * (norm_box[0] + norm_box[2])
+    ayc = 0.5 * (active.last_norm_box[1] + active.last_norm_box[3])
+    nyc = 0.5 * (norm_box[1] + norm_box[3])
+    h_iou = _halo_sim_score(active.last_halo, thumb_halo)
+    ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
+    return max(h_iou, ncc_sim) - 1.5 * abs(ayc - nyc) - 0.5 * abs(axc - nxc) + 0.25 * iou
+
+
 def merge_multiline_tracks(
     tracks: list[Track],
     time_tol_ms: int = 160,
     allow_monochrome: bool = False,
-    neg_overlap_ratio: float = 0.42,
+    neg_overlap_ratio: float = 0.49,
     min_center_dy_ratio: float = 0.48,
     white_card_time_tol_ms: int = 320,
 ) -> list[Track]:
@@ -1004,7 +1097,9 @@ def run_det_track(
                     continue
             classified.append((b, kind))
 
-        matched_active_ids: set[str] = set()
+        # Precompute features for best-score bipartite active-track association
+        # (prevents tightly stacked double lines from greedily stealing each other's track).
+        det_items: list[tuple[DetBox, TrackKind, tuple[float, float, float, float], np.ndarray, np.ndarray, ColorResult, float]] = []
         for b, kind in classified:
             nbox = b.normalized(frame.shape[1], frame.shape[0])
             tgray = _crop_thumb_gray(frame, b)
@@ -1020,17 +1115,28 @@ def run_det_track(
                     hue_rescues=cfg.hue_rescues if cfg.color_policy == "palette" else [],
                 )
             sharp = _crop_sharpness(frame, b)
+            det_items.append((b, kind, nbox, tgray, thalo, color, sharp))
 
-            match_at: _ActiveTrack | None = None
-            for at in active:
-                if at.track_id in matched_active_ids:
-                    continue
+        cand_pairs: list[tuple[float, int, int]] = []
+        for di, (b, kind, nbox, tgray, thalo, color, sharp) in enumerate(det_items):
+            for ai, at in enumerate(active):
                 if _same_track_match(at, nbox, kind, tgray, thalo, color, cfg):
-                    match_at = at
-                    break
+                    sc = _pair_match_score(at, nbox, thalo)
+                    cand_pairs.append((sc, di, ai))
+        cand_pairs.sort(key=lambda x: x[0], reverse=True)
 
+        det_to_active: dict[int, _ActiveTrack] = {}
+        matched_active_ids: set[str] = set()
+        for _, di, ai in cand_pairs:
+            at = active[ai]
+            if di in det_to_active or at.track_id in matched_active_ids:
+                continue
+            det_to_active[di] = at
+            matched_active_ids.add(at.track_id)
+
+        for di, (b, kind, nbox, tgray, thalo, color, sharp) in enumerate(det_items):
+            match_at = det_to_active.get(di)
             if match_at is not None:
-                matched_active_ids.add(match_at.track_id)
                 match_at.last_ms = ts_ms
                 match_at.last_fidx = fidx
                 match_at.last_norm_box = nbox
@@ -1197,6 +1303,34 @@ def run_det_track(
                             rec_recheck_improved += 1
                         tr.jp_text = voted_txt
                         tr.ocr_conf = voted_conf
+
+        # Optional lazy secondary CJK recognizer fallback (Experiment 2A: 6.2ms/crop, rescues art katakana)
+        sec_conf_thresh = float(cfg.timing.secondary_rec_conf)
+        sec_paths = _resolve_secondary_rec_paths(cfg) if sec_conf_thresh > 0.0 else None
+        secondary_rec_used = 0
+        secondary_rec_improved = 0
+        if sec_paths is not None:
+            sec_idxs = [
+                idx for idx, (tr, _) in enumerate(kept_ats)
+                if tr.kind != "decor" and ((not tr.jp_text.strip()) or tr.ocr_conf < sec_conf_thresh)
+            ]
+            if sec_idxs:
+                sec_rec = OnnxRecognizer(
+                    sec_paths[0], sec_paths[1],
+                    device=cfg.timing.device, cpu_threads=cfg.timing.cpu_threads,
+                )
+                sec_crops = [kept_ats[idx][1].best_crop for idx in sec_idxs]
+                sec_preds = sec_rec.recognize_batch(sec_crops)
+                secondary_rec_used = len(sec_idxs)
+                for idx, (stxt, sconf) in zip(sec_idxs, sec_preds):
+                    tr = kept_ats[idx][0]
+                    if _should_accept_secondary_ocr(tr.jp_text, tr.ocr_conf, stxt, sconf):
+                        tr.jp_text = stxt.strip()
+                        tr.ocr_conf = sconf
+                        secondary_rec_improved += 1
+    else:
+        secondary_rec_used = 0
+        secondary_rec_improved = 0
     rec_time = time.perf_counter() - tr0
 
     # Post-OCR cleanup: drop empty tracks, blank-frame low-contrast/low-conf gibberish, and pure numeric prop boards
@@ -1260,11 +1394,21 @@ def run_det_track(
                 continue
             prelim.append(tr)
 
-    # Drop lone rhythm/circle counters & single uncolored ASCII UI letters (e.g., X, W, Ae glitches)
-    _ascii_noise_re = re.compile(r"^[A-Za-z0-9〇○×✕△▽□■!！]{1,2}$")
+    # Drop lone rhythm/operator/Landolt symbols & single uncolored ASCII UI letters (e.g., +, X, W, COOC)
+    _ascii_noise_re = re.compile(r"^[A-Za-z0-9〇○×✕△▽□■!！+＋=＝÷]{1,2}$")
+    _pure_ui_op_re = re.compile(r"^[+＋=＝÷×✕〇○●]+$")
     filtered: list[Track] = []
     for tr in prelim:
         txt = tr.jp_text.strip()
+        if tr.kind in ("dialogue", "title", "note") and _is_landolt_ring_prop(txt):
+            decor_box_count += 1
+            continue
+        if tr.kind == "dialogue" and _pure_ui_op_re.match(txt) and (tr.color_mode == "uncolored" or len(txt) == 1):
+            decor_box_count += 1
+            continue
+        if _is_tiny_concurrent_digit_glitch(tr, prelim):
+            decor_box_count += 1
+            continue
         if tr.kind == "dialogue" and len(txt) == 1 and _RHYTHM_SYM_RE.match(txt):
             has_real_peer = any(
                 o is not tr and o.kind == "dialogue"
@@ -1387,6 +1531,8 @@ def run_det_track(
         "rec_sec": round(rec_time, 2),
         "rec_recheck_count": rec_recheck_count,
         "rec_recheck_improved": rec_recheck_improved,
+        "secondary_rec_used": secondary_rec_used,
+        "secondary_rec_improved": secondary_rec_improved,
         "total_sec": round(total_s, 2),
         "speed_x": round((meta.duration_ms / 1000.0) / max(0.01, total_s), 2),
         "counts_by_kind": {

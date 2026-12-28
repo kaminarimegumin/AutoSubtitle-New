@@ -1670,6 +1670,79 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIn("u0", ids)
         self.assertIn("b0", ids)
 
+    def test_bipartite_active_track_matching_prevents_adjacent_row_stealing(self):
+        from autosub.core.color import ColorResult
+        from autosub.timing.det_track import _ActiveTrack, _pair_match_score, _same_track_match
+        cfg = load_profile("flag_chan_vertical")
+        col_w = ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 1.0)
+        t_gray = np.full((16, 48), 100, dtype=np.uint8)
+
+        # Two crisp different white-card patterns sharing >82% white background (hiou >= 0.78, ncc < 0.50)
+        card_a = np.full((16, 48), 255, dtype=np.uint8)
+        card_a[5:11, 4:10] = 0
+        card_a[5:11, 14:20] = 0
+        card_b = np.full((16, 48), 255, dtype=np.uint8)
+        card_b[5:11, 28:34] = 0
+        card_b[5:11, 38:44] = 0
+
+        at_top = _ActiveTrack(
+            track_id="top", kind="dialogue", start_ms=0, last_ms=200, start_fidx=0, last_fidx=5,
+            last_norm_box=(0.25, 0.610, 0.75, 0.720), last_thumb=t_gray, last_halo=card_a, color=col_w,
+        )
+        at_bot = _ActiveTrack(
+            track_id="bot", kind="dialogue", start_ms=0, last_ms=200, start_fidx=0, last_fidx=5,
+            last_norm_box=(0.25, 0.670, 0.75, 0.780), last_thumb=t_gray, last_halo=card_b, color=col_w,
+        )
+        # Same bbox with changed white-card text MUST split (guarded by NCC)
+        self.assertFalse(_same_track_match(at_top, (0.25, 0.610, 0.75, 0.720), "dialogue", t_gray, card_b, col_w, cfg))
+        # Bipartite score strictly prefers each track's own vertical row
+        s_top_top = _pair_match_score(at_top, (0.25, 0.612, 0.75, 0.722), card_a)
+        s_bot_top = _pair_match_score(at_bot, (0.25, 0.612, 0.75, 0.722), card_a)
+        self.assertGreater(s_top_top, s_bot_top)
+
+    def test_post_clique_pairwise_deoverlap_eliminates_staggered_collision(self):
+        cfg = load_profile("flag_chan_vertical")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 140000)
+        line_step = int(round(cfg.style_main.font_size * 1.18))
+        # Reproduce staggered overlap t_0108/t_0109/t_0110 (pd5id 126.4-127.2s)
+        t_a = Track("t_a", "dialogue", 126375, 127042, (0.259, 0.606, 0.756, 0.727), jp_text="才一年一！", cn_text="OK")
+        t_b = Track("t_b", "dialogue", 126375, 127208, (0.259, 0.669, 0.745, 0.783), jp_text="茅ヶ！", cn_text="OK")
+        t_c = Track("t_c", "dialogue", 127042, 127208, (0.263, 0.609, 0.746, 0.722), jp_text="オケ一！", cn_text="OK")
+        layout_tracks([t_a, t_b, t_c], meta, cfg)
+        b0, b1 = (t_b.pos_y, t_b.pos_y + line_step) if t_b.placement == "below_jp" else (t_b.pos_y - line_step, t_b.pos_y)
+        c0, c1 = (t_c.pos_y, t_c.pos_y + line_step) if t_c.placement == "below_jp" else (t_c.pos_y - line_step, t_c.pos_y)
+        self.assertLessEqual(min(b1, c1) - max(b0, c0), 4)
+
+        # Concurrent quiz title + note rendered bands must never overlap
+        tit = Track("tit", "title", 0, 2833, (0.224, 0.094, 0.788, 0.204), jp_text="○○と○○が\\N入っている料理", cn_text="包含XX和XX\\N的料理")
+        nt = Track("nt", "note", 2708, 3667, (0.226, 0.195, 0.783, 0.245), jp_text="入っている料理", cn_text="包含的料理")
+        layout_tracks([tit, nt], meta, cfg)
+        t0, t1 = tit.pos_y, tit.pos_y + 2 * line_step
+        n0, n1 = nt.pos_y, nt.pos_y + line_step
+        self.assertLessEqual(min(t1, n1) - max(t0, n0), 4)
+
+    def test_blind_round2_ui_op_landolt_and_tiny_digit_filters(self):
+        from autosub.timing.det_track import _is_landolt_ring_prop, _is_tiny_concurrent_digit_glitch
+        self.assertTrue(_is_landolt_ring_prop("COOC"))
+        self.assertTrue(_is_landolt_ring_prop("OCCO"))
+        self.assertFalse(_is_landolt_ring_prop("1000"))
+        self.assertFalse(_is_landolt_ring_prop("OK"))
+
+        peer = Track("p", "dialogue", 5250, 5750, (0.27, 0.668, 0.732, 0.753), jp_text="これいくら？")
+        tiny_1 = Track("d1", "dialogue", 5250, 5375, (0.543, 0.773, 0.619, 0.812), jp_text="1")
+        real_1 = Track("r1", "dialogue", 32920, 35330, (0.40, 0.62, 0.60, 0.68), jp_text="1")
+        self.assertTrue(_is_tiny_concurrent_digit_glitch(tiny_1, [peer, tiny_1]))
+        self.assertFalse(_is_tiny_concurrent_digit_glitch(real_1, [peer, real_1]))
+
+    def test_secondary_rec_adoption_guard_rescues_katakana_and_blocks_truncation(self):
+        from autosub.timing.det_track import _should_accept_secondary_ocr
+        self.assertTrue(_should_accept_secondary_ocr("(7700)", 0.79, "(フフ…)", 0.88))
+        self.assertTrue(_should_accept_secondary_ocr("トのの人!", 0.81, "トルコの人!", 0.97))
+        self.assertTrue(_should_accept_secondary_ocr("TEUPT", 0.70, "イタリア", 0.68))
+        # Must block symbol-dropping truncation even at 1.00 confidence!
+        self.assertFalse(_should_accept_secondary_ocr("○○と○○が", 0.76, "とが", 1.00))
+        self.assertFalse(_should_accept_secondary_ocr("おはよう", 0.80, "おはい", 0.81))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -88,6 +88,9 @@ class TimingConfig:
     keyframe_heartbeat: int = 3
     skip_rec: bool = False
     rec_recheck_conf: float = 0.92
+    secondary_rec_model: str = ""
+    secondary_rec_dict: str = ""
+    secondary_rec_conf: float = 0.84
     min_ocr_conf: float = 0.52
     min_short_ocr_conf: float = 0.68
     min_crop_contrast: float = 18.0

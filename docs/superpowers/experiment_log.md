@@ -200,3 +200,33 @@ Eliminated the remaining shaking splits, `30–40s` anchor jump, and off-center 
   - **Visual Verification (`P1 Visual Verifier`, 6 PNGs)**: **3 PASS** (`35.4s`, `93.8s` `食味` gone, `128.0s` `ゴーデート!/ウィズミー!` clean unified 2-line blue CN), **2 WARN** (`65.8s`, `66.8s` — visual/color/unification PASS, `ギリシャ` now single unified track, only `PP-OCRv6` art-katakana misread swapped `イタリア`/`ギリシャ` CN), **1 FAIL** (`126.8s` — shaking `オーケー!/オーケー!` still split into `t_0108..t_0110` with `才一年一！`/`茅ヶ！` OCR art-font limit).
   - **4 New Flag-chan Shorts (`flag_corpus/`, CUDA)**: **4/4 `raw_halo_uncovered=0`**, total `low_conf` **`3 → 2`** (`06l0Hz15IQY`: 54 dlg / 1 lowc, `CcSJaa_Oo_Y`: 69 dlg / 1 lowc / `shake_abs=1`, `JqAQKFcq06M`: 38 dlg / 0 lowc, `ztPCH8MuL8M`: 53 dlg / 0 lowc / `fp_drop=1`).
   - **9-Video Zero-Regression Check**: `01` `25/1` (3 spk), `02` `35/1/1`, `04` `16/3/6/1`, **`06_polka_beat` `5/2` (bonus: 8-feature soft scorer automatically purged all 6 `halo=0.0` polka-dot `'IE'`/`'12'`/`'1'` hallucinations!)**, `TP9` `37/1/1`, `v0j` `35/1/4`, `oA0` `56/1`, `HDD` `56/0` (3 exact pastel spk), `k_dpi` `80/0` (8 spk) — all **1.13×–1.85×**.
+
+## Round-2 Fresh 6-Video Blind Test & P2 Universal Optimization (`v2-exp-p2-blindtest-bipartite-deoverlap`)
+
+Downloaded **6 brand-new unseen YouTube Shorts** (`pa8PJMVV2JE`, `l4Tp0TYIkdc`, `5Ja-w5onyho` Flag-chan; `_hP12c1WtEU`, `uCJKeirxUho`, `hYxWIZw86KM` Parako) into `test_val_videos/blind_round2/`, audited with P1 + 6 diagnostic contact sheets (`Blind Round-2 Visual Auditor`), calibrated with `exp_p2_ab.py`, implemented universal P2 fixes, and verified across all **20 videos**:
+- **Blind-Test Findings (P1 Baseline, 6/6 `raw_halo_uncovered=0`)**:
+  - `l4Tp0TYIkdc` & `_hP12c1WtEU`: **PASS** (`col=0, uncov=0`).
+  - `pa8PJMVV2JE`: **WARN** — `(フフ…)` misread as `(7700)` (`c=0.79`) & `…` as `∞`.
+  - `5Ja-w5onyho`: **WARN** — tiny hair/accessory digits `'1'` (`125ms`) / `'0'` (`250ms`) directly below `これいくら？`.
+  - `uCJKeirxUho`: **WARN** — eye-chart Landolt rings boxed as `'OCCO'` / `'COOC'` (`#2B543C`).
+  - `hYxWIZw86KM`: **FAIL** — 4 pure-white `'+'` UI operator symbols (`col=6`), and white quiz header text bleed (`hiou=0.876`, zero-mean **`ncc4=0.045/0.074`**).
+- **Empirical A/B Calibration (`exp_p2_ab.py`, CUDA)**:
+  - **`rec_cjk_v5` secondary fallback (`< 0.84`, `6.2ms/crop`)**: Rescued `トルコの人! (0.97)`, `ボクチ (0.78)`, `アノー… (0.74)`, `ヒッ!? (0.90)`, `(フフ…) (0.88)`; caught and blocked symbol-dropping truncation (`○○と○○が → とが` at `conf=1.00`) via length-drop guard (`len(v5) >= 0.65 * len(v6)`).
+  - **NCC guard on `h_iou >= 0.78`**: `hYxWIZw86KM` card changes had `hiou=0.876` but `ncc4=0.045/0.074` (matching `HDD` `hiou=0.864, ncc4=0.261`), proving zero-mean NCC guard (`>= 0.50`) eliminates white-card bleed.
+- **P2 Universal Changes**:
+  1. `autosub/timing/det_track.py`: Best-score bipartite active-track association (`_pair_match_score`), NCC-guarded `h_iou >= 0.78`, `merge_multiline_tracks` `neg_overlap_ratio=0.49` (still gated by `min_center_dy_ratio=0.48`), lazy optional `rec_cjk_v5` fallback with length-drop guard, pure UI operator (`+＋=＝÷`), Landolt ring (`_is_landolt_ring_prop`), and fleeting tiny concurrent digit (`_is_tiny_concurrent_digit_glitch`) filters.
+  2. `autosub/config/schema.py`: Added `secondary_rec_model`, `secondary_rec_dict`, `secondary_rec_conf=0.84` on `TimingConfig`.
+  3. `autosub/core/layout.py`: Added post-clique pairwise residual collision resolver (up to 3 sweeps) + top-band `title`/`note` de-overlap.
+- **Verification (`GPTSoVits312`, RTX 5070 Ti CUDA)**:
+  - **Unit tests**: **81/81 PASS** (`11.155s`, `+4` new P2 tests + AST zero-LLM / zero-hardcoding checks).
+  - **6 Brand-New Blind Shorts (`P1 → P2`, all `raw_halo_uncovered=0`, `+=0`, `cooc=0`)**:
+    - `pa8PJMVV2JE`: `31.1s (1.65×)`, `dlg=57`, `col=0`, `lowc=1→0`, **`sec_rec=1/1`** (rescued `(フフ…) => （哼哼……）`), `57/57` CN preview (`post_tr_col=0`).
+    - `l4Tp0TYIkdc`: `23.7s (1.65×)`, `dlg=35`, `col=0`.
+    - `5Ja-w5onyho`: `27.2s (1.76×)`, **`dlg=57→55`** (both `'1'`/`'0'` glitches removed!), `lowc=1→0`, `col=0`.
+    - `_hP12c1WtEU`: `10.7s (2.14×)`, `dlg=14`, `col=0`, `lowc=0`.
+    - `uCJKeirxUho`: `17.1s (1.78×)`, **`cooc=0`** (`'OCCO'`/`'COOC'` eliminated!), `col=0`, `22/22` CN preview (`6.98s`, `post_tr_col=0`).
+    - `hYxWIZw86KM`: `12.3s (1.56×)`, **`+=0`** (all 4 `'+'` eliminated!), `dlg=28→23`, **`col=6→3`**.
+  - **`pd5id7ZwvjE` 132-line GT (`Before → P0 → P1 → P2`)**: tracks `166 → 138 → 133 →` **`133`**, recall **`99.24%` (`131/132`)**, splits `26 → 5 → 2 →` **`2`**, white cards `0/13 → 13/13 → 13/13 →` **`13/13`**, **collisions `12 → 2 → 1 → 0` (ZERO!)**, `jitter_30_40`: **`0px`**, `slash_leaks`: **`0`**, `sec_rec=6/21` (rescued `ボクタチ`), `91.91s (1.66×)`, `133/133` CN (`42.46s`).
+  - **4 `flag_corpus/` Shorts**: **4/4 `col=0, raw_halo_uncovered=0`** (`sec_rec` rescued 3 on `CcSJaa_Oo_Y`, 2 on `JqAQKFcq06M`).
+  - **9 Legacy Regression Videos**: **Zero regression across all 9 (`1.37×–2.15×`)** (`01` `25/1`, `02` `35/1/1`, `04` `16/3/6/1`, `06` `5/2`, `TP9` `37/1/1`, `v0j` `35/1/4` `lowc=0`, `oA0` `56/1`, `HDD` `56/0`, `k_dpi` `80/0` `2.15×`).
+  - **Visual Verification (`P2 Blind & Fix Visual Verifier`, 11 PNGs)**: **9 PASS / 1 WARN / 1 FAIL** — `uCJKeirxUho` **4/4 PASS** (zero eye-chart FP), `pa8PJMVV2JE` **3 PASS / 1 WARN** (`9.9s (フフ…)→(哼哼……)` PASS; `25.6s …→∞` WARN), `pd5id7ZwvjE` **`66.8s` PASS (`ギリシャ→希腊`), `126.8s` PASS (zero overlap, `没问题!/包在我身上!`)**, `65.8s` FAIL (high-conf `0.92` OCR art-katakana `イタリアで→TEUPT` leaked `THUMBS UP`).
