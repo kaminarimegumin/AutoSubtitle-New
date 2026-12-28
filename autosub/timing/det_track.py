@@ -166,6 +166,9 @@ def dedup_contained_tracks(tracks: list[Track]) -> list[Track]:
             min_dur = max(1, min(tr.end_ms - tr.start_ms, k.end_ms - k.start_ms))
             if (t_ov / float(min_dur)) < 0.60:
                 continue
+            # Require temporal containment inside k so sequential overlapping lines are never deleted
+            if not (tr.start_ms >= k.start_ms - 180 and tr.end_ms <= k.end_ms + 180):
+                continue
             ix1, iy1 = max(tr.bbox[0], k.bbox[0]), max(tr.bbox[1], k.bbox[1])
             ix2, iy2 = min(tr.bbox[2], k.bbox[2]), min(tr.bbox[3], k.bbox[3])
             iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
@@ -449,8 +452,8 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
             if abs(py - ty) > 0.65 * ph:
                 continue
             if _text_similar(prev.jp_text, tr.jp_text):
-                # Do not merge obviously different speakers (titles can fade/shift color at their tail)
-                if prev.kind != "title" and prev.color_mode != "uncolored" and tr.color_mode != "uncolored":
+                # Do not merge obviously different speakers (titles/cards can fade/shift color at their tail)
+                if prev.kind not in ("title", "card") and prev.color_mode != "uncolored" and tr.color_mode != "uncolored":
                     if cie_delta_e(hex_to_rgb(prev.color_hex), hex_to_rgb(tr.color_hex)) > 26.0:
                         continue
                 hit = prev
@@ -487,13 +490,26 @@ def snap_hard_cut_boundaries(tracks: list[Track], snap_tol_ms: int = 85) -> list
                 # Concurrent multi-speaker lines! Do not snap.
                 continue
             gap = b.start_ms - a.end_ms
-            if abs(gap) <= snap_tol_ms:
-                ay = 0.5 * (a.bbox[1] + a.bbox[3])
-                by = 0.5 * (b.bbox[1] + b.bbox[3])
-                ah = max(0.01, a.bbox[3] - a.bbox[1])
-                if abs(ay - by) <= 0.75 * ah:
-                    a.end_ms = b.start_ms
-                    break
+            ay = 0.5 * (a.bbox[1] + a.bbox[3])
+            by = 0.5 * (b.bbox[1] + b.bbox[3])
+            ah = max(0.01, a.bbox[3] - a.bbox[1])
+            if abs(ay - by) > 0.75 * ah:
+                continue
+            if 0 <= gap <= snap_tol_ms:
+                a.end_ms = b.start_ms
+                break
+            v_inter = max(0.0, min(a.bbox[3], b.bbox[3]) - max(a.bbox[1], b.bbox[1]))
+            min_h = max(1e-6, min(a.bbox[3] - a.bbox[1], b.bbox[3] - b.bbox[1]))
+            v_ov = v_inter / min_h
+            if (
+                -300 <= gap < 0
+                and v_ov >= 0.55
+                and b.start_ms >= a.start_ms + 80
+                and b.end_ms >= a.end_ms + 40
+            ):
+                # Clear sequential same-row replacement: clip overlap so layout never stacks them
+                a.end_ms = b.start_ms
+                break
     return tracks
 
 
@@ -538,7 +554,8 @@ def merge_multiline_tracks(
             for j, b in enumerate(tracks_s):
                 if j in used or b.kind != a.kind:
                     continue
-                if abs(b.start_ms - a.start_ms) > time_tol_ms or abs(b.end_ms - a.end_ms) > time_tol_ms:
+                eff_tol = max(time_tol_ms, 260) if a.kind in ("card", "title") else time_tol_ms
+                if abs(b.start_ms - a.start_ms) > eff_tol or abs(b.end_ms - a.end_ms) > eff_tol:
                     continue
                 # Require compatible speaker color!
                 de = cie_delta_e(hex_to_rgb(a.color_hex), hex_to_rgb(b.color_hex))
@@ -654,6 +671,7 @@ def run_det_track(
     det_frames_skipped = 0
     prev_det_zone_halo: np.ndarray | None = None
     frames_since_det = 0
+    last_det_fidx = -1
     y_lo_z, y_hi_z = cfg.dialogue_y_range
     next_id = 1
     det_time = 0.0
@@ -684,9 +702,11 @@ def run_det_track(
         if cfg.timing.enable_keyframe_skip:
             cur_zone_halo = _zone_halo_mask(frame, y_lo_z, y_hi_z)
             can_skip_det = False
+            has_probation_track = any(at.last_fidx < last_det_fidx for at in active)
             if (
                 prev_det_zone_halo is not None
                 and sec > 3.5
+                and not has_probation_track
                 and frames_since_det < max(1, cfg.timing.keyframe_heartbeat)
             ):
                 zone_diff = float(np.mean(cv2.absdiff(cur_zone_halo, prev_det_zone_halo) > 0))
@@ -735,6 +755,7 @@ def run_det_track(
         raw_boxes = _dedup_overlapping_same_row(detector.detect(frame))
         det_time += time.perf_counter() - td0
         det_frames_run += 1
+        last_det_fidx = fidx
         prev_det_zone_halo = cur_zone_halo
         frames_since_det = 0
 

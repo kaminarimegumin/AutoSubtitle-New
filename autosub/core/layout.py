@@ -10,6 +10,70 @@ def _overlaps_ms(a: Track, b: Track, tol_ms: int = 80) -> bool:
     return (a.start_ms < b.end_ms - tol_ms) and (b.start_ms < a.end_ms - tol_ms)
 
 
+def _vertical_iou(a: Track, b: Track) -> float:
+    inter = max(0.0, min(a.bbox[3], b.bbox[3]) - max(a.bbox[1], b.bbox[1]))
+    union = max(1e-6, max(a.bbox[3], b.bbox[3]) - min(a.bbox[1], b.bbox[1]))
+    return inter / union
+
+
+def _quantize_row_anchors(tracks: list[Track], tol: float = 0.026) -> dict[str, tuple[float, float]]:
+    """Stabilize Y anchors per original JP row so lines on the same row share ONE exact pos_y.
+
+    Tracks distinct vertical rows faithfully while eliminating ±15-46px glyph-height bounce
+    (e.g., exclamation marks or tildes).
+    """
+    anchors: dict[str, tuple[float, float]] = {}
+
+    def _cluster_axis(items: list[Track], get_val, compute_anchor, is_top: bool) -> None:
+        clusters: list[dict] = []
+        for tr in sorted(items, key=get_val):
+            v = get_val(tr)
+            best = None
+            best_d = 999.0
+            for cl in clusters:
+                d = abs(v - cl["med"])
+                if d <= tol and d < best_d:
+                    best_d = d
+                    best = cl
+            if best is not None:
+                best["vals"].append(v)
+                best["vals"].sort()
+                m = len(best["vals"])
+                best["med"] = best["vals"][m // 2]
+                best["tracks"].append(tr)
+            else:
+                clusters.append({"vals": [v], "med": v, "tracks": [tr]})
+        for cl in clusters:
+            anc = compute_anchor(cl["vals"]) if len(cl["vals"]) >= 2 else cl["vals"][0]
+            for tr in cl["tracks"]:
+                cur_a1, cur_a2 = anchors.get(tr.id, (tr.bbox[1], tr.bbox[3]))
+                anchors[tr.id] = (anc, cur_a2) if is_top else (cur_a1, anc)
+
+    above_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "above_jp"]
+    below_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "below_jp"]
+    _cluster_axis(
+        above_items,
+        lambda t: t.bbox[1],
+        lambda vs: max(min(vs), vs[len(vs) // 2] - 0.012),
+        is_top=True,
+    )
+    _cluster_axis(
+        below_items,
+        lambda t: t.bbox[3],
+        lambda vs: min(max(vs), vs[len(vs) // 2] + 0.010),
+        is_top=False,
+    )
+    return anchors
+
+
+def _anchored_x(x1: float, x2: float, pw: int, center_x: int) -> int:
+    xc = 0.5 * (x1 + x2)
+    if abs(xc - 0.5) <= 0.14:
+        return center_x
+    raw_cx = int(round(xc * pw))
+    return max(int(round(0.20 * pw)), min(int(round(0.80 * pw)), raw_cx))
+
+
 def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> list[Track]:
     """Assign JackBlock-compliant placement & pixel coordinates (zero JP masking)."""
     pw, ph = cfg.reference_resolution
@@ -78,18 +142,31 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             continue
 
         # Vertical JackBlock: default CN strictly above JP; flip below JP if JP sits high near face
+        ax = _anchored_x(x1, x2, pw, center_x)
         if y1 < cfg.face_flip_y_thresh:
             tr.placement = "below_jp"
             tr.alignment = 8
-            tr.pos_x = center_x
+            tr.pos_x = ax
             tr.pos_y = int(round(min(0.92, y2) * ph)) + gap_px
         else:
             tr.placement = "above_jp"
             tr.alignment = 2
-            tr.pos_x = center_x
+            tr.pos_x = ax
             tr.pos_y = max(line_step, int(round(y1 * ph)) - gap_px)
 
-    # Resolve simultaneous vertical dialogue stacking: group nearby concurrent CN lines only!
+    # Stabilize vertical Y anchors per original JP row (zero bounce on same row!)
+    if cfg.is_vertical and dlg_tracks:
+        row_anchors = _quantize_row_anchors(dlg_tracks)
+        for tr in dlg_tracks:
+            if tr.id not in row_anchors:
+                continue
+            ay1, ay2 = row_anchors[tr.id]
+            if tr.placement == "below_jp":
+                tr.pos_y = int(round(min(0.92, ay2) * ph)) + gap_px
+            elif tr.placement == "above_jp":
+                tr.pos_y = max(line_step, int(round(ay1 * ph)) - gap_px)
+
+    # Resolve simultaneous vertical dialogue stacking: group genuinely concurrent multi-row lines only!
     if cfg.is_vertical and len(dlg_tracks) > 1:
         visited: set[str] = set()
         for t in dlg_tracks:
@@ -101,7 +178,13 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             while queue:
                 cur = queue.pop()
                 for o in dlg_tracks:
-                    if o.id in visited or not _overlaps_ms(cur, o):
+                    if o.id in visited:
+                        continue
+                    ov_ms = min(cur.end_ms, o.end_ms) - max(cur.start_ms, o.start_ms)
+                    min_dur = max(1, min(cur.end_ms - cur.start_ms, o.end_ms - o.start_ms))
+                    if not (ov_ms >= 180 or ov_ms >= 0.40 * min_dur):
+                        continue
+                    if _vertical_iou(cur, o) >= 0.50:
                         continue
                     vgap = max(cur.bbox[1] - o.bbox[3], o.bbox[1] - cur.bbox[3])
                     if vgap <= 0.16:

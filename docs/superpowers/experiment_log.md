@@ -124,3 +124,16 @@ Triggered by live unseen Short `HDD7yvq8sfk` (《全力回避 Flag 酱》, 47.25
     - `manga_auto` (`HDD7yvq8sfk`, pure `auto`!): **`2.26×`**, **`56` dialogues, `0` notes, `3` speakers, `1` low-conf** (matches named profile!)
     - `flag_chan_profile` (`HDD7yvq8sfk`): **`2.23×`**, **`56` dialogues, `0` notes, `3` named speakers, `1` low-conf**
     - `horiz_auto` (`11_fire_horiz`, 166.4s): **`2.98×`**, **`107` dialogues, `0` notes, `8` speakers, `3` low-conf**
+
+## Universal Row-Anchored Steady Layout & Keyframe-Skip Zombie-Drop Fix (`v2-exp-steady-layout-no-drop`)
+
+Triggered by live user feedback on both Parako (`v0j`) and Flag-chan (`HDD`): ① subtitles jumping/flying upward or flipping unexpectedly, ② occasional dropped lines:
+- **Keyframe-Skip Probation Guard (`autosub/timing/det_track.py`)**: Tracked `last_det_fidx` and blocked `can_skip_det` while any active track was in its `gap_bridge` probation window (`at.last_fidx < last_det_fidx`) — fixed the zombie-extension bug that deleted Flag-chan `6.42s 「お前は後で」` (and rescued lines in `04_phone_ring` `16→17` & `06_polka_beat` `15→17`!).
+- **Temporal Containment Dedup & Same-Row Overlap Clip (`autosub/timing/det_track.py`)**: Required `tr` to be temporally contained inside `k` in `dedup_contained_tracks`; clipped `-300..0ms` clear sequential same-row overlaps (`v_ov >= 0.55`) inside `snap_hard_cut_boundaries`; extended `merge_multiline_tracks` tolerance to `260ms` for `card`/`title` and skipped color-fade splits on `card` (`merge_split_same_text_tracks`).
+- **Original-Text-Anchored Row Stabilization (`autosub/core/layout.py`)**: Quantized Y anchors per original JP row (`_quantize_row_anchors`, `tol=0.026`), added `_anchored_x` for genuinely off-center lines, and strictly blocked concurrent vertical stacking on same-row lines (`_vertical_iou < 0.50` & `ov_ms >= 180 or >= 40%`).
+- **Verification (`GPTSoVits312`, RTX 5070 Ti CUDA)**:
+  - **Unit tests**: **63/63 PASS** (`4.970s`).
+  - **Flag-chan `HDD7yvq8sfk.mp4` (`flag_chan_vertical`)**: **`57/57` dialogues** (`6.42s 「お前は後で」` rescued!), `0` notes/garbage, **`unique_pos_y: 29 → 3`** (`[739, 868, 1237]`), **`overlap_pairs: 3 → 0`**, **3 named speakers** (`女同学`×24, `老师`×19, `失恋Flag`×14), `lowc=0`! Pure `auto` mode matches (`57/0/3/0`). Free Gemini `...8LVA` `57/57` (`7.55s`, ¥0).
+  - **Parako `v0jNWK6CqpY.mp4` (`parako_vertical_jackblock`)**: **`unique_pos_y: 19 → 3`** (`[871, 966, 1261]`), `8.25s` no longer flips below JP (`1484→1261`), `0:07` merged into 1 clean red card `カゲチヨ\N能力：ゾンビ×吸血鬼`. Free Gemini `...8LVA` `40/40` (`9.18s`, ¥0).
+  - **200ms Full-Video Coverage Audit**: `HDD7yvq8sfk`: **`0` dropped lines** (only 2 kana variants `ちよっと!`/`やっばり…`); `v0jNWK6CqpY`: **`0` hits**; `TP9TqFaFxIw`: **`0` hits**.
+  - **Visual Verification (`Layout and Recall Visual Verifier`, 6 frames)**: **6/6 PASS** (`HDD 6.7s お前は後で`, `16.9s/17.9s/36.1s` rock-steady, `v0j 7.5s` merged red card, `v0j 8.8s` steady above JP).

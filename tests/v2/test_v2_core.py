@@ -1240,6 +1240,89 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIsNotNone(trimmed)
         self.assertEqual(trimmed.shape, (54, 180, 3))
 
+    def test_keyframe_skip_probation_never_zombifies_or_drops_short_preceding_line(self):
+        cfg = load_profile("flag_chan_vertical")
+        cfg.timing.sample_fps = 6.0
+        cfg.timing.enable_keyframe_skip = True
+        cfg.timing.keyframe_heartbeat = 3
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "probation.mp4"
+            w, h, fps = 360, 640, 24.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            c_a = _make_outlined_glyph_crop(hex_to_rgb("#B9DDC4"), (18, 18, 18), (255, 255, 255), (60, 70, 75), (48, 140))
+            c_b = _make_outlined_glyph_crop(hex_to_rgb("#B9DDC4"), (18, 18, 18), (255, 255, 255), (60, 70, 75), (48, 220))
+            for i in range(132):  # 5.5s: 0..3.6s static A1, 3.6..4.3s short A2, 4.3..5.5s wider B
+                fr = np.full((h, w, 3), (75, 70, 60), dtype=np.uint8)
+                if i < 86:
+                    fr[420:468, 70:290] = c_b
+                elif i < 103:
+                    fr[420:468, 110:250] = c_a
+                else:
+                    fr[420:468, 70:290] = c_b
+                vw.write(fr)
+            vw.release()
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 28) & (hsv[:, :, 2] > 225)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 120:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            class FakeRec:
+                provider = "fake"
+                def recognize_batch(self, crops):
+                    return [("短い" if c.shape[1] < 185 else "長い字幕", 0.98) for c in crops]
+
+            tracks, _ = run_det_track(mp4, cfg, detector=FakeDet(), recognizer=FakeRec())
+            texts = [t.jp_text for t in tracks if t.kind == "dialogue"]
+            self.assertIn("短い", texts)
+            self.assertIn("長い字幕", texts)
+
+    def test_same_row_sequential_overlap_clipped_and_never_stacked(self):
+        cfg = load_profile("flag_chan_vertical")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 20000)
+        t1 = Track("t1", "dialogue", 16000, 16667, (0.20, 0.66, 0.80, 0.75), jp_text="前句")
+        t2 = Track("t2", "dialogue", 16542, 17333, (0.18, 0.66, 0.82, 0.75), jp_text="后句")
+        snap_hard_cut_boundaries([t1, t2], snap_tol_ms=85)
+        self.assertEqual(t1.end_ms, 16542)
+        layout_tracks([t1, t2], meta, cfg)
+        self.assertEqual(t1.placement, "above_jp")
+        self.assertEqual(t2.placement, "above_jp")
+        self.assertEqual(t1.pos_y, t2.pos_y)
+
+    def test_row_anchor_quantization_eliminates_jitter_while_following_distinct_rows(self):
+        cfg = load_profile("flag_chan_vertical")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 20000)
+        main_lines = [
+            Track("m1", "dialogue", 0, 800, (0.20, 0.644, 0.80, 0.760), jp_text="あ"),
+            Track("m2", "dialogue", 800, 1600, (0.20, 0.662, 0.80, 0.750), jp_text="い"),
+            Track("m3", "dialogue", 1600, 2400, (0.20, 0.664, 0.80, 0.750), jp_text="う"),
+            Track("m4", "dialogue", 2400, 3200, (0.20, 0.668, 0.80, 0.748), jp_text="え"),
+        ]
+        mid = Track("mid", "dialogue", 3200, 4000, (0.20, 0.460, 0.80, 0.544), jp_text="中")
+        high = Track("hi", "dialogue", 4000, 4800, (0.25, 0.288, 0.75, 0.378), jp_text="高")
+        layout_tracks(main_lines + [mid, high], meta, cfg)
+        self.assertEqual(len({t.pos_y for t in main_lines}), 1)
+        self.assertEqual(mid.placement, "above_jp")
+        self.assertLess(mid.pos_y, main_lines[0].pos_y - 250)
+        self.assertEqual(high.placement, "below_jp")
+
+    def test_dedup_contained_tracks_preserves_sequential_lines(self):
+        from autosub.timing.det_track import dedup_contained_tracks
+        t_prev = Track("p1", "dialogue", 6417, 7167, (0.22, 0.66, 0.78, 0.75), jp_text="お前は後で", ocr_conf=0.99)
+        t_next = Track("p2", "dialogue", 7042, 8375, (0.16, 0.66, 0.85, 0.75), jp_text="職員室に来い！", ocr_conf=0.96)
+        t_main = Track("u1", "dialogue", 12080, 13210, (0.244, 0.684, 0.689, 0.750), jp_text="うわー……", ocr_conf=0.89)
+        t_ghost = Track("u2", "dialogue", 12080, 13210, (0.257, 0.692, 0.351, 0.738), jp_text="T", ocr_conf=0.78)
+        kept = dedup_contained_tracks([t_prev, t_next, t_main, t_ghost])
+        texts = [t.jp_text for t in kept]
+        self.assertIn("お前は後で", texts)
+        self.assertIn("職員室に来い！", texts)
+        self.assertNotIn("T", texts)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
