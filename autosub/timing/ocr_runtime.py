@@ -7,12 +7,14 @@ import json
 import math
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from autosub.core.models import DetBox
+from autosub.runtime_paths import default_det_model, default_rec_model
 
 WIDTH_BUCKETS = (160, 320, 480, 640, 960)
 _CUDA_PRELOADED = False
@@ -104,22 +106,186 @@ def _box_score_fast(prob_map: np.ndarray, box: np.ndarray) -> float:
 
 
 def _make_ort_session(model_path: str, device: str = "auto", cpu_threads: int = 0):
-    if device in ("auto", "cuda"):
+    if device in ("auto", "gpu", "cuda"):
         preload_cuda_dlls()
     import onnxruntime as ort
+    avail = ort.get_available_providers()
     so = ort.SessionOptions()
     so.log_severity_level = 3
-    if device in ("auto", "cuda") and "CUDAExecutionProvider" in ort.get_available_providers():
+    if device in ("auto", "gpu", "cuda") and "CUDAExecutionProvider" in avail:
         providers = [
             ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}),
             "CPUExecutionProvider",
         ]
+    elif device in ("auto", "gpu", "dml") and "DmlExecutionProvider" in avail:
+        # Required by ONNX Runtime DirectML backend for stable allocation across AMD/Intel/NVIDIA GPUs
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
     else:
         so.intra_op_num_threads = resolve_cpu_threads(cpu_threads)
         so.inter_op_num_threads = 1
         providers = ["CPUExecutionProvider"]
     sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
     return sess, sess.get_providers()[0]
+
+
+def probe_gpu_acceleration(det_model_path: str | None = None, cpu_threads: int = 0) -> dict:
+    """Silent dry-run GPU probe (CUDA -> DirectML -> CPU). Never raises on driver/DLL errors."""
+    t0 = time.perf_counter()
+    preload_cuda_dlls()
+    try:
+        import onnxruntime as ort
+        avail = list(ort.get_available_providers())
+    except Exception as exc:
+        return {
+            "gpu_available": False,
+            "backend": "cpu",
+            "provider": "CPUExecutionProvider",
+            "available_providers": [],
+            "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+            "message": f"ONNX Runtime 检测异常，已切换纯 CPU 模式 ({type(exc).__name__})",
+        }
+
+    candidates: list[tuple[str, str]] = []
+    if "CUDAExecutionProvider" in avail:
+        candidates.append(("CUDAExecutionProvider", "cuda"))
+    if "DmlExecutionProvider" in avail:
+        candidates.append(("DmlExecutionProvider", "dml"))
+
+    if not candidates:
+        return {
+            "gpu_available": False,
+            "backend": "cpu",
+            "provider": "CPUExecutionProvider",
+            "available_providers": avail,
+            "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+            "message": "未检测到可用 GPU 加速，已自动切换为纯 CPU 模式",
+        }
+
+    model_p = det_model_path or default_det_model()
+    if not Path(model_p).exists():
+        # No model on disk yet — report provider presence only
+        prov, backend = candidates[0]
+        return {
+            "gpu_available": True,
+            "backend": backend,
+            "provider": prov,
+            "available_providers": avail,
+            "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+            "message": f"检测到 {prov}（未找到模型文件跳过试跑）",
+        }
+
+    last_err = ""
+    for prov, backend in candidates:
+        try:
+            sess, active_prov = _make_ort_session(model_p, device=backend, cpu_threads=cpu_threads)
+            if active_prov != prov:
+                last_err = f"{prov} fell back to {active_prov}"
+                continue
+            inp = sess.get_inputs()[0].name
+            dummy = np.zeros((1, 3, 128, 128), dtype=np.float32)
+            sess.run(None, {inp: dummy})
+            del sess
+            return {
+                "gpu_available": True,
+                "backend": backend,
+                "provider": prov,
+                "available_providers": avail,
+                "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+                "message": f"已启用 GPU 加速（{prov}）",
+            }
+        except Exception as exc:
+            last_err = f"{prov}: {type(exc).__name__}: {str(exc)[:120]}"
+            continue
+
+    return {
+        "gpu_available": False,
+        "backend": "cpu",
+        "provider": "CPUExecutionProvider",
+        "available_providers": avail,
+        "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+        "message": f"未检测到可用 GPU 加速，已自动切换为纯 CPU 模式（{last_err}）",
+    }
+
+
+def apply_hardware_preset(
+    cfg,
+    *,
+    use_gpu: bool | None = None,
+    cpu_high_accuracy: bool = False,
+    probe_result: dict | None = None,
+):
+    """Apply linked hardware preset without mutating caller's config.
+
+    Modes:
+    - GPU 加速 (CUDA / DirectML, auto-selected when probe passes)
+    - 纯 CPU 模式 (fast portable default: 640px / 4fps / rec_small / no v5)
+    - CPU 高精度（较慢） (768px / 4fps / rec_medium / recheck 0.85 / v5 0.82)
+    """
+    import copy
+    new_cfg = copy.deepcopy(cfg)
+    fallback_to_cpu = False
+    probe = probe_result
+
+    if use_gpu is None or use_gpu is True:
+        if probe is None:
+            probe = probe_gpu_acceleration(new_cfg.timing.det_model, cpu_threads=new_cfg.timing.cpu_threads)
+        if probe.get("gpu_available"):
+            backend = probe["backend"]
+            new_cfg.timing.device = backend
+            new_cfg.timing.det_limit_side_len = 960
+            new_cfg.timing.sample_fps = 5.0
+            new_cfg.timing.rec_model = default_rec_model(prefer_small=False)
+            new_cfg.timing.rec_recheck_conf = 0.92
+            new_cfg.timing.secondary_rec_conf = 0.84
+            return new_cfg, {
+                "mode_label": "GPU 加速",
+                "device": backend,
+                "provider": probe.get("provider", ""),
+                "gpu_available": True,
+                "fallback_to_cpu": False,
+                "probe_ms": probe.get("elapsed_ms", 0),
+                "message": probe.get("message", f"已启用 GPU 加速（{probe.get('provider', backend)}）"),
+                "det_limit_side_len": new_cfg.timing.det_limit_side_len,
+                "sample_fps": new_cfg.timing.sample_fps,
+                "rec_model": Path(new_cfg.timing.rec_model).name,
+            }
+        fallback_to_cpu = True
+
+    new_cfg.timing.device = "cpu"
+    if cpu_high_accuracy:
+        new_cfg.timing.det_limit_side_len = 768
+        new_cfg.timing.sample_fps = 4.0
+        new_cfg.timing.rec_model = default_rec_model(prefer_small=False)
+        new_cfg.timing.rec_recheck_conf = 0.85
+        new_cfg.timing.secondary_rec_conf = 0.82
+        mode_label = "CPU 高精度（较慢）"
+    else:
+        new_cfg.timing.det_limit_side_len = 640
+        new_cfg.timing.sample_fps = 4.0
+        new_cfg.timing.rec_model = default_rec_model(prefer_small=True)
+        new_cfg.timing.rec_recheck_conf = 0.88
+        new_cfg.timing.secondary_rec_conf = 0.0
+        mode_label = "纯 CPU 模式"
+
+    msg = (
+        f"未检测到可用 GPU 加速，已自动切换为{mode_label}"
+        if fallback_to_cpu
+        else f"已按用户选择运行：{mode_label}"
+    )
+    return new_cfg, {
+        "mode_label": mode_label,
+        "device": "cpu",
+        "provider": "CPUExecutionProvider",
+        "gpu_available": bool(probe and probe.get("gpu_available")),
+        "fallback_to_cpu": fallback_to_cpu,
+        "probe_ms": probe.get("elapsed_ms", 0) if probe else 0,
+        "message": msg,
+        "det_limit_side_len": new_cfg.timing.det_limit_side_len,
+        "sample_fps": new_cfg.timing.sample_fps,
+        "rec_model": Path(new_cfg.timing.rec_model).name,
+    }
 
 
 class OnnxDetector:

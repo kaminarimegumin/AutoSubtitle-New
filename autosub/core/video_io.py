@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from autosub.core.models import VideoMeta
+from autosub.runtime_paths import resolve_binary
 
 # Standard display-domain RGB conversion correction matrix (BT.601 limited -> BT.709 display approximation)
 # Applied strictly when source stream metadata reports bt601/smpte170m/bt470bg.
@@ -46,7 +47,7 @@ def probe_video(path: str | Path) -> VideoMeta:
     try:
         r = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                resolve_binary("ffprobe"), "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration,color_space",
                 "-of", "json", str(p),
             ],

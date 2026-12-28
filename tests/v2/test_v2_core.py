@@ -1797,6 +1797,77 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIn("占位符数量", prompt)
         self.assertIn("反问、转折、感叹语气", prompt)
 
+    def test_runtime_paths_resolve_models_and_binaries_without_hardcoding(self):
+        from autosub.config.schema import TimingConfig
+        from autosub.runtime_paths import resolve_binary
+        tc = TimingConfig()
+        self.assertNotIn("_p0b_v6_sandbox", tc.det_model)
+        self.assertNotIn("_p0b_v6_sandbox", tc.rec_model)
+        self.assertTrue(Path(tc.det_model).exists())
+        self.assertTrue(Path(tc.rec_model).exists())
+        self.assertTrue(Path(tc.rec_dict).exists())
+        ffp = resolve_binary("ffprobe")
+        self.assertTrue(bool(ffp))
+
+    def test_gpu_probe_graceful_cpu_fallback_and_hardware_presets(self):
+        from autosub.timing.ocr_runtime import apply_hardware_preset
+        base = load_profile("flag_chan_vertical")
+
+        # Auto-GPU with CUDA available
+        c_cuda, hw_cuda = apply_hardware_preset(
+            base, use_gpu=None,
+            probe_result={"gpu_available": True, "backend": "cuda", "provider": "CUDAExecutionProvider", "elapsed_ms": 120, "message": "ok"},
+        )
+        self.assertEqual(c_cuda.timing.device, "cuda")
+        self.assertEqual(c_cuda.timing.det_limit_side_len, 960)
+        self.assertEqual(c_cuda.timing.sample_fps, 5.0)
+        self.assertFalse(hw_cuda["fallback_to_cpu"])
+        self.assertEqual(hw_cuda["mode_label"], "GPU 加速")
+
+        # Auto-GPU with DirectML available
+        c_dml, hw_dml = apply_hardware_preset(
+            base, use_gpu=True,
+            probe_result={"gpu_available": True, "backend": "dml", "provider": "DmlExecutionProvider", "elapsed_ms": 180, "message": "ok"},
+        )
+        self.assertEqual(c_dml.timing.device, "dml")
+        self.assertEqual(hw_dml["provider"], "DmlExecutionProvider")
+
+        # GPU unavailable -> graceful CPU fallback (zero exception)
+        c_fb, hw_fb = apply_hardware_preset(
+            base, use_gpu=True,
+            probe_result={"gpu_available": False, "backend": "cpu", "provider": "CPUExecutionProvider", "elapsed_ms": 5, "message": "no gpu"},
+        )
+        self.assertEqual(c_fb.timing.device, "cpu")
+        self.assertTrue(hw_fb["fallback_to_cpu"])
+        self.assertEqual(c_fb.timing.det_limit_side_len, 640)
+        self.assertEqual(c_fb.timing.sample_fps, 4.0)
+        self.assertIn("rec_small", Path(c_fb.timing.rec_model).name)
+
+        # Explicit CPU fast vs CPU 高精度（较慢）
+        c_cpu, hw_cpu = apply_hardware_preset(base, use_gpu=False, cpu_high_accuracy=False)
+        self.assertEqual(hw_cpu["mode_label"], "纯 CPU 模式")
+        self.assertEqual(c_cpu.timing.secondary_rec_conf, 0.0)
+
+        c_hq, hw_hq = apply_hardware_preset(base, use_gpu=False, cpu_high_accuracy=True)
+        self.assertEqual(hw_hq["mode_label"], "CPU 高精度（较慢）")
+        self.assertEqual(c_hq.timing.det_limit_side_len, 768)
+        self.assertEqual(c_hq.timing.rec_recheck_conf, 0.85)
+        self.assertIn("rec_medium", Path(c_hq.timing.rec_model).name)
+
+    def test_cli_probe_json_output_runs_cleanly(self):
+        import io, json
+        from contextlib import redirect_stdout
+        from autosub.cli import main as cli_main
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["probe", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertIn("gpu_available", data)
+        self.assertIn("backend", data)
+        self.assertIn("profiles", data)
+        self.assertIn("flag_chan_vertical", data["profiles"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

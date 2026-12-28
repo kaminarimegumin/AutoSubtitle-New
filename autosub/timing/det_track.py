@@ -82,16 +82,12 @@ def _is_tiny_concurrent_digit_glitch(tr: Track, peers: list[Track]) -> bool:
 
 def _resolve_secondary_rec_paths(cfg: ProjectConfig) -> tuple[str, str] | None:
     """Return (model_path, dict_path) for optional secondary CJK recognizer if available on disk."""
+    from autosub.runtime_paths import default_secondary_rec_paths
     m = (cfg.timing.secondary_rec_model or "").strip()
     d = (cfg.timing.secondary_rec_dict or "").strip()
     if m and d and Path(m).exists() and Path(d).exists():
         return (m, d)
-    default_dir = Path(__file__).resolve().parents[2] / "models" / "ppocrv5"
-    dm = default_dir / "rec_cjk_v5.onnx"
-    dd = default_dir / "dict_cjk_v5.txt"
-    if dm.exists() and dd.exists():
-        return (str(dm), str(dd))
-    return None
+    return default_secondary_rec_paths()
 
 
 _COMMON_EN_WORDS = frozenset({

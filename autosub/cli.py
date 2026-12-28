@@ -1,0 +1,280 @@
+# -*- coding: utf-8 -*-
+"""Unified portable CLI for AutoSubtitle v2 (probe + batch run)."""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from autosub import __version__
+from autosub.bridge.player_api import export_tracks_json
+from autosub.config.profiles import list_profiles, load_profile
+from autosub.core.ass_io import embed_multiborder, write_master_ass
+from autosub.core.layout import layout_tracks
+from autosub.core.video_io import probe_video
+from autosub.runtime_paths import (
+    default_det_model,
+    default_rec_dict,
+    default_rec_model,
+    default_secondary_rec_paths,
+    get_app_root,
+    resolve_binary,
+)
+from autosub.timing.det_track import run_det_track
+from autosub.timing.ocr_runtime import (
+    OnnxDetector,
+    OnnxRecognizer,
+    apply_hardware_preset,
+    probe_gpu_acceleration,
+)
+from autosub.translate.api_translator import translate_tracks
+from autosub.translate.prompt_pack import export_web_prompt_pack
+
+_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
+
+
+def _collect_videos(inputs: list[str]) -> list[Path]:
+    found: list[Path] = []
+    for raw in inputs:
+        p = Path(raw.strip().strip('"'))
+        if p.is_dir():
+            for child in sorted(p.iterdir()):
+                if child.is_file() and child.suffix.lower() in _VIDEO_EXTS:
+                    found.append(child)
+        elif p.is_file():
+            found.append(p)
+        else:
+            print(f"[跳过] 找不到路径：{raw}", file=sys.stderr)
+    return found
+
+
+def _burn_preview(video_path: Path, ass_path: Path, out_mp4: Path) -> None:
+    ffmpeg = resolve_binary("ffmpeg")
+    esc = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(video_path),
+            "-vf", f"ass='{esc}'",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "copy",
+            str(out_mp4),
+        ],
+        check=True,
+    )
+
+
+def _gather_probe_info() -> dict:
+    det_p = default_det_model()
+    gpu = probe_gpu_acceleration(det_p)
+    rec_med = default_rec_model(prefer_small=False)
+    rec_sml = default_rec_model(prefer_small=True)
+    rec_dict = default_rec_dict()
+    sec = default_secondary_rec_paths()
+    models = {}
+    for key, p_str in (
+        ("det_small", det_p),
+        ("rec_medium", rec_med),
+        ("rec_small", rec_sml),
+        ("rec_dict", rec_dict),
+        ("rec_cjk_v5", sec[0] if sec else ""),
+    ):
+        exists = bool(p_str and Path(p_str).exists())
+        models[key] = {
+            "exists": exists,
+            "path": p_str if exists else "",
+            "mb": round(Path(p_str).stat().st_size / (1024 * 1024), 2) if exists else 0.0,
+        }
+    return {
+        "version": __version__,
+        "app_root": str(get_app_root()),
+        "gpu_available": gpu["gpu_available"],
+        "backend": gpu["backend"],
+        "provider": gpu["provider"],
+        "available_providers": gpu.get("available_providers", []),
+        "elapsed_ms": gpu.get("elapsed_ms", 0),
+        "message": gpu["message"],
+        "ffmpeg": resolve_binary("ffmpeg"),
+        "ffprobe": resolve_binary("ffprobe"),
+        "models": models,
+        "profiles": list_profiles(),
+    }
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    info = _gather_probe_info()
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    print(f"AutoSubtitle v{info['version']} 环境检测")
+    print(f"  程序根目录: {info['app_root']}")
+    print(f"  加速状态  : {info['message']}（耗时 {info['elapsed_ms']}ms）")
+    print(f"  默认推荐  : {'开启 GPU 加速' if info['gpu_available'] else '纯 CPU 模式'}")
+    print(f"  ffmpeg    : {info['ffmpeg']}")
+    print(f"  ffprobe   : {info['ffprobe']}")
+    print("  模型文件  :")
+    for k, m in info["models"].items():
+        st = f"{m['mb']:.2f} MB" if m["exists"] else "未安装"
+        print(f"    - {k:11s}: {st}")
+    print(f"  可用配置  : {', '.join(info['profiles'])}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    videos = _collect_videos(args.inputs)
+    if not videos:
+        print("未找到任何可处理的视频文件。", file=sys.stderr)
+        return 1
+
+    base_cfg = load_profile(args.profile)
+    use_gpu: bool | None = None
+    if args.gpu:
+        use_gpu = True
+    elif args.no_gpu:
+        use_gpu = False
+
+    cfg, hw = apply_hardware_preset(
+        base_cfg,
+        use_gpu=use_gpu,
+        cpu_high_accuracy=bool(args.cpu_high_accuracy),
+    )
+    print(
+        f"[硬件] {hw['message']} | 档位={hw['mode_label']} "
+        f"({hw['det_limit_side_len']}px / {hw['sample_fps']}fps / {hw['rec_model']})",
+        flush=True,
+    )
+
+    det = OnnxDetector(
+        cfg.timing.det_model,
+        device=cfg.timing.device,
+        limit_side_len=cfg.timing.det_limit_side_len,
+        det_thresh=cfg.timing.det_thresh,
+        box_thresh=cfg.timing.box_thresh,
+        unclip_ratio=cfg.timing.unclip_ratio,
+        cpu_threads=cfg.timing.cpu_threads,
+    )
+    rec = OnnxRecognizer(
+        cfg.timing.rec_model,
+        cfg.timing.rec_dict,
+        device=cfg.timing.device,
+        cpu_threads=cfg.timing.cpu_threads,
+    )
+    env_path = Path(args.env) if args.env else (get_app_root() / ".env")
+
+    for idx, vp in enumerate(videos, 1):
+        out_dir = Path(args.out_dir) if args.out_dir else vp.parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = vp.stem
+        meta = probe_video(vp)
+        print(f"\n[{idx}/{len(videos)}] {vp.name} ({meta.width}x{meta.height}, {meta.duration_ms/1000.0:.1f}s) ...", flush=True)
+
+        t0 = time.perf_counter()
+        tracks, tel = run_det_track(vp, cfg, detector=det, recognizer=rec)
+        layout_tracks(tracks, meta, cfg)
+        dt = time.perf_counter() - t0
+        active = [t for t in tracks if t.kind != "decor"]
+        print(
+            f"  [打轴] {dt:.2f}s ({tel['speed_x']:.2f}x) | 轨数={len(active)} "
+            f"| 后端={tel['det_provider']}/{tel['rec_provider']}",
+            flush=True,
+        )
+
+        jp_master = out_dir / f"{stem}.jp.master.ass"
+        jp_final = out_dir / f"{stem}.jp.final.ass"
+        ocr_txt = out_dir / f"{stem}_ocr.txt"
+        write_master_ass(tracks, meta, cfg, jp_master)
+        embed_multiborder(jp_master, cfg, jp_final)
+        ocr_txt.write_text(
+            "\n".join(
+                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}) {t.jp_text}"
+                for t in active
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        burn_ass = jp_final
+        burn_out = out_dir / f"{stem}_ocr_preview.mp4"
+        if args.translate == "web_prompt":
+            prompt_txt = out_dir / f"{stem}_prompt_pack.txt"
+            export_web_prompt_pack(tracks, cfg, out_path=prompt_txt)
+            print(f"  [翻译] 已导出免 Key 网页翻译包：{prompt_txt}", flush=True)
+        elif args.translate == "gemini_free":
+            _, tr_tel = translate_tracks(
+                tracks, cfg, provider="gemini_free",
+                env_path=env_path,
+                required_key_suffix=args.key_suffix or None,
+            )
+            for _ in range(2):
+                missing = [t for t in tracks if t.kind != "decor" and not t.cn_text.strip()]
+                if not missing:
+                    break
+                time.sleep(2.0)
+                translate_tracks(
+                    missing, cfg, provider="gemini_free",
+                    env_path=env_path,
+                    required_key_suffix=args.key_suffix or None,
+                )
+            layout_tracks(tracks, meta, cfg)
+            cn_master = out_dir / f"{stem}.cn.master.ass"
+            cn_final = out_dir / f"{stem}.cn.final.ass"
+            tr_txt = out_dir / f"{stem}_translated.txt"
+            write_master_ass(tracks, meta, cfg, cn_master)
+            embed_multiborder(cn_master, cfg, cn_final)
+            tr_txt.write_text(
+                "\n".join(
+                    f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text}  =>  {t.cn_text}"
+                    for t in active
+                ) + "\n",
+                encoding="utf-8",
+            )
+            matched = sum(1 for t in active if t.cn_text.strip())
+            print(f"  [翻译] 免费 Gemini 完成：{matched}/{len(active)} ({tr_tel['elapsed_sec']}s)", flush=True)
+            burn_ass = cn_final
+            burn_out = out_dir / f"{stem}_cn_preview.mp4"
+
+        tracks_json = out_dir / f"{stem}.tracks.json"
+        export_tracks_json(tracks, meta, cfg, tracks_json)
+        print(f"  [输出] {jp_final.name} | {tracks_json.name}", flush=True)
+
+        if args.burn:
+            print(f"  [压制] 正在压制预览视频 {burn_out.name} ...", flush=True)
+            _burn_preview(vp, burn_ass, burn_out)
+            print(f"  [完成] {burn_out}", flush=True)
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="autosub", description="AutoSubtitle v2 打轴机（自动 GPU 加速 / 纯 CPU 双模式）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_probe = sub.add_parser("probe", help="检测本机 GPU 加速状态、模型与 ffmpeg")
+    sp_probe.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    sp_probe.set_defaults(func=_cmd_probe)
+
+    sp_run = sub.add_parser("run", help="运行打轴（可选翻译与压制预览）")
+    sp_run.add_argument("inputs", nargs="+", help="视频文件或包含视频的目录")
+    sp_run.add_argument("--profile", default="flag_chan_vertical", help="配置名或 JSON 路径")
+    grp_gpu = sp_run.add_mutually_exclusive_group()
+    grp_gpu.add_argument("--gpu", action="store_true", help="开启 GPU 加速（不可用自动回退纯 CPU）")
+    grp_gpu.add_argument("--no-gpu", action="store_true", help="不使用 GPU 加速（纯 CPU）")
+    sp_run.add_argument("--cpu-high-accuracy", action="store_true", help="纯 CPU 下启用「CPU 高精度（较慢）」")
+    sp_run.add_argument("--translate", choices=["none", "web_prompt", "gemini_free"], default="web_prompt")
+    sp_run.add_argument("--burn", action="store_true", help="使用 ffmpeg 压制预览 mp4")
+    sp_run.add_argument("--out-dir", default="", help="输出目录（默认与原视频同目录）")
+    sp_run.add_argument("--env", default="", help=".env 文件路径（用于 gemini_free）")
+    sp_run.add_argument("--key-suffix", default="", help="可选 GEMINI_API_KEY 尾号安全校验")
+    sp_run.set_defaults(func=_cmd_run)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

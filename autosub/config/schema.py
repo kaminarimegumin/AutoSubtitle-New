@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
+from autosub.runtime_paths import default_det_model, default_rec_dict, default_rec_model
+
 TimingMode = Literal["det_track", "legacy_visual"]
-DeviceMode = Literal["auto", "cuda", "cpu"]
+DeviceMode = Literal["auto", "gpu", "cuda", "dml", "cpu"]
 PlacementMode = Literal["above_jp", "below_jp", "bilingual_bottom"]
 ColorPolicy = Literal["direct_sample", "palette", "auto_cluster", "monochrome"]
 
@@ -67,9 +69,9 @@ class ClassifierConfig:
 class TimingConfig:
     mode: TimingMode = "det_track"
     sample_fps: float = 5.0
-    det_model: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\PP-OCRv6_det_small.onnx"
-    rec_model: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\PP-OCRv6_rec_medium.onnx"
-    rec_dict: str = r"d:\AutoSubtitle\_p0b_v6_sandbox\models\ppocrv6_dict.txt"
+    det_model: str = field(default_factory=default_det_model)
+    rec_model: str = field(default_factory=default_rec_model)
+    rec_dict: str = field(default_factory=default_rec_dict)
     det_limit_side_len: int = 960
     det_thresh: float = 0.20
     box_thresh: float = 0.28

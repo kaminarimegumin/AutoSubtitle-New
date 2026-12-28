@@ -250,3 +250,31 @@ Applied 4 surgical universal fixes before sealing the v2 timing/layout/translati
   - **`hYxWIZw86KM`**: `15.01s (1.29×)`, `29/29` CN, **`post_col=6→3→0`**, side-by-side `白`/`白` separated, both `○○` preserved in `含有○○与○○的`.
   - **9-Video Zero-Regression Check**: All 9 clean (`1.12×–2.68×`, `oA0` `2.68×`, `HDD` `2.47×`, `k_dpi` `2.59×`, `v0j` `lowc=0`).
   - **Visual Verification (`P3 Final Polish Visual Verifier`, 10 PNGs)**: **`pd5id7ZwvjE` 4/4 PASS** (`65.8s`, `66.8s`, `126.8s`, `132.5s`), `pa8P 9.9s` PASS / `25.6s` WARN (trailing `…` dropped by LLM), `5Ja 33.5s` WARN (missing `？`), `hYxW` `5.8s`/`13.5s` WARN / `10.9s` FAIL (`in_place` quiz note sits over JP `入っている色`).
+
+## Pure-CPU Benchmark & Dual-Edition Route-1 DirectML Portable Packaging (`v2-exp-packaging-auto-gpu-dml`)
+
+Measured real pure-CPU (8-thread cap) speed & RAM on P3 (`v2-exp-p3-final-polish`), implemented portable relative paths, silent GPU auto-probe (`CUDA -> DirectML -> CPU`), unified `python -m autosub` CLI, **Route 1 (`onnxruntime-directml`)** Windows portable green package, optional HQ models addon, and local **5070 Ti CUDA** launchers:
+- **Pure-CPU Benchmark (8 threads, Intel host)**:
+  - **CPU Standard P3 (`960px / 5fps / rec_medium + v5`)**:
+    - `uCJKeirxUho` (`30.4s`): `37.12s (0.82×)`, Det `11.20s` / Rec `17.99s`, RSS `509.0 MB`, tracks `23`, `sec=5/15`.
+    - `pa8PJMVV2JE` (`51.1s`): `56.77s (0.90×)`, Det `29.65s` / Rec `14.61s`, RSS `678.5 MB`, tracks `55`, `sec=2/2`.
+    - `pd5id7ZwvjE` (`152.8s`): `403.94s (0.38×)`, Det `175.60s` / Rec `183.30s`, RSS `692.3 MB`, tracks `130`, `sec=15/26`.
+  - **CPU Portable Fast (`640px / 4fps / rec_small / no v5`)**:
+    - `uCJKeirxUho`: **`15.66s (1.94×)`**, Det `7.12s` / Rec **`0.32s`**, RSS **`325.5 MB`**, tracks `22`, `lowc=0`.
+    - `pa8PJMVV2JE`: **`36.71s (1.39×)`**, Det `22.65s` / Rec **`0.55s`**, RSS **`438.9 MB`**, tracks `55`, `lowc=0`.
+    - `pd5id7ZwvjE`: **`114.86s (1.33×)`**, Det `70.51s` / Rec **`2.37s`**, RSS **`440.1 MB`**, tracks `133`, `lowc=32`.
+- **Portable Architecture Changes**:
+  - `autosub/runtime_paths.py`: Relative `get_app_root()`, `resolve_model_path()`, `default_det_model()`, `default_rec_model()`, `default_rec_dict()`, `default_secondary_rec_paths()`, `resolve_binary()`. Models copied into gitignored `models/ppocrv6/`.
+  - `autosub/config/schema.py`, `autosub/core/video_io.py`, `autosub/timing/det_track.py`: Removed hardcoded `_p0b_v6_sandbox` defaults and used `resolve_binary("ffprobe")`.
+  - `autosub/timing/ocr_runtime.py`: Added `DmlExecutionProvider` support (`enable_mem_pattern=False`, `ORT_SEQUENTIAL`), silent `probe_gpu_acceleration()` (`1x3x128x128` dry-run), and `apply_hardware_preset()` (**`GPU 加速`**, **`纯 CPU 模式`**, **`CPU 高精度（较慢）`**).
+  - `autosub/cli.py`, `autosub/__main__.py`, `autosub/packaging/build_portable.py`: Added `probe` & `run` CLI plus Route-1 Python 3.12.9 Embeddable + `onnxruntime-directml 1.24.4` packager.
+- **Verification**:
+  - **Unit tests**: **87/87 PASS** (`13.876s`, `+3` new tests + AST zero-LLM / zero-hardcoding checks).
+  - **Built Artifacts (gitignored under `dist_v2/`)**:
+    - `AutoSubtitle_v2_Portable_DirectML.zip`: **`353.79 MB`** (unzipped `868.09 MB`: `bin 434.3 MB` + `python 360.9 MB` + `fonts 42.7 MB` + `models 29.8 MB` + `autosub 0.3 MB`).
+    - `AutoSubtitle_v2_HQ_Models_Addon.zip`: **`136.96 MB`** (`rec_medium` + `rec_cjk_v5`).
+    - Local launchers: `5070Ti_CUDA_启动打轴机.bat`, `5070Ti_CUDA_拖拽一键出片.bat`.
+  - **Live 3-Way Smoke Test (`uCJKeirxUho.mp4`, `30.4s`)**:
+    - Portable DirectML Auto-GPU (`960px / 5fps / rec_small`): **`15.35s (1.98×)`**, `DmlExecutionProvider`, `19` tracks (probe `3.27s`).
+    - Portable `--no-gpu` CPU (`640px / 4fps / rec_small`): **`18.62s (1.63×)`**, `CPUExecutionProvider`, `22` tracks.
+    - Local 5070 Ti CUDA (`960px / 5fps / rec_medium + v5`): **`18.21s (1.67×)`**, `CUDAExecutionProvider`, `22` tracks (probe `4.28s`).
