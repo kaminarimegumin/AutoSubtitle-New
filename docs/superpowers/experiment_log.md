@@ -230,3 +230,23 @@ Downloaded **6 brand-new unseen YouTube Shorts** (`pa8PJMVV2JE`, `l4Tp0TYIkdc`, 
   - **4 `flag_corpus/` Shorts**: **4/4 `col=0, raw_halo_uncovered=0`** (`sec_rec` rescued 3 on `CcSJaa_Oo_Y`, 2 on `JqAQKFcq06M`).
   - **9 Legacy Regression Videos**: **Zero regression across all 9 (`1.37×–2.15×`)** (`01` `25/1`, `02` `35/1/1`, `04` `16/3/6/1`, `06` `5/2`, `TP9` `37/1/1`, `v0j` `35/1/4` `lowc=0`, `oA0` `56/1`, `HDD` `56/0`, `k_dpi` `80/0` `2.15×`).
   - **Visual Verification (`P2 Blind & Fix Visual Verifier`, 11 PNGs)**: **9 PASS / 1 WARN / 1 FAIL** — `uCJKeirxUho` **4/4 PASS** (zero eye-chart FP), `pa8PJMVV2JE` **3 PASS / 1 WARN** (`9.9s (フフ…)→(哼哼……)` PASS; `25.6s …→∞` WARN), `pd5id7ZwvjE` **`66.8s` PASS (`ギリシャ→希腊`), `126.8s` PASS (zero overlap, `没问题!/包在我身上!`)**, `65.8s` FAIL (high-conf `0.92` OCR art-katakana `イタリアで→TEUPT` leaked `THUMBS UP`).
+
+## P3 Final Polish: Replicate-Padded `rec_cjk_v5` Art-Katakana Rescue, Trailing `∞→…`, Prompt Tone/`○○` Guard & Mixed-Kind De-overlap (`v2-exp-p3-final-polish`)
+
+Applied 4 surgical universal fixes before sealing the v2 timing/layout/translation core:
+- **`autosub/timing/det_track.py`**:
+  - Added `_is_suspect_latin_ocr` (triggers secondary `rec_cjk_v5` even when `v6` reports high conf on zero-CJK `>=3`-uppercase non-English-word tokens like `TEUPT`/`TOUPT`/`『TUJ`), `_pad_crop_replicate` (`BORDER_REPLICATE` `8/8/12/12px`), and dual raw+padded candidate selection (`cjk_n >= 2 & cjk_ratio >= 0.55 & conf >= 0.58`; raised CJK-over-CJK margin to `+0.08`).
+  - Added `_normalize_ocr_trailing_infinity` (`これで今回も∞ → これで今回も…`, leaves `Lv.∞` untouched).
+- **`autosub/core/layout.py`**:
+  - Fixed centered wide top notes (`x1 < 0.35 and xc < 0.42` for left alignment `7`; otherwise centered `8`) and per-column X-anchoring for side-by-side `card` tracks.
+  - Replaced separate post-clique loops with ONE unified 4-sweep horizontal-aware (`|ax-bx| < 0.35*pw`) de-overlap resolver across ALL non-decor vertical tracks (`dialogue`, `title`, `note`, `card`).
+- **`autosub/translate/prompt_pack.py`**:
+  - Extended rule 4 to strictly preserve placeholder counts (e.g., both `○○`) and concessive/question/exclamation tone (`のに？`, `ってば`).
+- **Verification (`GPTSoVits312`, RTX 5070 Ti CUDA)**:
+  - **Unit tests**: **84/84 PASS** (`11.662s`, `+3` new P3 tests + AST zero-LLM / zero-hardcoding checks).
+  - **`pd5id7ZwvjE` 132-line GT**: tracks **`133`**, recall **`99.24%` (`131/132`)**, splits **`2`**, white cards **`13/13`**, **collisions `0`**, **`jitter_30_40: 0px`**, `slash_leaks: 0`, **`sec_rec=11/24`**, `91.9s (1.66×)`, `133/133` CN (`38.37s`). **`65.50s TEUPT → イタリアで → 在意大利`** & **`132.00s NTU → [トイレ』 → 「厕所」`** BOTH rescued!
+  - **`pa8PJMVV2JE`**: `28.73s (1.78×)`, `57/57` CN, `post_col=0`, `25.6s ∞` eliminated (`これで今回も…`).
+  - **`5Ja-w5onyho`**: `27.62s (1.74×)`, `55/55` CN, `post_col=0`, `32.4–34.3s え、お姉ちゃんが / 買ったのに？ → 诶，明明是姐姐 / 买的吗`.
+  - **`hYxWIZw86KM`**: `15.01s (1.29×)`, `29/29` CN, **`post_col=6→3→0`**, side-by-side `白`/`白` separated, both `○○` preserved in `含有○○与○○的`.
+  - **9-Video Zero-Regression Check**: All 9 clean (`1.12×–2.68×`, `oA0` `2.68×`, `HDD` `2.47×`, `k_dpi` `2.59×`, `v0j` `lowc=0`).
+  - **Visual Verification (`P3 Final Polish Visual Verifier`, 10 PNGs)**: **`pd5id7ZwvjE` 4/4 PASS** (`65.8s`, `66.8s`, `126.8s`, `132.5s`), `pa8P 9.9s` PASS / `25.6s` WARN (trailing `…` dropped by LLM), `5Ja 33.5s` WARN (missing `？`), `hYxW` `5.8s`/`13.5s` WARN / `10.9s` FAIL (`in_place` quiz note sits over JP `入っている色`).

@@ -1743,6 +1743,60 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertFalse(_should_accept_secondary_ocr("○○と○○が", 0.76, "とが", 1.00))
         self.assertFalse(_should_accept_secondary_ocr("おはよう", 0.80, "おはい", 0.81))
 
+    def test_p3_suspect_latin_secondary_rescue_and_trailing_infinity_norm(self):
+        from autosub.timing.det_track import (
+            _is_suspect_latin_ocr,
+            _normalize_ocr_trailing_infinity,
+            _should_accept_secondary_ocr,
+        )
+        self.assertTrue(_is_suspect_latin_ocr("TEUPT"))
+        self.assertTrue(_is_suspect_latin_ocr("TOUPT"))
+        self.assertTrue(_is_suspect_latin_ocr("『TUJ"))
+        self.assertFalse(_is_suspect_latin_ocr("OK"))
+        self.assertFalse(_is_suspect_latin_ocr("GAME OVER"))
+        self.assertFalse(_is_suspect_latin_ocr("イタリアで"))
+
+        self.assertTrue(_should_accept_secondary_ocr("TOUPT", 0.85, "イタリアで", 0.64))
+        self.assertTrue(_should_accept_secondary_ocr("『TUJ", 0.84, "「トイレ』", 0.70))
+        self.assertFalse(_should_accept_secondary_ocr("パグラデで", 0.54, "心ラ光", 0.61))
+
+        self.assertEqual(_normalize_ocr_trailing_infinity("これで今回も∞"), "これで今回も…")
+        self.assertEqual(_normalize_ocr_trailing_infinity("Lv.∞"), "Lv.∞")
+
+    def test_p3_layout_centered_top_note_side_cards_and_mixed_kind_deoverlap(self):
+        cfg = load_profile("parako_vertical_jackblock")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 1000, 20000)
+        line_step = int(round(cfg.style_main.font_size * 1.18))
+        tit = Track("t_0001", "title", 0, 2833, (0.224, 0.094, 0.788, 0.204), jp_text="○○と○○が\\N入っている料理", cn_text="猜猜有什么\\N的料理")
+        dlg_top = Track("t_0007", "dialogue", 2708, 19250, (0.226, 0.094, 0.788, 0.153), jp_text="○○と○○が", cn_text="含有○○和○○")
+        note_mid = Track("t_0023", "note", 12875, 19250, (0.248, 0.151, 0.789, 0.202), jp_text="入っている動物", cn_text="的动物")
+        card_l = Track("t_0018", "card", 9708, 13000, (0.135, 0.651, 0.392, 0.797), jp_text="白", cn_text="白")
+        card_r = Track("t_0021", "card", 10875, 11667, (0.617, 0.650, 0.882, 0.801), jp_text="白", cn_text="白")
+        layout_tracks([tit, dlg_top, note_mid, card_l, card_r], meta, cfg)
+
+        # Centered wide top note stays centered (alignment=8), not left-aligned (7)!
+        self.assertEqual(note_mid.alignment, 8)
+        self.assertEqual(note_mid.pos_x, 540)
+        # Side-by-side cards stay over their own left/right columns
+        self.assertLess(card_l.pos_x, 400)
+        self.assertGreater(card_r.pos_x, 700)
+        # Top header overlaps eliminated
+        def _band(tr):
+            h = max(1, (tr.cn_text or tr.jp_text).count("\\N") + 1) * line_step
+            top_anc = tr.placement in ("below_jp", "below_banner", "top_avoid") or tr.alignment in (7, 8, 9)
+            return (tr.pos_y, tr.pos_y + h) if top_anc else (tr.pos_y - h, tr.pos_y)
+        for a, b in ((tit, dlg_top), (dlg_top, note_mid)):
+            a0, a1 = _band(a)
+            b0, b1 = _band(b)
+            self.assertLessEqual(min(a1, b1) - max(a0, b0), 4)
+
+    def test_p3_prompt_pack_preserves_placeholder_and_tone_rule(self):
+        from autosub.translate.prompt_pack import export_web_prompt_pack
+        cfg = load_profile("flag_chan_vertical")
+        prompt = export_web_prompt_pack([Track("t_0001", "dialogue", 0, 1000, (0.2, 0.6, 0.8, 0.7), jp_text="○○と○○が")], cfg)
+        self.assertIn("占位符数量", prompt)
+        self.assertIn("反问、转折、感叹语气", prompt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

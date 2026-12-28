@@ -94,6 +94,64 @@ def _resolve_secondary_rec_paths(cfg: ProjectConfig) -> tuple[str, str] | None:
     return None
 
 
+_COMMON_EN_WORDS = frozenset({
+    "OK", "NG", "VS", "TV", "CM", "BGM", "SNS", "FPS", "END", "NEW", "OLD", "YES", "NO", "OFF",
+    "MAX", "MIN", "TOP", "PRO", "VIP", "MVP", "DNA", "NPC", "WIN", "LOSE", "GOOD", "BAD", "LOVE",
+    "FLAG", "GAME", "OVER", "STOP", "START", "FREE", "NEXT", "OPEN", "CLOSE", "HIGH", "LOW",
+    "TIME", "PLAY", "SAVE", "LOAD", "EXIT", "BACK", "MENU", "INFO", "HELP", "LIVE", "TEST",
+    "QUIZ", "GOAL", "RANK", "SCORE", "LEVEL", "STAGE", "CLEAR", "BONUS", "MAGIC", "POWER",
+    "SUPER", "HYPER", "ULTRA", "FINAL", "WORLD", "JAPAN", "TOKYO", "CHECK", "ERROR", "READY",
+    "FIGHT", "SPEED", "CLICK", "PRESS", "ENTER", "SPACE", "SHIFT", "HEART", "DREAM", "HAPPY",
+    "SMILE", "LUCKY", "SORRY", "THANK", "HELLO", "PEACE", "DEATH", "PARTY", "CLASS", "STORY",
+    "EVENT", "TITLE", "SCENE", "MUSIC", "VIDEO", "AUDIO", "IMAGE", "PHOTO", "COLOR", "WHITE",
+    "BLACK", "GREEN", "WATER", "LIGHT", "NIGHT", "FIRST", "AGAIN", "NEVER", "THINK", "RIGHT",
+    "WRONG", "GREAT", "SHORT", "LONG", "SMALL", "LARGE", "POINT", "VALUE", "TOTAL", "COUNT",
+    "ROUND", "MATCH", "BREAK", "GUARD", "SKILL", "ITEMS", "EQUIP", "QUEST", "TRUTH", "FALSE",
+    "EMPTY", "DUMMY",
+})
+
+
+def _has_cjk_or_kana(s: str) -> bool:
+    return any("\u3040" <= ch <= "\u9fff" for ch in s)
+
+
+def _is_suspect_latin_ocr(txt: str) -> bool:
+    """True for zero-CJK OCR outputs with >=3 uppercase ASCII letters not all in common English words
+    (e.g., art-katakana misreads like 'TEUPT', 'TOUPT', '『TUJ', '『NTUJ').
+    """
+    s = (txt or "").strip()
+    if not s or _has_cjk_or_kana(s):
+        return False
+    if sum(1 for c in s if "A" <= c <= "Z") < 3:
+        return False
+    tokens = [tok.upper() for tok in re.findall(r"[A-Za-z]+", s) if tok]
+    if not tokens:
+        return False
+    return not all(tok in _COMMON_EN_WORDS for tok in tokens)
+
+
+def _pad_crop_replicate(crop: np.ndarray) -> np.ndarray:
+    if crop is None or crop.size == 0 or crop.ndim < 2 or crop.shape[0] < 8 or crop.shape[1] < 8:
+        return crop
+    return cv2.copyMakeBorder(crop, 8, 8, 12, 12, cv2.BORDER_REPLICATE)
+
+
+def _normalize_ocr_trailing_infinity(txt: str) -> str:
+    """Normalize stylized trailing ellipsis misread as '∞' after CJK/kana text (e.g., これで今回も∞ -> …)."""
+    s = (txt or "").strip()
+    if len(s) >= 2 and s.endswith("∞") and _has_cjk_or_kana(s[:-1]):
+        return s[:-1] + "…"
+    return txt
+
+
+def _cjk_char_ratio(txt: str) -> tuple[int, float]:
+    s = (txt or "").strip()
+    if not s:
+        return 0, 0.0
+    n = sum(1 for ch in s if "\u3040" <= ch <= "\u9fff")
+    return n, n / float(len(s))
+
+
 def _should_accept_secondary_ocr(orig_txt: str, orig_conf: float, sec_txt: str, sec_conf: float) -> bool:
     """Adopt secondary recognizer result only on clear confidence/script improvement with length-drop guard."""
     st = (sec_txt or "").strip()
@@ -102,14 +160,20 @@ def _should_accept_secondary_ocr(orig_txt: str, orig_conf: float, sec_txt: str, 
         return False
     if st == ot:
         return sec_conf > orig_conf + 0.04
+    suspect_lat = _is_suspect_latin_ocr(ot)
     # Guard against symbol-dropping models (e.g., '○○と○○が' -> 'とが' at conf=1.00)
-    if len(ot) >= 4 and len(st) < len(ot) * 0.65:
+    if (not suspect_lat) and len(ot) >= 4 and len(st) < len(ot) * 0.65:
         return False
     if not ot:
         return sec_conf >= 0.55
-    has_cjk_sec = any("\u3040" <= ch <= "\u9fff" for ch in st)
-    if _PURE_LATIN_GIB_RE.match(ot) and has_cjk_sec and sec_conf >= max(0.65, orig_conf - 0.05):
-        return True
+    cjk_n, cjk_ratio = _cjk_char_ratio(st)
+    if suspect_lat or _PURE_LATIN_GIB_RE.match(ot):
+        if cjk_n >= 2 and cjk_ratio >= 0.55 and sec_conf >= 0.58:
+            return True
+        if cjk_n >= 1 and sec_conf >= max(0.65, orig_conf - 0.05):
+            return True
+    if _has_cjk_or_kana(ot):
+        return sec_conf >= orig_conf + 0.08
     return sec_conf >= orig_conf + 0.04
 
 
@@ -1304,7 +1368,7 @@ def run_det_track(
                         tr.jp_text = voted_txt
                         tr.ocr_conf = voted_conf
 
-        # Optional lazy secondary CJK recognizer fallback (Experiment 2A: 6.2ms/crop, rescues art katakana)
+        # Optional lazy secondary CJK recognizer fallback (Experiment 2A + P3 padded art-katakana rescue)
         sec_conf_thresh = float(cfg.timing.secondary_rec_conf)
         sec_paths = _resolve_secondary_rec_paths(cfg) if sec_conf_thresh > 0.0 else None
         secondary_rec_used = 0
@@ -1312,22 +1376,44 @@ def run_det_track(
         if sec_paths is not None:
             sec_idxs = [
                 idx for idx, (tr, _) in enumerate(kept_ats)
-                if tr.kind != "decor" and ((not tr.jp_text.strip()) or tr.ocr_conf < sec_conf_thresh)
+                if tr.kind != "decor" and (
+                    (not tr.jp_text.strip())
+                    or tr.ocr_conf < sec_conf_thresh
+                    or _is_suspect_latin_ocr(tr.jp_text)
+                )
             ]
             if sec_idxs:
                 sec_rec = OnnxRecognizer(
                     sec_paths[0], sec_paths[1],
                     device=cfg.timing.device, cpu_threads=cfg.timing.cpu_threads,
                 )
-                sec_crops = [kept_ats[idx][1].best_crop for idx in sec_idxs]
+                sec_crops: list[np.ndarray] = []
+                for idx in sec_idxs:
+                    bc = kept_ats[idx][1].best_crop
+                    sec_crops.append(bc)
+                    sec_crops.append(_pad_crop_replicate(bc))
                 sec_preds = sec_rec.recognize_batch(sec_crops)
                 secondary_rec_used = len(sec_idxs)
-                for idx, (stxt, sconf) in zip(sec_idxs, sec_preds):
+                for k, idx in enumerate(sec_idxs):
                     tr = kept_ats[idx][0]
-                    if _should_accept_secondary_ocr(tr.jp_text, tr.ocr_conf, stxt, sconf):
-                        tr.jp_text = stxt.strip()
-                        tr.ocr_conf = sconf
+                    cands = [
+                        (stxt.strip(), sconf)
+                        for stxt, sconf in (sec_preds[2 * k], sec_preds[2 * k + 1])
+                        if _should_accept_secondary_ocr(tr.jp_text, tr.ocr_conf, stxt, sconf)
+                    ]
+                    if cands:
+                        best_txt, best_conf = max(
+                            cands,
+                            key=lambda kv: (_cjk_char_ratio(kv[0])[1] >= 0.55, kv[1]),
+                        )
+                        tr.jp_text = best_txt
+                        tr.ocr_conf = best_conf
                         secondary_rec_improved += 1
+
+        # Normalize stylized trailing '∞' ellipsis misreads on CJK/kana subtitles
+        for tr, _ in kept_ats:
+            if tr.kind != "decor" and tr.jp_text:
+                tr.jp_text = _normalize_ocr_trailing_infinity(tr.jp_text)
     else:
         secondary_rec_used = 0
         secondary_rec_improved = 0
