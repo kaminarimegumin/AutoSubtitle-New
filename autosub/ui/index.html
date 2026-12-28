@@ -184,7 +184,7 @@
       gap: 8px;
     }
 
-    input[type="text"], select {
+    input[type="text"], input[type="password"], select {
       width: 100%;
       height: 38px;
       padding: 0 12px;
@@ -197,7 +197,7 @@
       outline: none;
       transition: border-color 0.15s, box-shadow 0.15s;
     }
-    input[type="text"]:focus, select:focus {
+    input[type="text"]:focus, input[type="password"]:focus, select:focus {
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
     }
@@ -354,6 +354,7 @@
       display: flex;
       align-items: center;
       gap: 6px;
+      white-space: nowrap;
     }
     .key-badge {
       font-size: 11px;
@@ -362,6 +363,7 @@
       border-radius: 5px;
       background: #e5e7eb;
       color: #4b5563;
+      white-space: nowrap;
     }
     .key-badge.ok { background: var(--ok-bg); color: var(--ok-ink); }
     .key-badge.warn { background: var(--warn-bg); color: var(--warn-ink); }
@@ -374,7 +376,7 @@
     }
     .studio-link:hover { text-decoration: underline; }
     .api-key-row { display: flex; gap: 6px; }
-    .api-key-row input { height: 34px; font-size: 12.5px; }
+    .api-key-row input { flex: 1; min-width: 0; height: 34px; font-size: 12.5px; }
     .btn-sm { height: 34px; padding: 0 10px; font-size: 12px; }
     .api-key-hint { margin-top: 6px; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
 
@@ -632,7 +634,7 @@
                 <span>Gemini API Key</span>
                 <span id="keyStatusBadge" class="key-badge">检测中</span>
               </span>
-              <a id="studioLink" class="studio-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">获取 Key (Google AI Studio) ↗</a>
+              <a id="studioLink" class="studio-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" title="前往 Google AI Studio 免费获取 API Key">Google AI Studio ↗</a>
             </div>
             <div class="api-key-row">
               <input id="geminiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="默认可直接使用，如需更换请粘贴新 Key">
@@ -732,20 +734,20 @@
       const inp = $("geminiKeyInput");
       const hint = $("apiKeyHint");
       if (gk.active_source === "custom") {
-        badge.textContent = "自定义 " + gk.custom_masked;
+        badge.textContent = "自定义";
         badge.className = "key-badge ok";
         resetBtn.style.display = "inline-block";
         resetBtn.textContent = gk.has_default ? "恢复默认" : "清除";
-        inp.placeholder = "已保存自定义 Key（" + gk.custom_masked + "），粘贴新 Key 可覆盖";
+        inp.placeholder = "已保存自定义 API Key，粘贴新 Key 可覆盖";
         hint.textContent = gk.has_default
           ? "当前正在使用你的自定义 API Key；如需切回组内默认 Key，点「恢复默认」即可。"
           : "当前正在使用你的自定义 API Key；如遇到限流或失效可随时更换。";
       } else if (gk.active_source === "default") {
-        badge.textContent = "默认可用 " + gk.default_masked;
+        badge.textContent = "默认可用";
         badge.className = "key-badge ok";
         resetBtn.style.display = "none";
-        inp.placeholder = "默认可直接使用，如需更换请粘贴你的 API Key";
-        hint.textContent = "默认可直接使用（内置 " + gk.default_masked + "），推荐更换为自己的免费 API Key，或在该 API Key 无法使用时更换。";
+        inp.placeholder = "默认可直接使用，如需更换请粘贴新 Key";
+        hint.textContent = "默认可直接使用，推荐更换为自己的免费 API Key，或在该 API Key 无法使用时更换。";
       } else {
         badge.textContent = "未配置";
         badge.className = "key-badge warn";
