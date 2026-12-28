@@ -380,6 +380,141 @@
     .btn-sm { height: 34px; padding: 0 10px; font-size: 12px; }
     .api-key-hint { margin-top: 6px; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
 
+    .profile-row { display: flex; gap: 8px; }
+    .profile-row select { flex: 1; min-width: 0; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 1000;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 620px;
+      max-height: 88vh;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
+    .modal-close {
+      width: 30px; height: 30px; border: none; background: transparent;
+      border-radius: 7px; font-size: 16px; color: var(--muted); cursor: pointer;
+    }
+    .modal-close:hover { background: var(--surface-soft); color: var(--ink); }
+    .modal-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 20px;
+      background: var(--surface-soft);
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-bar select { flex: 1; min-width: 0; height: 34px; font-size: 13px; }
+    .modal-body {
+      padding: 16px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-field label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .modal-field textarea {
+      width: 100%;
+      padding: 9px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--ink);
+      background: var(--surface);
+      resize: vertical;
+      outline: none;
+    }
+    .modal-field textarea:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .speaker-list { display: flex; flex-direction: column; gap: 7px; }
+    .speaker-row {
+      display: grid;
+      grid-template-columns: 124px 104px minmax(0, 1fr) 30px;
+      gap: 7px;
+      align-items: center;
+    }
+    .speaker-row input[type="text"] { height: 34px; font-size: 12.5px; padding: 0 9px; }
+    .color-chip {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      height: 34px;
+      padding: 0 7px;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      background: var(--surface);
+    }
+    .color-chip input[type="color"] {
+      width: 22px; height: 22px; padding: 0; border: none; background: none; cursor: pointer; flex-shrink: 0;
+    }
+    .color-chip span {
+      font-family: Consolas, "SFMono-Regular", monospace;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .icon-del {
+      width: 30px; height: 30px; border: 1px solid transparent; border-radius: 7px;
+      background: transparent; color: var(--subtle); cursor: pointer; font-size: 14px;
+    }
+    .icon-del:hover { background: var(--err-bg); color: var(--err-ink); }
+    .modal-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-soft);
+    }
+    .modal-foot-right { display: flex; gap: 8px; }
+    .btn-danger {
+      color: var(--err-ink);
+      border-color: #fecaca;
+      background: #fff;
+    }
+    .btn-danger:hover:not(:disabled) { background: var(--err-bg); border-color: #fca5a5; }
+    .modal-err {
+      display: none;
+      font-size: 12px;
+      color: var(--err-ink);
+      background: var(--err-bg);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
     .notice {
       font-size: 12px;
       color: var(--warn-ink);
@@ -617,8 +752,14 @@
         </div>
 
         <div class="section">
-          <div class="label"><span>系列配置</span></div>
-          <select id="profileSelect"></select>
+          <div class="label">
+            <span>系列配置</span>
+            <span style="font-weight:400;color:var(--subtle);">横竖屏自动适配</span>
+          </div>
+          <div class="profile-row">
+            <select id="profileSelect"></select>
+            <button id="editProfileBtn" class="btn" type="button">编辑 / 新建</button>
+          </div>
         </div>
 
         <div class="section">
@@ -693,21 +834,261 @@
     </main>
   </div>
 
-  <script>
-    const PROFILE_LABELS = {
-      flag_chan_vertical: "全力回避 Flag 酱（竖屏）",
-      parako_vertical_jackblock: "超能力高校（竖屏）",
-      parako_horizontal_jackblock: "超能力高校（横屏）",
-      generic_vertical_auto: "通用竖屏（自动取色）",
-      generic_horizontal_auto: "通用横屏（自动取色）",
-      generic_horizontal_white: "通用横屏（白字）",
-    };
+  <div id="profileModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="modalTitle">系列配置管理</h2>
+        <button id="modalCloseBtn" class="modal-close" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-bar">
+        <select id="modalProfileSelect"></select>
+        <button id="modalNewBtn" class="btn btn-sm" type="button">+ 新建系列</button>
+      </div>
+      <div class="modal-body">
+        <div id="modalErr" class="modal-err"></div>
+        <div class="modal-field">
+          <label for="mpName"><span>系列名称</span></label>
+          <input id="mpName" type="text" placeholder="例如：全力回避 Flag 酱">
+        </div>
+        <div class="modal-field">
+          <label for="mpTone"><span>翻译语气与注意事项（直接发给 Gemini 3.5）</span></label>
+          <textarea id="mpTone" rows="3" placeholder="例如：自然流畅的日常动画口语中文；句尾不加句号；换行适中（短句不切碎，长句不硬撑）。"></textarea>
+        </div>
+        <div class="modal-field">
+          <label for="mpGlossary"><span>专有名词 / 人名映射（每行一条：原文 = 译文）</span></label>
+          <textarea id="mpGlossary" rows="4" placeholder="例如：&#10;死亡フラグ = 死亡Flag&#10;カゲチヨ = 影千夜"></textarea>
+        </div>
+        <div class="modal-field">
+          <label>
+            <span>常用说话人（选填：角色名 / 字幕色 / 简短人设）</span>
+            <button id="addSpeakerBtn" class="btn btn-sm" type="button">+ 添加</button>
+          </label>
+          <div id="speakerList" class="speaker-list"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div>
+          <button id="modalDeleteBtn" class="btn btn-sm btn-danger" type="button" style="display:none;">删除此系列</button>
+        </div>
+        <div class="modal-foot-right">
+          <button id="modalCancelBtn" class="btn btn-sm" type="button">取消</button>
+          <button id="modalSaveBtn" class="btn btn-sm" type="button" style="background:var(--accent);border-color:var(--accent);color:#fff;">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
+  <script>
     const $ = (id) => document.getElementById(id);
     let trMode = "gemini_free";
     let pollTimer = null;
     let lastOutputTarget = "";
     let samplePath = "";
+    let profileItems = [];
+    let modalEditingKey = "";
+    let modalIsNew = false;
+
+    function populateProfileSelects(items, preferKey) {
+      profileItems = Array.isArray(items) ? items : [];
+      const mainSel = $("profileSelect");
+      const prevMain = preferKey || mainSel.value || "flag_chan";
+      mainSel.innerHTML = "";
+      profileItems.forEach((it) => {
+        const opt = document.createElement("option");
+        opt.value = it.key;
+        opt.textContent = it.display_name || it.key;
+        mainSel.appendChild(opt);
+      });
+      if (profileItems.some((it) => it.key === prevMain)) {
+        mainSel.value = prevMain;
+      } else if (profileItems.some((it) => it.key === "flag_chan")) {
+        mainSel.value = "flag_chan";
+      }
+
+      const mSel = $("modalProfileSelect");
+      mSel.innerHTML = "";
+      profileItems.forEach((it) => {
+        const opt = document.createElement("option");
+        opt.value = it.key;
+        opt.textContent = it.display_name || it.key;
+        mSel.appendChild(opt);
+      });
+    }
+
+    function addSpeakerRow(sp) {
+      const row = document.createElement("div");
+      row.className = "speaker-row";
+      const nameInp = document.createElement("input");
+      nameInp.type = "text";
+      nameInp.placeholder = "角色名";
+      nameInp.value = (sp && sp.name) || "";
+
+      const chip = document.createElement("div");
+      chip.className = "color-chip";
+      const colInp = document.createElement("input");
+      colInp.type = "color";
+      const initHex = ((sp && sp.hex_rgb) || "#FFFFFF").toUpperCase();
+      colInp.value = /^#[0-9A-F]{6}$/.test(initHex) ? initHex : "#FFFFFF";
+      const hexSpan = document.createElement("span");
+      hexSpan.textContent = colInp.value;
+      colInp.addEventListener("input", () => { hexSpan.textContent = colInp.value.toUpperCase(); });
+      chip.appendChild(colInp);
+      chip.appendChild(hexSpan);
+
+      const personaInp = document.createElement("input");
+      personaInp.type = "text";
+      personaInp.placeholder = "简短人设/口吻（选填）";
+      personaInp.value = (sp && sp.persona) || "";
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "icon-del";
+      delBtn.textContent = "✕";
+      delBtn.title = "移除此角色";
+      delBtn.addEventListener("click", () => row.remove());
+
+      row.appendChild(nameInp);
+      row.appendChild(chip);
+      row.appendChild(personaInp);
+      row.appendChild(delBtn);
+      $("speakerList").appendChild(row);
+    }
+
+    function loadProfileIntoModal(key) {
+      $("modalErr").style.display = "none";
+      const it = profileItems.find((x) => x.key === key);
+      if (!it) return;
+      modalIsNew = false;
+      modalEditingKey = it.key;
+      $("modalProfileSelect").value = it.key;
+      $("mpName").value = it.display_name || "";
+      $("mpTone").value = it.style_instructions || "";
+      const glLines = Object.entries(it.glossary || {}).map(([k, v]) => `${k} = ${v}`);
+      $("mpGlossary").value = glLines.join("\n");
+      $("speakerList").innerHTML = "";
+      (it.speakers || []).forEach((sp) => addSpeakerRow(sp));
+      $("modalDeleteBtn").style.display = it.builtin ? "none" : "inline-block";
+    }
+
+    function startNewProfileInModal() {
+      $("modalErr").style.display = "none";
+      modalIsNew = true;
+      modalEditingKey = "";
+      $("mpName").value = "";
+      $("mpTone").value = "自然流畅的口语中文；句尾不加句号；换行适中（短句不切碎，长句不硬撑）。";
+      $("mpGlossary").value = "";
+      $("speakerList").innerHTML = "";
+      addSpeakerRow({ name: "主角", hex_rgb: "#3BA3F4", persona: "" });
+      $("modalDeleteBtn").style.display = "none";
+      $("mpName").focus();
+    }
+
+    async function openProfileModal() {
+      try {
+        const res = await fetch("/api/profiles");
+        const data = await res.json();
+        if (data.profiles) populateProfileSelects(data.profiles, $("profileSelect").value);
+      } catch (e) {}
+      const target = $("profileSelect").value || (profileItems[0] && profileItems[0].key) || "";
+      if (target) loadProfileIntoModal(target);
+      else startNewProfileInModal();
+      $("profileModal").classList.add("open");
+    }
+
+    function closeProfileModal() {
+      $("profileModal").classList.remove("open");
+    }
+
+    function parseGlossaryText(txt) {
+      const out = {};
+      String(txt || "").split(/\r?\n/).forEach((line) => {
+        const s = line.trim();
+        if (!s) return;
+        const m = s.match(/^(.+?)\s*(?:=|＝|->|→)\s*(.+)$/);
+        if (m) {
+          const k = m[1].trim();
+          const v = m[2].trim();
+          if (k && v) out[k] = v;
+        }
+      });
+      return out;
+    }
+
+    $("editProfileBtn").addEventListener("click", openProfileModal);
+    $("modalCloseBtn").addEventListener("click", closeProfileModal);
+    $("modalCancelBtn").addEventListener("click", closeProfileModal);
+    $("profileModal").addEventListener("click", (e) => {
+      if (e.target === $("profileModal")) closeProfileModal();
+    });
+    $("modalProfileSelect").addEventListener("change", (e) => loadProfileIntoModal(e.target.value));
+    $("modalNewBtn").addEventListener("click", startNewProfileInModal);
+    $("addSpeakerBtn").addEventListener("click", () => addSpeakerRow({ name: "", hex_rgb: "#F28BB5", persona: "" }));
+
+    $("modalSaveBtn").addEventListener("click", async () => {
+      const name = $("mpName").value.trim();
+      if (!name) {
+        $("modalErr").style.display = "block";
+        $("modalErr").textContent = "请填写系列名称。";
+        $("mpName").focus();
+        return;
+      }
+      const speakers = [];
+      $("speakerList").querySelectorAll(".speaker-row").forEach((row) => {
+        const inputs = row.querySelectorAll('input[type="text"]');
+        const col = row.querySelector('input[type="color"]');
+        const spName = inputs[0] ? inputs[0].value.trim() : "";
+        const persona = inputs[1] ? inputs[1].value.trim() : "";
+        if (spName) {
+          speakers.push({ name: spName, hex_rgb: (col ? col.value : "#FFFFFF").toUpperCase(), persona });
+        }
+      });
+      $("modalSaveBtn").disabled = true;
+      $("modalErr").style.display = "none";
+      try {
+        const res = await fetch("/api/profiles", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            is_new: modalIsNew,
+            key: modalIsNew ? "" : modalEditingKey,
+            display_name: name,
+            style_instructions: $("mpTone").value.trim(),
+            glossary: parseGlossaryText($("mpGlossary").value),
+            speakers,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || "保存失败");
+        populateProfileSelects(data.profiles || [], data.profile && data.profile.key);
+        closeProfileModal();
+      } catch (e) {
+        $("modalErr").style.display = "block";
+        $("modalErr").textContent = e.message;
+      } finally {
+        $("modalSaveBtn").disabled = false;
+      }
+    });
+
+    $("modalDeleteBtn").addEventListener("click", async () => {
+      if (modalIsNew || !modalEditingKey) return;
+      $("modalDeleteBtn").disabled = true;
+      try {
+        const res = await fetch("/api/profiles/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: modalEditingKey }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || "删除失败");
+        populateProfileSelects(data.profiles || [], "flag_chan");
+        closeProfileModal();
+      } catch (e) {
+        $("modalErr").style.display = "block";
+        $("modalErr").textContent = e.message;
+      } finally {
+        $("modalDeleteBtn").disabled = false;
+      }
+    });
 
     function setAccelUi(val) {
       $("cardGpu").classList.toggle("active", val === "gpu");
@@ -844,15 +1225,11 @@
           setAccelUi("cpu");
         }
 
-        const sel = $("profileSelect");
-        sel.innerHTML = "";
-        (data.profiles || []).forEach((k) => {
-          const opt = document.createElement("option");
-          opt.value = k;
-          opt.textContent = PROFILE_LABELS[k] || k;
-          if (k === "flag_chan_vertical") opt.selected = true;
-          sel.appendChild(opt);
-        });
+        if (data.profile_items && data.profile_items.length) {
+          populateProfileSelects(data.profile_items, "flag_chan");
+        } else {
+          populateProfileSelects((data.profiles || []).map((k) => ({ key: k, display_name: k })), "flag_chan");
+        }
 
         if (data.sample_preview) {
           samplePath = data.sample_preview;

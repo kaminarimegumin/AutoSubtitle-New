@@ -49,9 +49,18 @@ def export_web_prompt_pack(
         "如果某句有谐音双关或文化梗，可在 `note` 字段写一句极简译注候选，否则留空字符串 `\"\"`。"
     )
     extra_lines = []
+    next_idx = 6
     if cfg.translation.glossary:
         pairs = "、".join(f"「{k}」→「{v}」" for k, v in cfg.translation.glossary.items())
-        extra_lines.append(f"5. 术语/常见 OCR 修正参考：{pairs}。\n")
+        extra_lines.append(f"{next_idx}. 专有名词与人名对照表：{pairs}。\n")
+        next_idx += 1
+    persona_items = [
+        f"{p.style_name.split('#')[0]}（{p.persona.strip()}）"
+        for p in cfg.palette
+        if getattr(p, "persona", "").strip()
+    ]
+    if persona_items:
+        extra_lines.append(f"{next_idx}. 常用说话人设定：{'、'.join(persona_items)}。\n")
     glossary_block = "".join(extra_lines)
     rules = (
         f"你是{series_label}的资深中文字幕组翻译。\n"
@@ -59,7 +68,7 @@ def export_web_prompt_pack(
         "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行或改变顺序。\n"
         f"2. 翻译风格：{style_hint}\n"
         "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留人名/标题/标签格式。\n"
-        "4. 禁止输出字面 ` / ` 分隔符；5 个汉字以内的短句禁止插入 `\\N` 强行折行；输出中需要换行时统一使用 `\\N`；严格保留原文中的占位符数量（如两个「○○」不可省略为一个）以及反问、转折、感叹语气（如「のに？」「ってば」等）。\n"
+        "4. 禁止输出字面 ` / ` 分隔符；换行适中（5 个汉字以内的短句不插 `\\N` 切碎，长句也不要硬撑一整行，在语义停顿处用 `\\N` 换行）；严格保留原文中的占位符数量（如两个「○○」不可省略为一个）以及反问、转折、感叹语气（如「のに？」「ってば」等）。\n"
         "5. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
         f"{glossary_block}"
         "```json\n"

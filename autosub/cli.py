@@ -11,7 +11,7 @@ from pathlib import Path
 
 from autosub import __version__
 from autosub.bridge.player_api import export_tracks_json
-from autosub.config.profiles import list_profiles, load_profile
+from autosub.config.profiles import list_profile_summaries, list_profiles, load_profile
 from autosub.core.ass_io import embed_multiborder, write_master_ass
 from autosub.core.layout import layout_tracks
 from autosub.core.video_io import probe_video
@@ -100,6 +100,7 @@ def _gather_probe_info() -> dict:
         "ffprobe": resolve_binary("ffprobe"),
         "models": models,
         "profiles": list_profiles(),
+        "profile_items": list_profile_summaries(),
     }
 
 
@@ -128,15 +129,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("未找到任何可处理的视频文件。", file=sys.stderr)
         return 1
 
-    base_cfg = load_profile(args.profile)
     use_gpu: bool | None = None
     if args.gpu:
         use_gpu = True
     elif args.no_gpu:
         use_gpu = False
 
-    cfg, hw = apply_hardware_preset(
-        base_cfg,
+    probe_cfg = load_profile(args.profile)
+    cfg_probe, hw = apply_hardware_preset(
+        probe_cfg,
         use_gpu=use_gpu,
         cpu_high_accuracy=bool(args.cpu_high_accuracy),
     )
@@ -147,19 +148,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
     det = OnnxDetector(
-        cfg.timing.det_model,
-        device=cfg.timing.device,
-        limit_side_len=cfg.timing.det_limit_side_len,
-        det_thresh=cfg.timing.det_thresh,
-        box_thresh=cfg.timing.box_thresh,
-        unclip_ratio=cfg.timing.unclip_ratio,
-        cpu_threads=cfg.timing.cpu_threads,
+        cfg_probe.timing.det_model,
+        device=cfg_probe.timing.device,
+        limit_side_len=cfg_probe.timing.det_limit_side_len,
+        det_thresh=cfg_probe.timing.det_thresh,
+        box_thresh=cfg_probe.timing.box_thresh,
+        unclip_ratio=cfg_probe.timing.unclip_ratio,
+        cpu_threads=cfg_probe.timing.cpu_threads,
     )
     rec = OnnxRecognizer(
-        cfg.timing.rec_model,
-        cfg.timing.rec_dict,
-        device=cfg.timing.device,
-        cpu_threads=cfg.timing.cpu_threads,
+        cfg_probe.timing.rec_model,
+        cfg_probe.timing.rec_dict,
+        device=cfg_probe.timing.device,
+        cpu_threads=cfg_probe.timing.cpu_threads,
     )
     env_path = Path(args.env) if args.env else (get_app_root() / ".env")
 
@@ -168,7 +169,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = vp.stem
         meta = probe_video(vp)
-        print(f"\n[{idx}/{len(videos)}] {vp.name} ({meta.width}x{meta.height}, {meta.duration_ms/1000.0:.1f}s) ...", flush=True)
+        orient = "vertical" if meta.height >= meta.width else "horizontal"
+        cfg, _ = apply_hardware_preset(
+            load_profile(args.profile, orientation=orient),
+            use_gpu=use_gpu,
+            cpu_high_accuracy=bool(args.cpu_high_accuracy),
+        )
+        print(f"\n[{idx}/{len(videos)}] {vp.name} ({meta.width}x{meta.height}, {orient}, {meta.duration_ms/1000.0:.1f}s) ...", flush=True)
 
         t0 = time.perf_counter()
         tracks, tel = run_det_track(vp, cfg, detector=det, recognizer=rec)
@@ -256,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_run = sub.add_parser("run", help="运行打轴（可选翻译与压制预览）")
     sp_run.add_argument("inputs", nargs="+", help="视频文件或包含视频的目录")
-    sp_run.add_argument("--profile", default="flag_chan_vertical", help="配置名或 JSON 路径")
+    sp_run.add_argument("--profile", default="flag_chan", help="配置名或 JSON 路径（横竖自动适配）")
     grp_gpu = sp_run.add_mutually_exclusive_group()
     grp_gpu.add_argument("--gpu", action="store_true", help="开启 GPU 加速（不可用自动回退纯 CPU）")
     grp_gpu.add_argument("--no-gpu", action="store_true", help="不使用 GPU 加速（纯 CPU）")

@@ -1,6 +1,6 @@
 {
   "profile_key": "_universal_base",
-  "display_name": "全局通用母版参数（多题材刷片持续优化基准）",
+  "display_name": "全局通用母版参数",
   "reference_resolution": [1080, 1920],
   "is_vertical": true,
   "outline_preset": "jackblock_default",
@@ -78,6 +78,40 @@
     "margin_v": 1520,
     "white_core_mode": false
   },
+  "horizontal": {
+    "reference_resolution": [1920, 1080],
+    "is_vertical": false,
+    "default_placement": "bilingual_bottom",
+    "dialogue_y_range": [0.65, 0.98],
+    "face_flip_y_thresh": 0.50,
+    "style_main": {
+      "font_size": 84,
+      "inner_bord": 3.0,
+      "outer_bord": 10.0,
+      "margin_l": 110,
+      "margin_r": 110,
+      "margin_v": 110
+    },
+    "style_note": {
+      "font_size": 56,
+      "spacing": 1.5,
+      "inner_bord": 4.0,
+      "margin_l": 50,
+      "margin_r": 50,
+      "margin_v": 44
+    },
+    "style_title": {
+      "font_size": 104,
+      "inner_bord": 6.0,
+      "margin_l": 110,
+      "margin_r": 110,
+      "margin_v": 140
+    },
+    "timing": {
+      "sample_fps": 3.0,
+      "min_track_ms": 160
+    }
+  },
   "palette": [],
   "timing": {
     "mode": "det_track",
@@ -119,7 +153,7 @@
     "allow_paid_deepseek": false,
     "batch_size": 25,
     "series_name": "",
-    "style_instructions": "",
+    "style_instructions": "自然流畅的口语中文；句尾不要加句号 `。`；换行适中（短句不要切太碎，长句也不要硬撑一整行，在语义停顿处用 `\\N` 换行）。",
     "glossary": {}
   }
 }

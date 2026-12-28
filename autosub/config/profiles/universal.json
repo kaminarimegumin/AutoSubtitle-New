@@ -1,0 +1,28 @@
+{
+  "extends": "_universal_base",
+  "profile_key": "universal",
+  "display_name": "智能通用",
+  "dialogue_y_range": [0.40, 0.88],
+  "face_flip_y_thresh": 0.38,
+  "color_policy": "direct_sample",
+  "color_cluster_delta_e": 12.0,
+  "classifier": {
+    "require_white_halo": false,
+    "require_dark_outline": false,
+    "enable_orange_title_banner": false,
+    "enable_category_pill_rule": false,
+    "enable_translucent_card": true,
+    "enable_top_notes": true,
+    "opening_title_sec": 2.8
+  },
+  "horizontal": {
+    "dialogue_y_range": [0.65, 0.98],
+    "face_flip_y_thresh": 0.50
+  },
+  "palette": [],
+  "translation": {
+    "series_name": "",
+    "style_instructions": "自然流畅的口语中文，贴合原片氛围；句尾不要加句号 `。`；换行适中（短句不要切太碎，长句也不要硬撑一整行，在语义停顿处用 `\\N` 换行）。",
+    "glossary": {}
+  }
+}

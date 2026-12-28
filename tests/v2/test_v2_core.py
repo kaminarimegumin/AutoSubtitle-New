@@ -71,8 +71,7 @@ class TestConfigAndProfiles(unittest.TestCase):
 
     def test_jackblock_vertical_defaults(self):
         profs = list_profiles()
-        self.assertIn("parako_vertical_jackblock", profs)
-        self.assertIn("parako_horizontal_jackblock", profs)
+        self.assertEqual(profs[:4], ["flag_chan", "parako", "hunxue_wanshiwu", "universal"])
         cfg = load_profile("parako_vertical_jackblock")
         self.assertEqual(cfg.style_main.font_name, "Resource Han Rounded CN")
         self.assertEqual(cfg.style_main.font_size, 62)
@@ -81,7 +80,7 @@ class TestConfigAndProfiles(unittest.TestCase):
         self.assertEqual(cfg.style_main.margin_v, 565)
         self.assertEqual(cfg.timing.sample_fps, 6.0)
         self.assertFalse(cfg.translation.allow_paid_deepseek)
-        self.assertEqual(len(cfg.palette), 11)
+        self.assertEqual(len(cfg.palette), 10)
 
     def test_jackblock_horizontal_and_secondary_presets(self):
         cfg = load_profile("parako_horizontal_jackblock")
@@ -151,7 +150,7 @@ class TestColorExtractor(unittest.TestCase):
     def test_confusable_and_new_palette_colors(self):
         for hx, expected in [
             ("#A83AC1", "紫色#正文#1"),
-            ("#BD5BB2", "粉色#正文#1"),
+            ("#BD5BB2", "暗川理子#正文#1"),
             ("#0BC6BD", "多多光#正文#1"),
             ("#359BED", "蓝色#正文#1"),
             ("#FFFF70", "暖黄#正文#1"),
@@ -548,21 +547,16 @@ class TestUniversalAndTranslate(unittest.TestCase):
     def test_generic_profiles_load_cleanly(self):
         from autosub.config.profiles import list_profiles
         keys = set(list_profiles())
-        for need in (
-            "parako_vertical_jackblock",
-            "parako_horizontal_jackblock",
-            "generic_horizontal_white",
-            "generic_horizontal_auto",
-            "generic_vertical_auto",
-        ):
+        for need in ("flag_chan", "parako", "hunxue_wanshiwu", "universal"):
             self.assertIn(need, keys)
+        # Legacy aliases stay backward-compatible
         gw = load_profile("generic_horizontal_white")
         self.assertEqual(gw.color_policy, "monochrome")
         self.assertFalse(gw.classifier.require_white_halo)
         self.assertFalse(gw.classifier.enable_orange_title_banner)
         self.assertEqual(gw.style_main.outer_bord, 0.0)
-        ga = load_profile("generic_vertical_auto")
-        self.assertEqual(ga.color_policy, "auto_cluster")
+        ga = load_profile("universal")
+        self.assertEqual(ga.color_policy, "direct_sample")
         self.assertEqual(ga.palette, [])
 
     def test_monochrome_white_subtitle_mode(self):
@@ -647,9 +641,13 @@ class TestUniversalAndTranslate(unittest.TestCase):
         gen_prompt = export_web_prompt_pack(tracks, load_profile("generic_horizontal_white"))
         self.assertNotIn("超能力高校", gen_prompt)
         self.assertNotIn("富樫", gen_prompt)
-        pk_prompt = export_web_prompt_pack(tracks, load_profile("parako_vertical_jackblock"))
+        pk_prompt = export_web_prompt_pack(tracks, load_profile("parako"))
         self.assertIn("超能力高校", pk_prompt)
-        self.assertIn("富樫", pk_prompt)
+        self.assertIn("黑井正义", pk_prompt)
+        self.assertIn("暗川理子", pk_prompt)
+        self.assertIn("常用说话人设定", pk_prompt)
+        self.assertNotIn("OCR 修正", pk_prompt)
+        self.assertNotIn("富極", pk_prompt)
 
     def test_low_conf_multicrop_recheck_fixes_single_frame_misread(self):
         cfg = load_profile("parako_vertical_jackblock")
@@ -1206,7 +1204,8 @@ class TestUniversalAndTranslate(unittest.TestCase):
     def test_universal_base_inheritance_and_flag_chan_profile(self):
         profs = list_profiles()
         self.assertNotIn("_universal_base", profs)
-        self.assertIn("flag_chan_vertical", profs)
+        for req in ("flag_chan", "parako", "hunxue_wanshiwu", "universal"):
+            self.assertIn(req, profs)
         base = load_profile("_universal_base")
         self.assertEqual(base.color_policy, "direct_sample")
         self.assertEqual(base.face_flip_y_thresh, 0.38)
@@ -1214,14 +1213,26 @@ class TestUniversalAndTranslate(unittest.TestCase):
             cfg = load_profile(key)
             self.assertEqual(cfg.profile_key, key)
             self.assertEqual(cfg.timing.rec_recheck_conf, 0.92)
-        fc = load_profile("flag_chan_vertical")
+            # No OCR typo corrections inside built-in glossaries
+            for bad in ("富極", "サイデー", "さつすが"):
+                self.assertNotIn(bad, cfg.translation.glossary)
+        fc = load_profile("flag_chan", orientation="vertical")
         self.assertEqual(fc.color_policy, "direct_sample")
         self.assertTrue(fc.classifier.require_white_halo)
         self.assertTrue(fc.classifier.require_dark_outline)
         self.assertFalse(fc.classifier.enable_top_notes)
         self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
-        self.assertEqual(len(fc.palette), 14)
+        self.assertEqual(len(fc.palette), 6)
         self.assertEqual(fc.classifier.opening_title_sec, 0.0)
+        fc_h = load_profile("flag_chan", orientation="horizontal")
+        self.assertFalse(fc_h.is_vertical)
+        self.assertEqual(fc_h.reference_resolution, (1920, 1080))
+        self.assertEqual(fc_h.default_placement, "bilingual_bottom")
+        hx = load_profile("hunxue_wanshiwu", orientation="vertical")
+        self.assertFalse(hx.classifier.require_white_halo)
+        self.assertFalse(hx.classifier.require_dark_outline)
+        self.assertEqual(hx.dialogue_y_range, (0.43, 0.82))
+        self.assertIn("カゲチヨ", hx.translation.glossary)
 
     def test_top_frame_edge_hair_blob_rejected_universally(self):
         cfg = load_profile("_universal_base")
@@ -1866,7 +1877,9 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertIn("gpu_available", data)
         self.assertIn("backend", data)
         self.assertIn("profiles", data)
-        self.assertIn("flag_chan_vertical", data["profiles"])
+        self.assertIn("flag_chan", data["profiles"])
+        self.assertIn("hunxue_wanshiwu", data["profiles"])
+        self.assertIn("profile_items", data)
 
     def test_ui_server_serves_html_and_probe_api(self):
         import json, threading, urllib.request
@@ -2056,6 +2069,89 @@ class TestUniversalAndTranslate(unittest.TestCase):
                     self.assertFalse(rgk["has_custom"])
                     self.assertTrue(rgk["has_default"])
                     self.assertFalse((tmp_root / ".env.local").exists())
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_ui_server_profile_crud_preserves_hidden_fields(self):
+        import json, shutil, tempfile, threading, urllib.error, urllib.request
+        from unittest.mock import patch
+        import autosub.config.profiles as prof_mod
+        from autosub.ui_server import create_ui_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td) / "profiles"
+            shutil.copytree(prof_mod.PROFILES_DIR, tmp_dir)
+            with patch.object(prof_mod, "PROFILES_DIR", tmp_dir):
+                srv = create_ui_server("127.0.0.1", 0)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    listed = json.loads(opener.open(f"http://127.0.0.1:{port}/api/profiles", timeout=5).read().decode("utf-8"))
+                    self.assertEqual([x["key"] for x in listed["profiles"]], ["flag_chan", "parako", "hunxue_wanshiwu", "universal"])
+
+                    # Edit built-in flag_chan editable fields -> hidden classifier stays intact
+                    edit_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/profiles",
+                        data=json.dumps({
+                            "is_new": False,
+                            "key": "flag_chan",
+                            "display_name": "全力回避 Flag 酱",
+                            "style_instructions": "测试新语气",
+                            "glossary": {"死亡フラグ": "死亡Flag"},
+                            "speakers": [{"name": "死亡Flag", "hex_rgb": "#F28BB5", "persona": "嘴硬心软"}],
+                        }).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = json.loads(opener.open(edit_req, timeout=5).read().decode("utf-8"))
+                    self.assertTrue(resp["ok"])
+                    reloaded = prof_mod.load_profile("flag_chan", orientation="vertical")
+                    self.assertEqual(reloaded.translation.style_instructions, "测试新语气")
+                    self.assertTrue(reloaded.classifier.require_dark_outline)
+                    self.assertEqual(reloaded.palette[0].persona, "嘴硬心软")
+
+                    # Create custom series -> auto horizontal/vertical works
+                    new_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/profiles",
+                        data=json.dumps({
+                            "is_new": True,
+                            "display_name": "测试新漫剧",
+                            "style_instructions": "轻松吐槽",
+                            "glossary": {"テスト": "测试"},
+                            "speakers": [{"name": "主角", "hex_rgb": "#123456", "persona": "冷静"}],
+                        }).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    nresp = json.loads(opener.open(new_req, timeout=5).read().decode("utf-8"))
+                    new_key = nresp["profile"]["key"]
+                    self.assertFalse(prof_mod.load_profile(new_key, orientation="horizontal").is_vertical)
+                    self.assertTrue(prof_mod.load_profile(new_key, orientation="vertical").is_vertical)
+
+                    # Built-in cannot be deleted
+                    bad_del = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/profiles/delete",
+                        data=json.dumps({"key": "flag_chan"}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(bad_del, timeout=5)
+                    self.assertEqual(ctx.exception.code, 400)
+
+                    # Custom can be deleted
+                    ok_del = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/profiles/delete",
+                        data=json.dumps({"key": new_key}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    dresp = json.loads(opener.open(ok_del, timeout=5).read().decode("utf-8"))
+                    self.assertTrue(dresp["ok"])
+                    self.assertNotIn(new_key, [x["key"] for x in dresp["profiles"]])
                 finally:
                     srv.shutdown()
                     srv.server_close()

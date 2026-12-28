@@ -94,7 +94,7 @@ if "%~1"=="" (
   pause
   exit /b 1
 )
-"%~dp0python\\python.exe" -m autosub run %* --profile flag_chan_vertical --gpu --translate web_prompt
+"%~dp0python\\python.exe" -m autosub run %* --profile flag_chan --gpu --translate web_prompt
 echo.
 echo 打轴完成！已生成 .jp.final.ass、.tracks.json 和 _prompt_pack.txt（位于原视频同目录）。
 pause
@@ -150,7 +150,7 @@ if "%~1"=="" (
   pause
   exit /b 1
 )
-"{LOCAL_CUDA_PYTHON}" -m autosub run %* --profile flag_chan_vertical --gpu --translate gemini_free --env "{env_file}" --key-suffix 8LVA --burn
+"{LOCAL_CUDA_PYTHON}" -m autosub run %* --profile flag_chan --gpu --translate gemini_free --env "{env_file}" --key-suffix 8LVA --burn
 echo.
 pause
 """

@@ -38,6 +38,7 @@ class PaletteEntry:
     style_name: str
     hex_rgb: str
     ass_bgr: str
+    persona: str = ""
 
 
 @dataclass

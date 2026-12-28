@@ -75,8 +75,8 @@ def auto_generate_profile(
     vpath = Path(video_path)
     meta = probe_video(vpath)
     is_vertical = meta.height > meta.width
-    base_key = "generic_vertical_auto" if is_vertical else "generic_horizontal_auto"
-    cfg = load_profile(base_key)
+    base_key = "universal"
+    cfg = load_profile(base_key, orientation="vertical" if is_vertical else "horizontal")
 
     if detector is None:
         detector = OnnxDetector(

@@ -25,7 +25,13 @@ from typing import Any
 
 from autosub.bridge.player_api import export_tracks_json
 from autosub.cli import _burn_preview, _gather_probe_info
-from autosub.config.profiles import load_profile
+from autosub.config.profiles import (
+    delete_custom_profile,
+    list_profile_summaries,
+    list_profiles,
+    load_profile,
+    save_profile_editable,
+)
 from autosub.core.ass_io import embed_multiborder, write_master_ass
 from autosub.core.layout import layout_tracks
 from autosub.core.video_io import probe_video
@@ -183,27 +189,28 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             _update_job(job_id, done=True, error=f"找不到视频文件：{vp}")
             return
 
-        profile_key = str(payload.get("profile") or "flag_chan_vertical")
+        profile_key = str(payload.get("profile") or "flag_chan")
         use_gpu = bool(payload.get("use_gpu", True))
         cpu_hq = bool(payload.get("cpu_high_accuracy", False))
         tr_mode = str(payload.get("translate") or "gemini_free")
         do_burn = bool(payload.get("burn", False))
 
-        base_cfg = load_profile(profile_key)
+        meta = probe_video(vp)
+        orient = "vertical" if meta.height >= meta.width else "horizontal"
+        base_cfg = load_profile(profile_key, orientation=orient)
         cfg, hw = apply_hardware_preset(
             base_cfg,
             use_gpu=use_gpu,
-            cpu_high_accuracy=cpu_hq,
+            cpu_high_accuracy=bool(cpu_hq),
             probe_result=cached_probe if use_gpu else None,
         )
+        orient_zh = "竖屏" if orient == "vertical" else "横屏"
         _update_job(
             job_id,
             progress=0.05,
-            stage=f"已就绪：{hw['mode_label']}",
-            log=f"[硬件] {hw['message']} ({hw['det_limit_side_len']}px / {hw['sample_fps']}fps / {hw['rec_model']})",
+            stage=f"已就绪：{hw['mode_label']}（自动适配{orient_zh}）",
+            log=f"[硬件] {hw['message']} ({hw['det_limit_side_len']}px / {hw['sample_fps']}fps / {hw['rec_model']}) | 画幅={meta.width}x{meta.height} ({orient_zh})",
         )
-
-        meta = probe_video(vp)
         det = OnnxDetector(
             cfg.timing.det_model,
             device=cfg.timing.device,
@@ -382,7 +389,18 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
                 return
 
             if parsed.path == "/api/probe":
-                self._send_json(dict(probe_cache, gemini_key=_get_gemini_key_status()))
+                self._send_json(
+                    dict(
+                        probe_cache,
+                        profiles=list_profiles(),
+                        profile_items=list_profile_summaries(),
+                        gemini_key=_get_gemini_key_status(),
+                    )
+                )
+                return
+
+            if parsed.path == "/api/profiles":
+                self._send_json({"profiles": list_profile_summaries()})
                 return
 
             if parsed.path == "/api/status":
@@ -447,6 +465,26 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/profiles":
+                body = self._read_json()
+                try:
+                    saved = save_profile_editable(body)
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "profile": saved, "profiles": list_profile_summaries()})
+                return
+
+            if parsed.path == "/api/profiles/delete":
+                body = self._read_json()
+                try:
+                    delete_custom_profile(str(body.get("key") or ""))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "profiles": list_profile_summaries()})
+                return
+
             if parsed.path == "/api/gemini-key":
                 body = self._read_json()
                 try:
