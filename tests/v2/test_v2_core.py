@@ -2164,6 +2164,104 @@ class TestUniversalAndTranslate(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_ui_font_and_font_size_controls_present(self):
+        import threading, urllib.request
+        from autosub.ui_server import create_ui_server
+
+        srv = create_ui_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            html = opener.open(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+            for token in (
+                "fontSizeRange",
+                "fontSizeNum",
+                "framePreviewWrap",
+                "previewSvg",
+                "nextFrameBtn",
+                "Resource Han Rounded CN",
+            ):
+                self.assertIn(token, html)
+
+            font_resp = opener.open(f"http://127.0.0.1:{port}/api/font", timeout=5)
+            self.assertEqual(font_resp.status, 200)
+            font_bytes = font_resp.read()
+            self.assertGreater(len(font_bytes), 1000)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ui_preview_frame_endpoint_vertical_and_invalid(self):
+        import json, tempfile, threading, urllib.error, urllib.request
+        from autosub.ui_server import create_ui_server
+
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "preview_vert.mp4"
+            w, h, fps = 270, 480, 12.0
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            for _ in range(12):
+                f = np.full((h, w, 3), (35, 35, 40), dtype=np.uint8)
+                cv2.rectangle(f, (45, 310), (225, 350), (255, 255, 255), -1)
+                cv2.rectangle(f, (50, 315), (220, 345), (20, 20, 20), -1)
+                cv2.rectangle(f, (56, 321), (214, 339), (77, 255, 248), -1)
+                vw.write(f)
+            vw.release()
+
+            srv = create_ui_server("127.0.0.1", 0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/preview-frame",
+                    data=json.dumps({"video_path": str(mp4), "profile": "flag_chan", "seed": 0}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                data = json.loads(opener.open(req, timeout=15).read().decode("utf-8"))
+                self.assertTrue(data["image_data_url"].startswith("data:image/jpeg;base64,"))
+                self.assertTrue(data["is_vertical"])
+                self.assertEqual(data["play_res_x"], 1080)
+                self.assertEqual(data["play_res_y"], 1920)
+                self.assertEqual(data["default_font_size"], 62)
+                self.assertEqual(len(data["bbox"]), 4)
+
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/preview-frame",
+                    data=json.dumps({"video_path": str(Path(td) / "missing.mp4"), "profile": "flag_chan"}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_font_size_override_applies_to_ass_output(self):
+        import tempfile
+        from autosub.ui_server import _apply_font_size_override
+
+        cfg = load_profile("flag_chan", orientation="vertical")
+        orig = cfg.style_main.font_size
+        self.assertIsNone(_apply_font_size_override(cfg, None))
+        self.assertEqual(cfg.style_main.font_size, orig)
+        self.assertEqual(_apply_font_size_override(cfg, 10), 24)
+        self.assertEqual(_apply_font_size_override(cfg, 999), 160)
+        self.assertEqual(_apply_font_size_override(cfg, 76), 76)
+
+        with tempfile.TemporaryDirectory() as td:
+            meta = VideoMeta("dummy.mp4", 1080, 1920, 24.0, 48, 2000)
+            tracks = [Track("t_0001", "dialogue", 0, 1000, (0.2, 0.65, 0.8, 0.72), jp_text="テスト", cn_text="测试字号")]
+            layout_tracks(tracks, meta, cfg)
+            ass_path = write_master_ass(tracks, meta, cfg, Path(td) / "fs76.ass")
+            txt = ass_path.read_text(encoding="utf-8-sig")
+            self.assertIn(f"Style: {cfg.style_main.name},{cfg.style_main.font_name},76,", txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

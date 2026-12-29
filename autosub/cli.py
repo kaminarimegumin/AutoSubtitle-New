@@ -175,6 +175,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             use_gpu=use_gpu,
             cpu_high_accuracy=bool(args.cpu_high_accuracy),
         )
+        if args.font_size and args.font_size > 0:
+            cfg.style_main.font_size = max(24, min(160, int(args.font_size)))
         print(f"\n[{idx}/{len(videos)}] {vp.name} ({meta.width}x{meta.height}, {orient}, {meta.duration_ms/1000.0:.1f}s) ...", flush=True)
 
         t0 = time.perf_counter()
@@ -273,6 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--out-dir", default="", help="输出目录（默认与原视频同目录）")
     sp_run.add_argument("--env", default="", help=".env 文件路径（用于 gemini_free）")
     sp_run.add_argument("--key-suffix", default="", help="可选 GEMINI_API_KEY 尾号安全校验")
+    sp_run.add_argument("--font-size", type=int, default=0, help="覆盖正文字号（像素，默认按配置自动）")
     sp_run.set_defaults(func=_cmd_run)
 
     sp_ui = sub.add_parser("ui", help="启动干净的本地桌面打轴机界面")

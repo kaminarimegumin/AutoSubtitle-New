@@ -6,6 +6,7 @@ portable green package. Opens in the system default browser by default (with opt
 """
 from __future__ import annotations
 
+import base64
 import json
 import mimetypes
 import os
@@ -23,6 +24,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
+
 from autosub.bridge.player_api import export_tracks_json
 from autosub.cli import _burn_preview, _gather_probe_info
 from autosub.config.profiles import (
@@ -33,9 +37,11 @@ from autosub.config.profiles import (
     save_profile_editable,
 )
 from autosub.core.ass_io import embed_multiborder, write_master_ass
-from autosub.core.layout import layout_tracks
-from autosub.core.video_io import probe_video
-from autosub.runtime_paths import get_app_root
+from autosub.core.color import extract_subtitle_color
+from autosub.core.layout import _anchored_x, layout_tracks
+from autosub.core.models import DetBox
+from autosub.core.video_io import calibrate_bt601_to_bt709, is_flash_frame, probe_video
+from autosub.runtime_paths import default_det_model, get_app_root
 from autosub.timing.det_track import run_det_track
 from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
 from autosub.translate.api_translator import translate_tracks
@@ -115,6 +121,264 @@ def _save_custom_gemini_key(raw_key: str) -> dict[str, Any]:
     return _get_gemini_key_status()
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+_PREVIEW_RATIOS = (0.14, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.82, 0.19, 0.39, 0.59, 0.78)
+_MIN_FONT_SIZE = 24
+_MAX_FONT_SIZE = 160
+_DEFAULT_SAMPLE_TEXT = "这就是中文字幕字号预览"
+
+
+def _resolve_preview_font_path() -> Path | None:
+    app_root = get_app_root()
+    for cand in (
+        app_root / "fonts" / "ResourceHanRoundedCN.ttf",
+        Path(__file__).resolve().parent.parent / "fonts" / "ResourceHanRoundedCN.ttf",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _apply_font_size_override(cfg: Any, raw_font_size: Any) -> int | None:
+    if raw_font_size is None or raw_font_size == "":
+        return None
+    try:
+        fs = int(round(float(raw_font_size)))
+    except (TypeError, ValueError):
+        return None
+    fs = max(_MIN_FONT_SIZE, min(_MAX_FONT_SIZE, fs))
+    cfg.style_main.font_size = fs
+    return fs
+
+
+def _filter_dialogue_boxes(boxes: list[DetBox], w: int, h: int, is_vertical: bool) -> list[DetBox]:
+    if w <= 0 or h <= 0:
+        return []
+    y_lo, y_hi = (0.38, 0.90) if is_vertical else (0.60, 0.98)
+    h_lo, h_hi = (0.022, 0.16) if is_vertical else (0.022, 0.18)
+    out: list[DetBox] = []
+    for b in boxes:
+        yc_n = b.yc / float(h)
+        bw_n = b.bw / float(w)
+        bh_n = b.bh / float(h)
+        if not (y_lo <= yc_n <= y_hi):
+            continue
+        if abs(b.angle_deg) > 12.0:
+            continue
+        if bw_n < 0.14 or not (h_lo <= bh_n <= h_hi):
+            continue
+        out.append(b)
+    return out
+
+
+def _score_dialogue_box(b: DetBox, w: int, h: int, is_vertical: bool) -> float:
+    xc_n = b.xc / float(w)
+    bw_n = b.bw / float(w)
+    yc_n = b.yc / float(h)
+    center_bonus = max(0.0, 1.0 - abs(xc_n - 0.5) * 2.2)
+    width_bonus = min(1.0, bw_n / 0.55)
+    target_y = 0.68 if is_vertical else 0.86
+    band_bonus = max(0.0, 1.0 - abs(yc_n - target_y) * 2.0)
+    return float(b.score) * 1.4 + center_bonus * 0.55 + width_bonus * 0.45 + band_bonus * 0.25
+
+
+def _merge_subtitle_group(main_box: DetBox, candidates: list[DetBox], w: int, h: int) -> DetBox:
+    group = [main_box]
+    changed = True
+    while changed:
+        changed = False
+        gx1 = min(b.x1 for b in group)
+        gy1 = min(b.y1 for b in group)
+        gx2 = max(b.x2 for b in group)
+        gy2 = max(b.y2 for b in group)
+        for cand in candidates:
+            if cand in group:
+                continue
+            ov_x = min(gx2, cand.x2) - max(gx1, cand.x1)
+            min_bw = max(1.0, min(gx2 - gx1, cand.bw))
+            if ov_x <= 0 or (ov_x / min_bw) < 0.25:
+                continue
+            vgap = max(gy1 - cand.y2, cand.y1 - gy2)
+            if vgap <= 0.10 * h:
+                group.append(cand)
+                changed = True
+    return DetBox(
+        x1=min(b.x1 for b in group),
+        y1=min(b.y1 for b in group),
+        x2=max(b.x2 for b in group),
+        y2=max(b.y2 for b in group),
+        score=main_box.score,
+    )
+
+
+def _capture_subtitle_preview_frame(
+    video_path: str,
+    profile_key: str,
+    detector: OnnxDetector | None,
+    seed: int = 0,
+    exclude_sec: float | None = None,
+) -> dict[str, Any]:
+    raw_vp = str(video_path or "").strip().strip('"')
+    if not raw_vp:
+        raise ValueError("请先选择一个本地视频文件")
+    vp = Path(raw_vp)
+    if not vp.is_file() or vp.suffix.lower() not in _MEDIA_EXTS:
+        raise ValueError(f"找不到有效视频文件：{vp}")
+
+    meta = probe_video(vp)
+    orient = "vertical" if meta.height >= meta.width else "horizontal"
+    is_vertical = orient == "vertical"
+    cfg = load_profile(profile_key or "flag_chan", orientation=orient)
+    pw, ph = cfg.reference_resolution
+    duration_sec = max(0.0, float(meta.duration_ms) / 1000.0)
+    fps = float(meta.fps) if meta.fps > 0 else 24.0
+    total_frames = int(meta.total_frames or 0)
+
+    n = len(_PREVIEW_RATIOS)
+    start_idx = int(seed or 0) % n
+    ordered_ratios = _PREVIEW_RATIOS[start_idx:] + _PREVIEW_RATIOS[:start_idx]
+    if duration_sec > 3.0 and exclude_sec is not None:
+        filtered = [r for r in ordered_ratios if abs(r * duration_sec - float(exclude_sec)) >= 1.5]
+        if filtered:
+            ordered_ratios = filtered
+
+    def _read_at(cap: cv2.VideoCapture, ratio: float) -> tuple[np.ndarray | None, float]:
+        ts_sec = ratio * duration_sec if duration_sec > 0 else 0.0
+        target_frame = -1
+        if total_frames > 1:
+            target_frame = max(0, min(total_frames - 1, int(round(ratio * (total_frames - 1)))))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        elif duration_sec > 0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts_sec * 1000.0)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            if duration_sec > 0:
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts_sec * 1000.0)
+                ok, frame = cap.read()
+            if not ok or frame is None:
+                return None, ts_sec
+        if total_frames > 1 and target_frame >= 0 and duration_sec <= 0:
+            ts_sec = target_frame / fps
+        return calibrate_bt601_to_bt709(frame, meta.color_matrix), ts_sec
+
+    cap = cv2.VideoCapture(str(vp))
+    if not cap.isOpened():
+        raise ValueError(f"无法打开视频文件：{vp.name}")
+
+    best_hit: dict[str, Any] | None = None
+    fallback: tuple[np.ndarray, float] | None = None
+    sub_hits = 0
+    valid_checked = 0
+    max_checks = 6 if int(seed or 0) == 0 else n
+    try:
+        if total_frames <= 0:
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if duration_sec <= 0 and total_frames > 0 and fps > 0:
+            duration_sec = total_frames / fps
+        for ratio in ordered_ratios:
+            frame, ts_sec = _read_at(cap, ratio)
+            if frame is None:
+                continue
+            if is_flash_frame(frame) != "none":
+                continue
+            if fallback is None:
+                fallback = (frame, ts_sec)
+            valid_checked += 1
+            if detector is None:
+                break
+            fh, fw = frame.shape[:2]
+            raw_boxes = detector.detect(frame)
+            dlg_boxes = _filter_dialogue_boxes(raw_boxes, fw, fh, is_vertical)
+            if dlg_boxes:
+                ranked = sorted(dlg_boxes, key=lambda b: _score_dialogue_box(b, fw, fh, is_vertical), reverse=True)
+                main_box = ranked[0]
+                score = _score_dialogue_box(main_box, fw, fh, is_vertical)
+                merged_box = _merge_subtitle_group(main_box, dlg_boxes, fw, fh)
+                sub_hits += 1
+                if best_hit is None or score > best_hit["score"]:
+                    best_hit = {
+                        "frame": frame,
+                        "ts_sec": ts_sec,
+                        "score": score,
+                        "main_box": main_box,
+                        "merged_box": merged_box,
+                    }
+                if int(seed or 0) > 0:
+                    break
+                if sub_hits >= 2 or (main_box.score >= 0.65 and (main_box.bw / float(fw)) >= 0.22):
+                    break
+            if valid_checked >= max_checks and int(seed or 0) == 0:
+                break
+        if fallback is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame0 = cap.read()
+            if ok and frame0 is not None:
+                fallback = (calibrate_bt601_to_bt709(frame0, meta.color_matrix), 0.0)
+    finally:
+        cap.release()
+
+    if best_hit is None and fallback is None:
+        raise ValueError("未能从视频中解码出有效画面")
+
+    if best_hit is not None:
+        chosen_frame = best_hit["frame"]
+        ts_sec = float(best_hit["ts_sec"])
+        fh, fw = chosen_frame.shape[:2]
+        m_box = best_hit["merged_box"]
+        bbox = [round(v, 4) for v in m_box.normalized(fw, fh)]
+        color_res = extract_subtitle_color(chosen_frame, best_hit["main_box"], [])
+        color_hex = color_res.hex_rgb if color_res.confidence >= 0.15 else "#FFFFFF"
+        has_subtitle = True
+    else:
+        chosen_frame, ts_sec = fallback  # type: ignore[misc]
+        fh, fw = chosen_frame.shape[:2]
+        bbox = [0.18, 0.65, 0.82, 0.72] if is_vertical else [0.20, 0.84, 0.80, 0.93]
+        color_hex = "#FFFFFF"
+        has_subtitle = False
+
+    if is_vertical:
+        placement = "below_jp" if bbox[1] < cfg.face_flip_y_thresh else "above_jp"
+        anchor_x = _anchored_x(bbox[0], bbox[2], pw, pw // 2)
+    else:
+        placement = "bilingual_bottom"
+        anchor_x = pw // 2
+
+    max_side = max(fw, fh)
+    if max_side > 960:
+        scale = 960.0 / float(max_side)
+        disp = cv2.resize(
+            chosen_frame,
+            (max(2, int(round(fw * scale))), max(2, int(round(fh * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        disp = chosen_frame
+    ok_enc, buf = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+    if not ok_enc:
+        raise ValueError("截图编码失败")
+    img_url = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+    return {
+        "image_data_url": img_url,
+        "timestamp_sec": round(ts_sec, 2),
+        "width": int(fw),
+        "height": int(fh),
+        "is_vertical": is_vertical,
+        "play_res_x": int(pw),
+        "play_res_y": int(ph),
+        "default_font_size": int(cfg.style_main.font_size),
+        "inner_bord": float(cfg.style_main.inner_bord),
+        "outer_bord": float(cfg.style_main.outer_bord),
+        "inner_color": str(cfg.style_main.inner_color),
+        "outer_color": str(cfg.style_main.outer_color),
+        "spacing": float(cfg.style_main.spacing),
+        "color_hex": str(color_hex),
+        "has_subtitle": has_subtitle,
+        "bbox": bbox,
+        "placement": placement,
+        "anchor_x": int(anchor_x),
+        "face_flip_y_thresh": float(cfg.face_flip_y_thresh),
+        "sample_text": _DEFAULT_SAMPLE_TEXT,
+    }
 
 
 def _find_sample_preview() -> str:
@@ -204,12 +468,14 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             cpu_high_accuracy=bool(cpu_hq),
             probe_result=cached_probe if use_gpu else None,
         )
+        applied_fs = _apply_font_size_override(cfg, payload.get("font_size"))
+        fs_label = f"{cfg.style_main.font_size}（自定义）" if applied_fs is not None else f"{cfg.style_main.font_size}"
         orient_zh = "竖屏" if orient == "vertical" else "横屏"
         _update_job(
             job_id,
             progress=0.05,
             stage=f"已就绪：{hw['mode_label']}（自动适配{orient_zh}）",
-            log=f"[硬件] {hw['message']} ({hw['det_limit_side_len']}px / {hw['sample_fps']}fps / {hw['rec_model']}) | 画幅={meta.width}x{meta.height} ({orient_zh})",
+            log=f"[硬件] {hw['message']} ({hw['det_limit_side_len']}px / {hw['sample_fps']}fps / {hw['rec_model']}) | 画幅={meta.width}x{meta.height} ({orient_zh}) | 正文字号={fs_label}",
         )
         det = OnnxDetector(
             cfg.timing.det_model,
@@ -356,6 +622,32 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTTPServer:
     probe_cache = _gather_probe_info()
     probe_cache["sample_preview"] = _find_sample_preview()
+    _preview_det_lock = threading.Lock()
+    _preview_det_holder: dict[str, Any] = {"det": None, "failed": False}
+
+    def _get_preview_detector() -> OnnxDetector | None:
+        if _preview_det_holder["det"] is not None:
+            return _preview_det_holder["det"]
+        if _preview_det_holder["failed"]:
+            return None
+        det_path = default_det_model()
+        if not det_path or not Path(det_path).is_file():
+            _preview_det_holder["failed"] = True
+            return None
+        device = str(probe_cache.get("backend") or "cpu") if probe_cache.get("gpu_available") else "cpu"
+        try:
+            det = OnnxDetector(
+                det_path,
+                device=device,
+                limit_side_len=640,
+                det_thresh=0.20,
+                box_thresh=0.28,
+            )
+            _preview_det_holder["det"] = det
+            return det
+        except Exception:
+            _preview_det_holder["failed"] = True
+            return None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -401,6 +693,23 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
 
             if parsed.path == "/api/profiles":
                 self._send_json({"profiles": list_profile_summaries()})
+                return
+
+            if parsed.path == "/api/font":
+                font_path = _resolve_preview_font_path()
+                if font_path is None:
+                    self.send_error(HTTPStatus.NOT_FOUND, "font not found")
+                    return
+                raw = font_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "font/ttf")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
                 return
 
             if parsed.path == "/api/status":
@@ -497,6 +806,38 @@ def create_ui_server(host: str = "127.0.0.1", port: int = 18765) -> ThreadingHTT
 
             if parsed.path == "/api/pick-file":
                 self._send_json({"path": _pick_local_video()})
+                return
+
+            if parsed.path == "/api/preview-frame":
+                body = self._read_json()
+                try:
+                    seed = int(body.get("seed") or 0)
+                except (TypeError, ValueError):
+                    seed = 0
+                raw_exc = body.get("exclude_sec")
+                exclude_sec: float | None = None
+                if raw_exc is not None and raw_exc != "":
+                    try:
+                        exclude_sec = float(raw_exc)
+                    except (TypeError, ValueError):
+                        exclude_sec = None
+                try:
+                    with _preview_det_lock:
+                        det = _get_preview_detector()
+                        payload = _capture_subtitle_preview_frame(
+                            str(body.get("video_path") or ""),
+                            str(body.get("profile") or "flag_chan"),
+                            det,
+                            seed=seed,
+                            exclude_sec=exclude_sec,
+                        )
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                except Exception as exc:
+                    self._send_json({"error": f"截取预览帧失败：{exc}"}, status=500)
+                    return
+                self._send_json(payload)
                 return
 
             if parsed.path == "/api/upload":
