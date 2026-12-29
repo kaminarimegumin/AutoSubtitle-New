@@ -1,4 +1,0 @@
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: 原文同色#正文#1,Resource Han Rounded CN,62,&H00FFFFFF,&H00FFFFFF,&H00202020,&H00000000,-1,0,0,0,100,100,2,0,1,4,0,2,30,30,565,1
-Style: 未定义#正文#1,Resource Han Rounded CN,62,&H00FFFFFF,&H00FFFFFF,&H00202020,&H00000000,-1,0,0,0,100,100,2,0,1,4,0,2,30,30,565,1
-Style: 白边框#正文#2,Resource Han Rounded CN,62,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,2,0,1,11,0,2,30,30,565,1
