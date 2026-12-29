@@ -2913,6 +2913,54 @@ class TestWhisperAudioVerify(unittest.TestCase):
         self.assertEqual(stats["mismatched"], 2)
         self.assertEqual(stats["silent"], 3)
 
+    def test_phonetic_similarity_handles_comma_separated_digits_and_interjection_670ms(self):
+        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks, phonetic_similarity
+
+        self.assertGreaterEqual(phonetic_similarity("いちに、いちに", "1,2,1,2"), 0.90)
+        t_ah = Track("t_0001", "dialogue", 38710, 39380, (0.3, 0.7, 0.5, 0.8), jp_text="あ…", ocr_conf=0.96)
+        t_next = Track("t_0002", "dialogue", 39380, 40500, (0.2, 0.7, 0.8, 0.8), jp_text="こういうこと", ocr_conf=0.98)
+        words = [
+            AsrWord(38800, 39450, "こうこと", 0.90),
+            AsrWord(39450, 40500, "こういうこと", 0.95),
+        ]
+        segs = [AsrSegment(38800, 40500, "こういうこと", avg_logprob=-0.1, no_speech_prob=0.05)]
+        align_asr_to_tracks([t_ah, t_next], words, segs)
+        self.assertEqual(t_ah.asr_status, "silent")
+        self.assertEqual(t_ah.asr_text, "")
+        self.assertEqual(t_next.asr_status, "match")
+
+    def test_whisper_cache_resolution_falls_back_when_hf_home_empty(self):
+        import os
+        from unittest import mock
+        from autosub.core.audio_verify import _discover_cached_whisper_models_map, _resolve_local_whisper_model_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_hf = root / "empty_hf"
+            empty_hf.mkdir()
+            fake_home = root / "home"
+            snap_small = fake_home / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-small" / "snapshots" / "abc123"
+            snap_small.mkdir(parents=True)
+            (snap_small / "model.bin").write_bytes(b"ok")
+            refs_small = snap_small.parent.parent / "refs"
+            refs_small.mkdir()
+            (refs_small / "main").write_text("abc123", encoding="utf-8")
+
+            snap_base = empty_hf / "hub" / "models--Systran--faster-whisper-base" / "snapshots" / "def456"
+            snap_base.mkdir(parents=True)
+            (snap_base / "model.bin").write_bytes(b"ok")
+            refs_base = snap_base.parent.parent / "refs"
+            refs_base.mkdir()
+            (refs_base / "main").write_text("def456", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"HF_HOME": str(empty_hf), "HUGGINGFACE_HUB_CACHE": ""}, clear=False), \
+                 mock.patch("pathlib.Path.home", return_value=fake_home):
+                cmap = _discover_cached_whisper_models_map()
+                self.assertIn("small", cmap)
+                self.assertIn("base", cmap)
+                self.assertEqual(_resolve_local_whisper_model_dir("small"), snap_small)
+                self.assertEqual(_resolve_local_whisper_model_dir("base"), snap_base)
+
 
 class TestLayoutAndHardCutFixes(unittest.TestCase):
     def test_horizontal_upper_stacked_notes_do_not_overlap_jp_or_each_other(self):
@@ -3074,6 +3122,88 @@ class TestEllipsisAndFadeTailFixes(unittest.TestCase):
         c2 = Track("t_0002", "card", 3100, 5000, norm_box, jp_text="第2問", ocr_conf=0.98, obs_count=12)
         res2 = absorb_fade_tail_ghosts([c1, c2])
         self.assertEqual(len(res2), 2)
+
+
+class TestCycle3TimingAndDebrisFixes(unittest.TestCase):
+    def test_contained_same_text_color_jitter_duplicate_merged(self):
+        from autosub.timing.det_track import merge_split_same_text_tracks
+
+        t_main = Track(
+            "t_0110", "dialogue", 199960, 202250, (0.326, 0.874, 0.675, 1.0),
+            jp_text="なんかヤダーー!!!", ocr_conf=0.98, color_hex="#ED1C33", color_mode="core_fill", obs_count=12,
+        )
+        t_jitter = Track(
+            "t_0111", "dialogue", 201500, 201880, (0.325, 0.864, 0.736, 1.0),
+            jp_text="なんかヤダーー!!!", ocr_conf=0.93, color_hex="#4EBDC8", color_mode="core_fill", obs_count=2,
+        )
+        res = merge_split_same_text_tracks([t_main, t_jitter])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].color_hex, "#ED1C33")
+        self.assertEqual(res[0].start_ms, 199960)
+        self.assertEqual(res[0].end_ms, 202250)
+
+    def test_horizontal_same_row_split_tracks_stitched_left_to_right(self):
+        from autosub.timing.det_track import merge_horizontal_split_tracks
+
+        t_l = Track(
+            "t_0182", "dialogue", 336290, 340620, (0.276, 0.884, 0.473, 0.999),
+            jp_text="…なんか、", ocr_conf=1.0, color_hex="#0619B9", color_mode="core_fill", obs_count=15,
+        )
+        t_r = Track(
+            "t_0183", "dialogue", 336290, 340620, (0.472, 0.885, 0.726, 1.0),
+            jp_text="物音がする？", ocr_conf=1.0, color_hex="#0619B9", color_mode="core_fill", obs_count=15,
+        )
+        res = merge_horizontal_split_tracks([t_r, t_l])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].jp_text, "…なんか、物音がする？")
+        self.assertEqual(res[0].bbox, (0.276, 0.884, 0.726, 1.0))
+
+        # Different speaker color OR distant bubbles MUST stay separate
+        t_diff_col = Track(
+            "t_d1", "dialogue", 1000, 2000, (0.48, 0.885, 0.72, 1.0),
+            jp_text="別の人", ocr_conf=1.0, color_hex="#ED1C33", color_mode="core_fill", obs_count=5,
+        )
+        t_diff_l = Track(
+            "t_d2", "dialogue", 1000, 2000, (0.28, 0.885, 0.47, 1.0),
+            jp_text="あっち", ocr_conf=1.0, color_hex="#0619B9", color_mode="core_fill", obs_count=5,
+        )
+        self.assertEqual(len(merge_horizontal_split_tracks([t_diff_l, t_diff_col])), 2)
+
+        t_far = Track(
+            "t_f2", "dialogue", 1000, 2000, (0.72, 0.885, 0.90, 1.0),
+            jp_text="遠い", ocr_conf=1.0, color_hex="#0619B9", color_mode="core_fill", obs_count=5,
+        )
+        self.assertEqual(len(merge_horizontal_split_tracks([t_diff_l, t_far])), 2)
+
+    def test_sequential_same_region_500ms_overlap_clipped_cleanly(self):
+        from autosub.timing.det_track import snap_hard_cut_boundaries
+
+        t_a = Track(
+            "t_0146", "dialogue", 263750, 265120, (0.413, 0.880, 0.589, 1.0),
+            jp_text="よかった", ocr_conf=1.0, color_hex="#A0FFFC", color_mode="core_fill",
+        )
+        t_b = Track(
+            "t_0147", "dialogue", 264620, 266420, (0.397, 0.823, 0.617, 1.0),
+            jp_text="なら", ocr_conf=0.97, color_hex="#A0FFFC", color_mode="core_fill",
+        )
+        res = snap_hard_cut_boundaries([t_a, t_b])
+        self.assertEqual(res[0].end_ms, res[1].start_ms)
+        self.assertEqual(res[0].end_ms, 265120)
+        self.assertEqual(res[1].start_ms, 265120)
+
+    def test_low_conf_latin_debris_filter_drops_hallucinations_but_keeps_common_words(self):
+        from autosub.timing.det_track import _is_low_conf_latin_debris
+
+        t_jp = Track("t1", "dialogue", 0, 2000, (0.2, 0.7, 0.8, 0.8), jp_text="お姉ちゃんやめて!", ocr_conf=0.98)
+        t_an = Track("t2", "title", 670, 2080, (0.1, 0.4, 0.2, 0.5), jp_text="AN", ocr_conf=0.54)
+        t_ugy = Track("t3", "dialogue", 500, 1000, (0.7, 0.3, 0.8, 0.4), jp_text="ugy", ocr_conf=0.66)
+        t_ok = Track("t4", "dialogue", 500, 1000, (0.2, 0.7, 0.4, 0.8), jp_text="OK", ocr_conf=0.65)
+        t_hi = Track("t5", "dialogue", 500, 1000, (0.2, 0.7, 0.4, 0.8), jp_text="UGS", ocr_conf=0.90)
+        peers = [t_jp, t_an, t_ugy, t_ok, t_hi]
+        self.assertTrue(_is_low_conf_latin_debris(t_an, peers))
+        self.assertTrue(_is_low_conf_latin_debris(t_ugy, peers))
+        self.assertFalse(_is_low_conf_latin_debris(t_ok, peers))
+        self.assertFalse(_is_low_conf_latin_debris(t_hi, peers))
 
 
 if __name__ == "__main__":

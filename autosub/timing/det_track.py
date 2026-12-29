@@ -44,6 +44,7 @@ from autosub.timing.track_classifier import (
 _PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+]+$")
 _RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！+＋\-−－=＝÷*/／<>＜＞]+$")
 _SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
+_SHORT_ASCII_ALPHA_RE = re.compile(r"^[A-Za-z]{2,4}$")
 _LANDOLT_RING_RE = re.compile(r"^[COo0c〇○●◎]+$")
 _PURE_LATIN_GIB_RE = re.compile(r"^[A-Za-z0-9\s\.\-_,:;!?'\"`~]+$")
 _SUSPECT_ELLIPSIS_MISREAD_RE = re.compile(r"^[08oO°。〇○●・･\.]{2,4}$")
@@ -282,6 +283,29 @@ def _is_stray_single_ascii_ghost(tr: Track, peers: list[Track]) -> bool:
         o is not tr
         and o.kind == "dialogue"
         and len(o.jp_text.strip()) >= 2
+        and o.start_ms < tr.end_ms - 60
+        and tr.start_ms < o.end_ms - 60
+        for o in peers
+    )
+
+
+def _is_low_conf_latin_debris(tr: Track, peers: list[Track]) -> bool:
+    """Drop low-confidence short ASCII-only hallucinations/prop fragments (e.g. 'AN' c=0.54, 'ugy' c=0.66).
+
+    Preserves common English words ('OK', 'NG'), high-confidence acronyms (>= 0.72), and all CJK/kana lines.
+    """
+    if tr.kind not in ("dialogue", "title", "note") or tr.ocr_conf >= 0.72:
+        return False
+    txt = tr.jp_text.strip()
+    if not _SHORT_ASCII_ALPHA_RE.match(txt) or txt.upper() in _COMMON_EN_WORDS:
+        return False
+    dur_ms = tr.end_ms - tr.start_ms
+    if dur_ms < 700:
+        return True
+    return any(
+        o is not tr
+        and o.kind == "dialogue"
+        and _has_cjk_or_kana(o.jp_text)
         and o.start_ms < tr.end_ms - 60
         and tr.start_ms < o.end_ms - 60
         for o in peers
@@ -897,6 +921,7 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
     merged: list[Track] = []
     for tr in tracks_s:
         hit: Track | None = None
+        hit_contained = False
         for prev in reversed(merged):
             if prev.kind != tr.kind:
                 continue
@@ -910,17 +935,33 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
             if abs(py - ty) > 0.65 * ph:
                 continue
             if _text_similar(prev.jp_text, tr.jp_text):
-                # Do not merge obviously different speakers (titles/cards can fade/shift color at their tail)
-                if prev.kind not in ("title", "card") and prev.color_mode != "uncolored" and tr.color_mode != "uncolored":
+                is_contained_same_box = (
+                    tr.start_ms >= prev.start_ms - 120
+                    and tr.end_ms <= prev.end_ms + 120
+                    and _bbox_iou(prev.bbox, tr.bbox) >= 0.60
+                )
+                # Do not merge obviously different speakers (except contained same-text color-jitter duplicates
+                # and titles/cards that can fade/shift color at their tail).
+                if (
+                    not is_contained_same_box
+                    and prev.kind not in ("title", "card")
+                    and prev.color_mode != "uncolored"
+                    and tr.color_mode != "uncolored"
+                ):
                     if cie_delta_e(hex_to_rgb(prev.color_hex), hex_to_rgb(tr.color_hex)) > 26.0:
                         continue
                 hit = prev
+                hit_contained = is_contained_same_box
                 break
         if hit is not None:
             hit.start_ms = min(hit.start_ms, tr.start_ms)
             hit.end_ms = max(hit.end_ms, tr.end_ms)
             hit.obs_count += tr.obs_count
-            if tr.ocr_conf > hit.ocr_conf:
+            should_replace = (
+                (not hit_contained and tr.ocr_conf > hit.ocr_conf)
+                or (hit_contained and tr.obs_count > hit.obs_count and tr.ocr_conf > hit.ocr_conf)
+            )
+            if should_replace:
                 hit.jp_text = tr.jp_text
                 hit.ocr_conf = tr.ocr_conf
                 hit.speaker_style = tr.speaker_style
@@ -1036,6 +1077,19 @@ def snap_hard_cut_boundaries(tracks: list[Track], snap_tol_ms: int = 85) -> list
                 # Clear sequential same-row replacement: clip overlap so layout never stacks them
                 a.end_ms = b.start_ms
                 break
+            elif (
+                -600 <= gap < -300
+                and v_ov >= 0.60
+                and _bbox_iou(a.bbox, b.bbox) >= 0.45
+                and b.start_ms >= a.start_ms + 250
+                and b.end_ms >= a.end_ms + 250
+            ):
+                # Deep same-region sequential overlap (e.g. b latched early onto background clutter).
+                if (b.end_ms - a.end_ms) >= 300:
+                    b.start_ms = a.end_ms
+                else:
+                    a.end_ms = b.start_ms
+                break
     return tracks
 
 
@@ -1083,6 +1137,93 @@ def _pair_match_score(
     h_iou = _halo_sim_score(active.last_halo, thumb_halo)
     ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
     return max(h_iou, ncc_sim) - 1.5 * abs(ayc - nyc) - 0.5 * abs(axc - nxc) + 0.25 * iou
+
+
+def merge_horizontal_split_tracks(
+    tracks: list[Track],
+    time_tol_ms: int = 160,
+    allow_monochrome: bool = False,
+) -> list[Track]:
+    """Stitch same-row, same-time, same-color fragments split horizontally by detector/wipe gaps."""
+    if len(tracks) <= 1:
+        return tracks
+    ordered = sorted(tracks, key=lambda t: (t.kind, t.start_ms, t.bbox[0], t.bbox[1]))
+    used: set[int] = set()
+    out: list[Track] = []
+    for i, a in enumerate(ordered):
+        if i in used:
+            continue
+        if a.kind not in ("dialogue", "title", "card"):
+            out.append(a)
+            continue
+        group = [a]
+        used.add(i)
+        changed = True
+        while changed:
+            changed = False
+            g_left = min(group, key=lambda g: g.bbox[0])
+            g_right = max(group, key=lambda g: g.bbox[2])
+            for j, b in enumerate(ordered):
+                if j in used or b.kind != a.kind:
+                    continue
+                if abs(b.start_ms - a.start_ms) > time_tol_ms or abs(b.end_ms - a.end_ms) > time_tol_ms:
+                    continue
+                if not _is_same_multiline_color(a, b, allow_monochrome):
+                    continue
+                ha = max(0.01, g_left.bbox[3] - g_left.bbox[1])
+                hb = max(0.01, b.bbox[3] - b.bbox[1])
+                v_inter = max(0.0, min(g_left.bbox[3], b.bbox[3]) - max(g_left.bbox[1], b.bbox[1]))
+                v_ov = v_inter / max(1e-6, min(ha, hb))
+                h_ratio = min(ha, hb) / max(ha, hb)
+                ayc = 0.5 * (g_left.bbox[1] + g_left.bbox[3])
+                byc = 0.5 * (b.bbox[1] + b.bbox[3])
+                if v_ov < 0.65 or h_ratio < 0.65 or abs(ayc - byc) > 0.30 * max(ha, hb):
+                    continue
+                max_gap = max(0.06, 1.2 * max(ha, hb))
+                gap_right = b.bbox[0] - g_right.bbox[2]
+                gap_left = g_left.bbox[0] - b.bbox[2]
+                if not ((-0.04 <= gap_right <= max_gap) or (-0.04 <= gap_left <= max_gap)):
+                    continue
+                group.append(b)
+                used.add(j)
+                changed = True
+                break
+        if len(group) == 1:
+            out.append(a)
+        else:
+            group.sort(key=lambda g: g.bbox[0])
+            parts: list[str] = []
+            for g in group:
+                t_s = g.jp_text.strip()
+                if not t_s:
+                    continue
+                if parts and parts[-1][-1].isascii() and parts[-1][-1].isalnum() and t_s[0].isascii() and t_s[0].isalnum():
+                    parts.append(" " + t_s)
+                else:
+                    parts.append(t_s)
+            out.append(Track(
+                id=a.id,
+                kind=a.kind,
+                start_ms=min(g.start_ms for g in group),
+                end_ms=max(g.end_ms for g in group),
+                bbox=(
+                    round(min(g.bbox[0] for g in group), 4),
+                    round(min(g.bbox[1] for g in group), 4),
+                    round(max(g.bbox[2] for g in group), 4),
+                    round(max(g.bbox[3] for g in group), 4),
+                ),
+                placement=a.placement,
+                speaker_style=a.speaker_style,
+                color_hex=a.color_hex,
+                color_mode=a.color_mode,
+                jp_text="".join(parts),
+                cn_text="",
+                ocr_conf=round(sum(g.ocr_conf for g in group) / len(group), 4),
+                rep_frame_idx=a.rep_frame_idx,
+                obs_count=sum(g.obs_count for g in group),
+                is_static_card=any(g.is_static_card for g in group),
+            ))
+    return sorted(out, key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
 
 
 def merge_multiline_tracks(
@@ -1693,6 +1834,7 @@ def run_det_track(
             dur_ms = tr.end_ms - tr.start_ms
             strong_visual_sub = (
                 tr.kind == "dialogue"
+                and _has_cjk_or_kana(txt)
                 and tr.obs_count >= 3
                 and dur_ms >= 350
                 and contrast >= 120.0
@@ -1765,7 +1907,7 @@ def run_det_track(
         ):
             decor_box_count += 1
             continue
-        if _is_stray_single_ascii_ghost(tr, prelim):
+        if _is_stray_single_ascii_ghost(tr, prelim) or _is_low_conf_latin_debris(tr, prelim):
             decor_box_count += 1
             continue
         filtered.append(tr)
@@ -1829,6 +1971,11 @@ def run_det_track(
     shake_absorbed = 0
     if not cfg.timing.skip_rec:
         polished, shake_absorbed = consolidate_shaking_fragments(polished)
+    polished = merge_horizontal_split_tracks(
+        polished,
+        time_tol_ms=160,
+        allow_monochrome=(cfg.color_policy == "monochrome"),
+    )
     polished = merge_multiline_tracks(
         polished,
         time_tol_ms=160,

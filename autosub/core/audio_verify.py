@@ -128,24 +128,71 @@ def _ensure_ct2_cuda_dlls() -> bool:
     return found_cublas
 
 
-def _discover_cached_whisper_models() -> list[str]:
-    """Return locally cached faster-whisper model names ordered by accuracy preference."""
-    found: set[str] = set()
-    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
-    if hf_hub.is_dir():
-        for child in hf_hub.iterdir():
-            if not child.is_dir() or not child.name.startswith("models--Systran--faster-whisper-"):
-                continue
-            snap_root = child / "snapshots"
-            if snap_root.is_dir() and any(snap_root.glob("*/model.bin")):
-                name = child.name.removeprefix("models--Systran--faster-whisper-")
-                if name:
-                    found.add(name)
+def _find_hf_snapshot(model_dir: Path) -> Path | None:
+    """Resolve the local snapshot directory containing `model.bin` inside an HF cache repo dir."""
+    refs_main = model_dir / "refs" / "main"
+    if refs_main.is_file():
+        try:
+            rev = refs_main.read_text(encoding="utf-8").strip()
+        except OSError:
+            rev = ""
+        if rev:
+            snap = model_dir / "snapshots" / rev
+            if (snap / "model.bin").is_file():
+                return snap
+    snap_root = model_dir / "snapshots"
+    if snap_root.is_dir():
+        for model_bin in sorted(snap_root.glob("*/model.bin")):
+            return model_bin.parent
+    return None
+
+
+def _discover_cached_whisper_models_map() -> dict[str, Path]:
+    """Return `{model_name: local_snapshot_dir}` scanning app dir, HF env vars, and default user cache."""
+    found: dict[str, Path] = {}
     local_root = get_app_root() / "models" / "whisper"
     if local_root.is_dir():
-        for child in local_root.iterdir():
+        for child in sorted(local_root.iterdir()):
             if child.is_dir() and (child / "model.bin").is_file():
-                found.add(child.name)
+                found.setdefault(child.name, child)
+
+    hf_hub_roots: list[Path] = []
+    env_hub = (os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
+    if env_hub:
+        hf_hub_roots.append(Path(env_hub))
+    env_hf = (os.environ.get("HF_HOME") or "").strip()
+    if env_hf:
+        hf_hub_roots.append(Path(env_hf) / "hub")
+    hf_hub_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+
+    seen_roots: set[str] = set()
+    for hf_hub in hf_hub_roots:
+        key = str(hf_hub).lower()
+        if key in seen_roots or not hf_hub.is_dir():
+            continue
+        seen_roots.add(key)
+        for child in sorted(hf_hub.iterdir()):
+            if not child.is_dir() or not child.name.startswith("models--Systran--faster-whisper-"):
+                continue
+            name = child.name.removeprefix("models--Systran--faster-whisper-")
+            if not name or name in found:
+                continue
+            snap = _find_hf_snapshot(child)
+            if snap is not None:
+                found[name] = snap
+    return found
+
+
+def _resolve_local_whisper_model_dir(model_name: str) -> Path | None:
+    """Return the exact local snapshot directory for `model_name`, or None if not cached locally."""
+    if not model_name:
+        return None
+    return _discover_cached_whisper_models_map().get(model_name)
+
+
+def _discover_cached_whisper_models() -> list[str]:
+    """Return locally cached faster-whisper model names ordered by accuracy preference."""
+    found = set(_discover_cached_whisper_models_map().keys())
     ordered = [m for m in _MODEL_PREF_ORDER if m in found]
     ordered.extend(sorted(found - set(ordered)))
     return ordered
@@ -214,12 +261,15 @@ def _to_phonetic_kana(text: str) -> str:
     clean = _strip_punct(text)
     if not clean:
         return ""
+    g2p_in = (text or "").replace("\\N", " ").strip()
     kana = ""
     if _has_pyopenjtalk():
         try:
             import pyopenjtalk
 
-            kana = pyopenjtalk.g2p(clean, kana=True) or ""
+            # Keep punctuation separators (e.g. "1,2,1,2") so G2P reads individual digits
+            # ("イチ，ニ，イチ，ニ") instead of collapsing them into "1212" ("センニヒヤクジユニ").
+            kana = pyopenjtalk.g2p(g2p_in, kana=True) or ""
         except Exception:
             kana = ""
     if not kana:
@@ -273,8 +323,8 @@ def phonetic_similarity(ocr_jp: str, asr_window: str) -> float:
     if not raw_ocr or not raw_asr:
         return 0.0
     raw_sim = _partial_ratio(raw_ocr, raw_asr)
-    kana_ocr = _to_phonetic_kana(raw_ocr)
-    kana_asr = _to_phonetic_kana(raw_asr)
+    kana_ocr = _to_phonetic_kana(ocr_jp)
+    kana_asr = _to_phonetic_kana(asr_window)
     kana_sim = _partial_ratio(kana_ocr, kana_asr) if (kana_ocr and kana_asr) else 0.0
     return max(raw_sim, kana_sim)
 
@@ -407,7 +457,7 @@ def align_asr_to_tracks(
             and 1 <= len(clean_jp) <= 3
             and _CJK_OR_KANA_RE.search(clean_jp)
             and tr.ocr_conf >= 0.75
-            and dur <= 650
+            and dur <= 750
             and asr_clean
         ):
             is_adjacent_bleed = False
@@ -525,19 +575,21 @@ def verify_tracks_with_whisper(
     compute_type = "float16" if use_device == "cuda" else "int8"
 
     chosen_model = status["default_model"] if (not model_size or model_size == "auto") else model_size
-    local_only = chosen_model in status["cached_models"]
+    local_dir = _resolve_local_whisper_model_dir(chosen_model)
+    model_ref = str(local_dir) if local_dir is not None else chosen_model
+    local_only = local_dir is not None
 
     if on_progress:
         on_progress(0.1, f"加载 Whisper ({chosen_model}/{use_device})…")
 
     try:
-        model = _get_whisper_model(chosen_model, use_device, compute_type, local_files_only=local_only)
+        model = _get_whisper_model(model_ref, use_device, compute_type, local_files_only=local_only)
     except Exception as exc:
         if use_device == "cuda":
             use_device = "cpu"
             compute_type = "int8"
             try:
-                model = _get_whisper_model(chosen_model, use_device, compute_type, local_files_only=local_only)
+                model = _get_whisper_model(model_ref, use_device, compute_type, local_files_only=local_only)
             except Exception as exc2:
                 return tracks, AudioVerifyReport(
                     enabled=False, model=chosen_model, device=use_device, compute_type=compute_type,
