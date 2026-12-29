@@ -38,6 +38,30 @@ from autosub.config.profiles import (
 )
 from autosub.core.ass_io import embed_multiborder, write_master_ass
 from autosub.core.audio_verify import verify_tracks_with_whisper, write_audio_verify_report
+
+
+def _build_audio_verify_ui_payload(tracks: list[Any], audio_rep: Any) -> dict[str, Any]:
+    """Attach compact mismatch rows to the Whisper summary dict for interactive UI timestamp seeking."""
+    data = dict(audio_rep.to_dict())
+    flagged: list[dict[str, Any]] = []
+    for t in tracks:
+        if getattr(t, "kind", "") == "decor" or getattr(t, "asr_status", "") != "mismatch":
+            continue
+        flagged.append({
+            "id": str(t.id),
+            "kind": str(t.kind),
+            "start_ms": int(t.start_ms),
+            "end_ms": int(t.end_ms),
+            "jp_text": str(t.jp_text or ""),
+            "asr_text": str(t.asr_text or ""),
+            "ocr_conf": round(float(t.ocr_conf or 0.0), 3),
+            "asr_sim": round(float(t.asr_sim or 0.0), 3),
+            "note": str(t.note or ""),
+        })
+        if len(flagged) >= 60:
+            break
+    data["flagged_tracks"] = flagged
+    return data
 from autosub.core.color import extract_subtitle_color
 from autosub.core.layout import _anchored_x, layout_tracks
 from autosub.core.models import DetBox
@@ -569,7 +593,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
                     stage=msg,
                 ),
             )
-            audio_rep_dict = audio_rep.to_dict()
+            audio_rep_dict = _build_audio_verify_ui_payload(tracks, audio_rep)
             av_txt = out_dir / f"{stem}_audio_verify.txt"
             write_audio_verify_report(tracks, audio_rep, av_txt)
             outputs.append(str(av_txt))
@@ -665,7 +689,12 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             )
 
         tracks_json = out_dir / f"{stem}.tracks.json"
-        export_tracks_json(tracks, meta, cfg, tracks_json, audio_verify=audio_rep_dict)
+        compact_av = (
+            {k: v for k, v in audio_rep_dict.items() if k != "flagged_tracks"}
+            if audio_rep_dict is not None
+            else None
+        )
+        export_tracks_json(tracks, meta, cfg, tracks_json, audio_verify=compact_av)
         outputs.append(str(tracks_json))
 
         preview_mp4 = ""

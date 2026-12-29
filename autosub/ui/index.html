@@ -878,6 +878,93 @@
       word-break: break-all;
     }
 
+    .audit-card {
+      margin-top: 10px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .audit-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .audit-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .audit-stats {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .audit-stat {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .audit-stat.ok { color: #15803d; border-color: #bbf7d0; background: #f0fdf4; }
+    .audit-stat.warn { color: #b45309; border-color: #fde68a; background: #fffbeb; }
+    .audit-stat.miss { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+    .audit-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+    .audit-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      padding: 5px 7px;
+      border-radius: 7px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .audit-ts-btn {
+      flex-shrink: 0;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--accent);
+      background: transparent;
+      color: var(--accent);
+      cursor: pointer;
+    }
+    .audit-ts-btn:hover { background: var(--accent); color: #fff; }
+    .audit-badge {
+      flex-shrink: 0;
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: #fef3c7;
+      color: #92400e;
+    }
+    .audit-badge.miss { background: #fee2e2; color: #991b1b; }
+    .audit-badge.prop { background: #e0f2fe; color: #075985; }
+    .audit-text {
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .audit-clean {
+      font-size: 12px;
+      color: #15803d;
+    }
   </style>
 </head>
 <body>
@@ -1063,6 +1150,8 @@
           <button id="openDirBtn" class="btn" type="button">打开输出文件夹</button>
           <div id="outputChips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
         </div>
+
+        <div id="auditCard" class="audit-card" style="display:none;"></div>
 
         <details class="log-box">
           <summary>运行详情日志</summary>
@@ -2046,6 +2135,127 @@
       });
     });
 
+    function fmtAuditTs(ms) {
+      const sec = Math.max(0, Number(ms) || 0) / 1000;
+      const m = Math.floor(sec / 60);
+      const s = sec - m * 60;
+      return `${String(m).padStart(2, "0")}:${s.toFixed(2).padStart(5, "0")}`;
+    }
+
+    function seekPlayerToMs(ms) {
+      const sec = Math.max(0, (Number(ms) || 0) / 1000);
+      const p = $("player");
+      if (!p.getAttribute("src") && currentVideoPath) {
+        loadPlayer(currentVideoPath, "原片回放（点击时间点跳转）");
+      }
+      setPreviewMode("video");
+      if (p.readyState >= 1) {
+        p.currentTime = sec;
+        p.play().catch(() => {});
+      } else {
+        p.addEventListener("loadedmetadata", () => {
+          p.currentTime = sec;
+          p.play().catch(() => {});
+        }, { once: true });
+      }
+    }
+
+    function renderAudioVerifyPanel(av) {
+      const card = $("auditCard");
+      if (!card) return;
+      card.innerHTML = "";
+      if (!av || !av.enabled) {
+        card.style.display = "none";
+        return;
+      }
+      const head = document.createElement("div");
+      head.className = "audit-head";
+      const title = document.createElement("span");
+      title.className = "audit-title";
+      title.textContent = `Whisper 语音校验 · ${av.model || "auto"} (${av.device || "-"})`;
+      head.appendChild(title);
+
+      const stats = document.createElement("div");
+      stats.className = "audit-stats";
+      const flagged = Array.isArray(av.flagged_tracks) ? av.flagged_tracks : [];
+      const missed = Array.isArray(av.missed_segments) ? av.missed_segments : [];
+      const addPill = (txt, cls) => {
+        const s = document.createElement("span");
+        s.className = "audit-stat" + (cls ? " " + cls : "");
+        s.textContent = txt;
+        stats.appendChild(s);
+      };
+      addPill(`匹配 ${av.matched || 0}`, "ok");
+      addPill(`分歧 ${av.mismatched || 0}`, (av.mismatched || 0) > 0 ? "warn" : "");
+      addPill(`无声 ${av.silent || 0}`, "");
+      addPill(`疑似漏轴 ${missed.length}`, missed.length > 0 ? "miss" : "");
+      head.appendChild(stats);
+      card.appendChild(head);
+
+      if (!flagged.length && !missed.length) {
+        const ok = document.createElement("div");
+        ok.className = "audit-clean";
+        ok.textContent = "全部有声台词均与语音一致，未发现分歧或疑似漏轴。";
+        card.appendChild(ok);
+        card.style.display = "flex";
+        return;
+      }
+
+      const list = document.createElement("div");
+      list.className = "audit-list";
+      flagged.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "audit-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "audit-ts-btn";
+        btn.textContent = fmtAuditTs(item.start_ms);
+        btn.title = "点击跳转播放器到该时间点";
+        btn.addEventListener("click", () => seekPlayerToMs(item.start_ms));
+        row.appendChild(btn);
+
+        const isProp = String(item.note || "").includes("道具字");
+        const badge = document.createElement("span");
+        badge.className = "audit-badge" + (isProp ? " prop" : "");
+        badge.textContent = isProp ? "疑似道具字" : "疑似分歧";
+        row.appendChild(badge);
+
+        const txt = document.createElement("span");
+        txt.className = "audit-text";
+        txt.textContent = `OCR「${item.jp_text || ""}」 | ASR「${item.asr_text || ""}」`;
+        txt.title = txt.textContent;
+        row.appendChild(txt);
+        list.appendChild(row);
+      });
+
+      missed.forEach((seg) => {
+        const row = document.createElement("div");
+        row.className = "audit-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "audit-ts-btn";
+        btn.textContent = fmtAuditTs(seg.start_ms);
+        btn.title = "点击跳转播放器到该时间点";
+        btn.addEventListener("click", () => seekPlayerToMs(seg.start_ms));
+        row.appendChild(btn);
+
+        const badge = document.createElement("span");
+        badge.className = "audit-badge miss";
+        badge.textContent = "疑似漏轴";
+        row.appendChild(badge);
+
+        const txt = document.createElement("span");
+        txt.className = "audit-text";
+        txt.textContent = `ASR「${seg.text || ""}」`;
+        txt.title = txt.textContent;
+        row.appendChild(txt);
+        list.appendChild(row);
+      });
+
+      card.appendChild(list);
+      card.style.display = "flex";
+    }
+
     async function pollStatus(jobId) {
       try {
         const res = await fetch("/api/status?job_id=" + encodeURIComponent(jobId));
@@ -2085,6 +2295,7 @@
           if (st.preview_mp4) {
             loadPlayer(st.preview_mp4, "成片预览（刚生成）");
           }
+          renderAudioVerifyPanel(st.summary && st.summary.audio_verify);
         }
       } catch (e) {
         clearInterval(pollTimer);
@@ -2119,6 +2330,7 @@
       $("runBtn").disabled = true;
       $("runBtn").textContent = "正在打轴…";
       $("outputsRow").style.display = "none";
+      $("auditCard").style.display = "none";
       $("progressBar").style.width = "3%";
       $("progressPct").textContent = "3%";
       $("progressStage").textContent = "正在启动任务…";

@@ -48,6 +48,7 @@ _SHORT_ASCII_ALPHA_RE = re.compile(r"^[A-Za-z]{2,4}$")
 _LANDOLT_RING_RE = re.compile(r"^[COo0c〇○●◎]+$")
 _PURE_LATIN_GIB_RE = re.compile(r"^[A-Za-z0-9\s\.\-_,:;!?'\"`~]+$")
 _SUSPECT_ELLIPSIS_MISREAD_RE = re.compile(r"^[08oO°。〇○●・･\.]{2,4}$")
+_TINY_ZERO_PROP_RE = re.compile(r"^[0oO〇○●]{2,4}$")
 
 
 def _is_landolt_ring_prop(txt: str) -> bool:
@@ -79,6 +80,27 @@ def _is_tiny_concurrent_digit_glitch(tr: Track, peers: list[Track]) -> bool:
         and (o.bbox[2] - o.bbox[0]) >= 0.25
         and o.start_ms < tr.end_ms - 40
         and tr.start_ms < o.end_ms - 40
+        for o in peers
+    )
+
+
+def _is_tiny_concurrent_zero_prop(tr: Track, peers: list[Track]) -> bool:
+    """Drop tiny round-prop hallucinations ('000'/'00', e.g. pushpins) concurrent with a wide JP dialogue."""
+    if tr.kind != "dialogue":
+        return False
+    if not _TINY_ZERO_PROP_RE.match(tr.jp_text.strip()):
+        return False
+    wn = tr.bbox[2] - tr.bbox[0]
+    hn = tr.bbox[3] - tr.bbox[1]
+    if wn > 0.10 or hn > 0.055:
+        return False
+    dur_ms = max(1, tr.end_ms - tr.start_ms)
+    return any(
+        o is not tr
+        and o.kind == "dialogue"
+        and _has_cjk_or_kana(o.jp_text)
+        and (o.bbox[2] - o.bbox[0]) >= 0.25
+        and (min(tr.end_ms, o.end_ms) - max(tr.start_ms, o.start_ms)) >= dur_ms * 0.50
         for o in peers
     )
 
@@ -241,6 +263,10 @@ def _cjk_char_ratio(txt: str) -> tuple[int, float]:
     return n, n / float(len(s))
 
 
+def _has_latin_diacritic_or_backtick(s: str) -> bool:
+    return any((0x00C0 <= ord(ch) <= 0x024F) or ch == "`" for ch in s)
+
+
 def _should_accept_secondary_ocr(orig_txt: str, orig_conf: float, sec_txt: str, sec_conf: float) -> bool:
     """Adopt secondary recognizer result only on clear confidence/script improvement with length-drop guard."""
     st = (sec_txt or "").strip()
@@ -249,6 +275,12 @@ def _should_accept_secondary_ocr(orig_txt: str, orig_conf: float, sec_txt: str, 
         return False
     if st == ot:
         return sec_conf > orig_conf + 0.04
+    # Reject European diacritic/backtick junk (e.g. '`ö', '`ü') when secondary has zero CJK/kana.
+    if (not _has_cjk_or_kana(st)) and _has_latin_diacritic_or_backtick(st):
+        return False
+    # Never upgrade a low-conf 1-char non-CJK glitch ('I', 'O') to a 1-char token unless ultra-confident.
+    if (not _has_cjk_or_kana(ot)) and orig_conf < 0.45 and len(ot) <= 1 and len(st) <= 1 and sec_conf < 0.90:
+        return False
     suspect_lat = _is_suspect_latin_ocr(ot)
     # Guard against symbol-dropping models (e.g., '○○と○○が' -> 'とが' at conf=1.00)
     if (not suspect_lat) and len(ot) >= 4 and len(st) < len(ot) * 0.65:
@@ -1886,7 +1918,7 @@ def run_det_track(
         if tr.kind == "dialogue" and _pure_ui_op_re.match(txt) and (tr.color_mode == "uncolored" or len(txt) == 1):
             decor_box_count += 1
             continue
-        if _is_tiny_concurrent_digit_glitch(tr, prelim):
+        if _is_tiny_concurrent_digit_glitch(tr, prelim) or _is_tiny_concurrent_zero_prop(tr, prelim):
             decor_box_count += 1
             continue
         if tr.kind == "dialogue" and len(txt) == 1 and _RHYTHM_SYM_RE.match(txt):

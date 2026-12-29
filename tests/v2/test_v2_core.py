@@ -3206,5 +3206,69 @@ class TestCycle3TimingAndDebrisFixes(unittest.TestCase):
         self.assertFalse(_is_low_conf_latin_debris(t_hi, peers))
 
 
+class TestCycle4HardeningAndUiAudit(unittest.TestCase):
+    def test_secondary_ocr_rejects_diacritic_gibberish_and_low_conf_single_char_upgrade(self):
+        from autosub.timing.det_track import _should_accept_secondary_ocr
+
+        self.assertFalse(_should_accept_secondary_ocr("O", 0.34, "`ö", 0.65))
+        self.assertFalse(_should_accept_secondary_ocr("O", 0.34, "`ü", 0.59))
+        self.assertFalse(_should_accept_secondary_ocr("I", 0.37, "二", 0.83))
+        self.assertTrue(_should_accept_secondary_ocr("材!", 0.49, "オラ!", 0.81))
+        self.assertTrue(_should_accept_secondary_ocr("TEUPT", 0.60, "テスト", 0.78))
+        self.assertTrue(_should_accept_secondary_ocr("I", 0.37, "死", 0.95))
+
+    def test_tiny_concurrent_zero_prop_filter_drops_pushpins_keeps_real_numbers(self):
+        from autosub.timing.det_track import _is_tiny_concurrent_zero_prop
+
+        t_dlg = Track("t1", "dialogue", 30500, 32000, (0.20, 0.70, 0.80, 0.80), jp_text="分析済みなんだよ", ocr_conf=0.98)
+        t_pins = Track("t2", "dialogue", 30880, 31620, (0.529, 0.789, 0.599, 0.829), jp_text="000", ocr_conf=0.93)
+        t_real_num = Track("t3", "dialogue", 30880, 31620, (0.529, 0.789, 0.599, 0.829), jp_text="35000", ocr_conf=0.93)
+        t_ellipsis = Track("t4", "dialogue", 30880, 31620, (0.529, 0.789, 0.599, 0.829), jp_text="…", ocr_conf=0.98)
+        t_solo = Track("t5", "dialogue", 40000, 41000, (0.529, 0.789, 0.599, 0.829), jp_text="000", ocr_conf=0.93)
+        peers = [t_dlg, t_pins, t_real_num, t_ellipsis, t_solo]
+        self.assertTrue(_is_tiny_concurrent_zero_prop(t_pins, peers))
+        self.assertFalse(_is_tiny_concurrent_zero_prop(t_real_num, peers))
+        self.assertFalse(_is_tiny_concurrent_zero_prop(t_ellipsis, peers))
+        self.assertFalse(_is_tiny_concurrent_zero_prop(t_solo, peers))
+
+    def test_ui_serves_whisper_audit_panel_and_formats_flagged_tracks(self):
+        import threading
+        import urllib.request
+        from autosub.core.audio_verify import AudioVerifyReport
+        from autosub.ui_server import _build_audio_verify_ui_payload, create_ui_server
+
+        t_ok = Track("t1", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8), jp_text="おはよう", ocr_conf=0.99, asr_status="match")
+        t_mis = Track(
+            "t2", "dialogue", 1000, 2000, (0.2, 0.7, 0.8, 0.8),
+            jp_text="アイス", ocr_conf=0.92, asr_text="電子レンジ", asr_status="mismatch", asr_sim=0.10,
+            note="[语音疑似画面道具字]",
+        )
+        t_sil = Track("t3", "dialogue", 2000, 2500, (0.2, 0.7, 0.8, 0.8), jp_text="…", ocr_conf=0.98, asr_status="silent")
+        rep = AudioVerifyReport(
+            enabled=True, model="large-v3", device="cuda", compute_type="float16",
+            elapsed_sec=1.2, total_checked=3, matched=1, mismatched=1, silent=1,
+            missed_segments=[{"start_ms": 5000, "end_ms": 6200, "text": "本当に？", "avg_logprob": -0.2}],
+        )
+        payload = _build_audio_verify_ui_payload([t_ok, t_mis, t_sil], rep)
+        self.assertEqual(len(payload["flagged_tracks"]), 1)
+        item = payload["flagged_tracks"][0]
+        for k in ("id", "kind", "start_ms", "end_ms", "jp_text", "asr_text", "ocr_conf", "asr_sim", "note"):
+            self.assertIn(k, item)
+        self.assertEqual(item["jp_text"], "アイス")
+
+        srv = create_ui_server(host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+            self.assertIn('id="auditCard"', html)
+            self.assertIn("renderAudioVerifyPanel", html)
+            self.assertIn("seekPlayerToMs", html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
