@@ -1976,11 +1976,42 @@ class TestUniversalAndTranslate(unittest.TestCase):
             tmp = Path(td)
             _write_portable_launchers(tmp)
             _write_local_cuda_launchers(tmp, tmp)
-            for name in ("启动打轴机.bat", "5070Ti_CUDA_启动打轴机.bat"):
+            for name in ("启动打轴机.bat", "本地Python_启动打轴机.bat"):
                 content = (tmp / name).read_text(encoding="utf-8")
                 self.assertIn("-m autosub ui", content)
                 self.assertIn("if errorlevel 1", content)
                 self.assertIn("pause", content)
+
+    def test_open_source_hygiene_no_machine_paths_or_dotenv_in_clean_zip(self):
+        import tempfile, zipfile
+        from autosub.packaging.build_portable import _zip_dir
+
+        autosub_root = Path(__file__).resolve().parents[2] / "autosub"
+        banned = ("GPTSoVits312", "5070Ti", "神成惠", "8LVA")
+        for py in autosub_root.rglob("*.py"):
+            txt = py.read_text(encoding="utf-8")
+            for tok in banned:
+                self.assertNotIn(tok, txt, f"Found personal/machine token {tok!r} in {py}")
+
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td) / "pkg"
+            (stage / "autosub").mkdir(parents=True)
+            (stage / "dropped_videos").mkdir(parents=True)
+            (stage / "autosub" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            (stage / ".env").write_text("GEMINI_API_KEY=SECRET\n", encoding="utf-8")
+            (stage / ".env.local").write_text("GEMINI_API_KEY=LOCAL\n", encoding="utf-8")
+            (stage / ".env.example").write_text("GEMINI_API_KEY=\n", encoding="utf-8")
+            (stage / "dropped_videos" / "clip.mp4").write_bytes(b"mp4")
+
+            clean_zip = Path(td) / "clean.zip"
+            _zip_dir(stage, clean_zip)
+            with zipfile.ZipFile(clean_zip, "r") as zf:
+                names = set(zf.namelist())
+            self.assertIn("pkg/autosub/ok.py", names)
+            self.assertIn("pkg/.env.example", names)
+            self.assertNotIn("pkg/.env", names)
+            self.assertNotIn("pkg/.env.local", names)
+            self.assertFalse(any("dropped_videos" in n for n in names))
 
     def test_ui_server_upload_dropped_video_and_rejects_bad_ext(self):
         import json, tempfile, threading, urllib.error, urllib.parse, urllib.request

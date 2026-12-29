@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Zero-dependency local desktop UI server for AutoSubtitle v2 (stdlib ThreadingHTTPServer).
 
-Works identically in the local RTX 5070 Ti CUDA environment and the Python 3.12 Embeddable
+Works identically across NVIDIA CUDA, DirectML, CPU, and the Python 3.12 Embeddable
 portable green package. Opens in the system default browser by default (with optional `--app` desktop window).
 """
 from __future__ import annotations

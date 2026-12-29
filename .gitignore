@@ -1,33 +1,30 @@
-.history
-Temp
-test
-.vscode/settings.json
-__pycache__
-build
-dist
-C
-AutoSubtitle-Build
-Pipfile*
-config/*
-!config/parako_vertical.txt
-!config/font_library.json
-# M1 位置扰动验收视频（24MB，脚本会自动重新生成，不入库）
-tests/real/_shift400.mp4
-# M2 ONNX 模型与 M3 whisper.cpp 后端/模型（用 tools/fetch_*_models.py 重新获取）
+# 模型与本地二进制（通过 tools/fetch_models.py 拉取或解压便携包获取）
 models/
-# M4 API 密钥只放本地 .env，占位示例可入库
+bin/
+
+# 本地 API 密钥（绝对不要提交真实 Key！仅保留 .env.example）
 .env
 .env.*
 !.env.example
-# 第二十一轮：PyInstaller 产物目录（314MB，换机器用 AutoSubtitle.spec 重打包）
-build_dist/
-build_work/
-build_*/
+
+# 打包产物与构建缓存
+dist/
 dist_*/
-.venv/
-*.py[cod]
+build/
+build_*/
+*.egg-info/
 *.spec.bak
-_tmp*/
+
+# 运行时导入与临时文件
 dropped_videos/
+_tmp*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.vscode/settings.json
+.history/
+
+# 系统文件
 .DS_Store
 Thumbs.db

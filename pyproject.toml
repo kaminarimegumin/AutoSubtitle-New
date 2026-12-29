@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autosubtitle"
+version = "2.0.0"
+description = "Universal local anime subtitle timing, direct color sampling & typesetting studio"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy<2.3",
+    "opencv-python-headless>=4.9",
+    "httpx>=0.27",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+cpu = ["onnxruntime>=1.19"]
+dml = ["onnxruntime-directml>=1.19; sys_platform == 'win32'"]
+cuda = ["onnxruntime-gpu>=1.19"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+autosub = "autosub.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["autosub*"]
+
+[tool.setuptools.package-data]
+autosub = [
+    "ui/*.html",
+    "config/profiles/*.json",
+]

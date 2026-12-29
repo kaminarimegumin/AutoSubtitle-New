@@ -1,3 +1,3 @@
-"""AutoSubtitle v2 — JackBlock Chaogao-first subtitle timing & typesetting engine."""
+"""AutoSubtitle v2 — Universal local anime subtitle timing & typesetting studio."""
 
 __version__ = "2.0.0"

@@ -44,12 +44,6 @@ def resolve_model_path(explicit: str, *rel_candidates: str) -> str:
             cp = root / rel
             if cp.exists():
                 return str(cp)
-    # Dev-only last fallback for sibling sandbox folder (never required in packaged builds)
-    dev_sandbox = get_app_root().parent / "_p0b_v6_sandbox" / "models"
-    for rel in rel_candidates:
-        cp = dev_sandbox / Path(rel).name
-        if cp.exists():
-            return str(cp)
     # Return canonical relative target so error messages stay readable
     if rel_candidates:
         return str(get_app_root() / rel_candidates[0])
