@@ -1218,8 +1218,12 @@ class TestUniversalAndTranslate(unittest.TestCase):
             cfg = load_profile(key)
             self.assertEqual(cfg.profile_key, key)
             self.assertEqual(cfg.timing.rec_recheck_conf, 0.92)
-            # No OCR typo corrections inside built-in glossaries
-            for bad in ("富極", "サイデー", "さつすが"):
+            # No OCR typo corrections or one-off/arc-only entries inside built-in glossaries
+            for bad in (
+                "富極", "サイデー", "さつすが",
+                "家家写楽", "八本勝馬", "嘘松実里", "星立ヴィ蘭高校",
+                "白黒の迷宮編", "アヌビス", "ホルス", "双角王", "フェン",
+            ):
                 self.assertNotIn(bad, cfg.translation.glossary)
         fc = load_profile("flag_chan", orientation="vertical")
         self.assertEqual(fc.color_policy, "direct_sample")
@@ -1818,13 +1822,20 @@ class TestUniversalAndTranslate(unittest.TestCase):
 
     def test_runtime_paths_resolve_models_and_binaries_without_hardcoding(self):
         from autosub.config.schema import TimingConfig
-        from autosub.runtime_paths import resolve_binary
+        from autosub.runtime_paths import get_app_root, resolve_binary
         tc = TimingConfig()
         self.assertNotIn("_p0b_v6_sandbox", tc.det_model)
         self.assertNotIn("_p0b_v6_sandbox", tc.rec_model)
-        self.assertTrue(Path(tc.det_model).exists())
-        self.assertTrue(Path(tc.rec_model).exists())
-        self.assertTrue(Path(tc.rec_dict).exists())
+        self.assertTrue(tc.det_model.endswith("PP-OCRv6_det_small.onnx"))
+        self.assertTrue(tc.rec_dict.endswith("ppocrv6_dict.txt"))
+        self.assertTrue(
+            tc.rec_model.endswith("PP-OCRv6_rec_medium.onnx")
+            or tc.rec_model.endswith("PP-OCRv6_rec_small.onnx")
+        )
+        if (get_app_root() / "models" / "ppocrv6").is_dir():
+            self.assertTrue(Path(tc.det_model).exists())
+            self.assertTrue(Path(tc.rec_model).exists())
+            self.assertTrue(Path(tc.rec_dict).exists())
         ffp = resolve_binary("ffprobe")
         self.assertTrue(bool(ffp))
 
@@ -1896,8 +1907,9 @@ class TestUniversalAndTranslate(unittest.TestCase):
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+            html = opener.open(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
             self.assertIn("AutoSubtitle v2", html)
             self.assertIn("灰风字幕组", html)
             self.assertNotIn("本地打轴 · 原色取色 · 智能防撞字", html)
