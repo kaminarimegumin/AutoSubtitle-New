@@ -641,13 +641,18 @@ class TestUniversalAndTranslate(unittest.TestCase):
         gen_prompt = export_web_prompt_pack(tracks, load_profile("generic_horizontal_white"))
         self.assertNotIn("超能力高校", gen_prompt)
         self.assertNotIn("富樫", gen_prompt)
-        pk_prompt = export_web_prompt_pack(tracks, load_profile("parako"))
+        pk_cfg = load_profile("parako")
+        pk_prompt = export_web_prompt_pack(tracks, pk_cfg)
         self.assertIn("超能力高校", pk_prompt)
         self.assertIn("黑井正义", pk_prompt)
         self.assertIn("暗川理子", pk_prompt)
-        self.assertIn("常用说话人设定", pk_prompt)
+        self.assertNotIn("常用说话人设定", pk_prompt)
         self.assertNotIn("OCR 修正", pk_prompt)
         self.assertNotIn("富極", pk_prompt)
+        # Optional persona is injected only when explicitly filled in
+        from autosub.config.schema import PaletteEntry
+        pk_cfg.palette = [PaletteEntry("测试角色#正文#1", "#F8FF4D", "&H004DFFF8", persona="吐槽役")]
+        self.assertIn("常用说话人设定", export_web_prompt_pack(tracks, pk_cfg))
 
     def test_low_conf_multicrop_recheck_fixes_single_frame_misread(self):
         cfg = load_profile("parako_vertical_jackblock")
@@ -1222,7 +1227,10 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertTrue(fc.classifier.require_dark_outline)
         self.assertFalse(fc.classifier.enable_top_notes)
         self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
-        self.assertGreaterEqual(len(fc.palette), 6)
+        self.assertEqual(fc.palette, [])
+        self.assertEqual(load_profile("parako").palette, [])
+        self.assertEqual(load_profile("hunxue_wanshiwu").palette, [])
+        self.assertEqual(len(load_profile("parako_vertical_jackblock").palette), 11)
         self.assertEqual(fc.classifier.opening_title_sec, 0.0)
         fc_h = load_profile("flag_chan", orientation="horizontal")
         self.assertFalse(fc_h.is_vertical)

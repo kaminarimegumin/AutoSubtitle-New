@@ -26,8 +26,8 @@ BUILTIN_PROFILES: tuple[str, ...] = ("flag_chan", "parako", "hunxue_wanshiwu", "
 
 _PROFILE_ALIASES: dict[str, tuple[str, Literal["vertical", "horizontal"], dict[str, Any] | None]] = {
     "flag_chan_vertical": ("flag_chan", "vertical", None),
-    "parako_vertical_jackblock": ("parako", "vertical", None),
-    "parako_horizontal_jackblock": ("parako", "horizontal", None),
+    "parako_vertical_jackblock": ("parako", "vertical", {"_legacy_palette_file": "_legacy_parako_palette.json"}),
+    "parako_horizontal_jackblock": ("parako", "horizontal", {"_legacy_palette_file": "_legacy_parako_palette.json"}),
     "generic_vertical_auto": ("universal", "vertical", None),
     "generic_horizontal_auto": ("universal", "horizontal", None),
     "generic_horizontal_white": (
@@ -166,6 +166,11 @@ def load_profile(
 
     if alias_overrides:
         data = _deep_merge(data, alias_overrides)
+    leg_pal_file = data.pop("_legacy_palette_file", None)
+    if leg_pal_file:
+        lp = PROFILES_DIR / str(leg_pal_file)
+        if lp.is_file():
+            data["palette"] = json.loads(lp.read_text(encoding="utf-8"))
     if overrides:
         data = _deep_merge(data, overrides)
 

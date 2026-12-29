@@ -1,0 +1,13 @@
+[
+  {"style_name": "多多光#正文#1", "hex_rgb": "#05C8C7", "ass_bgr": "&H00C7C805"},
+  {"style_name": "黑井正义#正文#1", "hex_rgb": "#F97F58", "ass_bgr": "&H00587FF9"},
+  {"style_name": "暗川理子#正文#1", "hex_rgb": "#FB7EDD", "ass_bgr": "&H00DD7EFB"},
+  {"style_name": "洋红#正文#1", "hex_rgb": "#F427B8", "ass_bgr": "&H00B827F4"},
+  {"style_name": "紫色#正文#1", "hex_rgb": "#CA54F9", "ass_bgr": "&H00F954CA"},
+  {"style_name": "红色#正文#1", "hex_rgb": "#F62738", "ass_bgr": "&H003827F6"},
+  {"style_name": "蓝色#正文#1", "hex_rgb": "#2A9DF7", "ass_bgr": "&H00F79D2A"},
+  {"style_name": "深蓝#正文#1", "hex_rgb": "#5653FA", "ass_bgr": "&H00FA5356"},
+  {"style_name": "绿色#正文#1", "hex_rgb": "#3FFC6E", "ass_bgr": "&H006EFC3F"},
+  {"style_name": "黄绿#正文#1", "hex_rgb": "#B2FF54", "ass_bgr": "&H0054FFB2"},
+  {"style_name": "暖黄#正文#1", "hex_rgb": "#FFFF70", "ass_bgr": "&H0070FFFF"}
+]

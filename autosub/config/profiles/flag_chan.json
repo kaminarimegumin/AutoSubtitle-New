@@ -19,18 +19,7 @@
     "dialogue_y_range": [0.68, 0.98],
     "face_flip_y_thresh": 0.50
   },
-  "palette": [
-    {"style_name": "死亡Flag#正文#1", "hex_rgb": "#F8FF4D", "ass_bgr": "&H004DFFF8", "persona": "废柴死神少女(死神No.269)，心软善良用敬语；叫男主「路人男」，叫神「神大人」"},
-    {"style_name": "神大人#正文#1", "hex_rgb": "#FAFFAD", "ass_bgr": "&H00ADFFFA", "persona": "随性跳脱的造物主；叫死亡Flag「死神No.269」，叫生存Flag「天使No.11」，叫男主「路人男」"},
-    {"style_name": "路人男#正文#1", "hex_rgb": "#45ABF4", "ass_bgr": "&H00F4AB45", "persona": "普通高中生男主(モブ男)，温柔爱吐槽；固定叫死亡Flag「Flag酱」，叫「生存Flag」「神大人」"},
-    {"style_name": "生存Flag#正文#1", "hex_rgb": "#5CFFC3", "ass_bgr": "&H00C3FF5C", "persona": "高傲毒舌抖S天使(天使No.11)；叫死亡Flag「死神No.269/不成器的死亡Flag/你这货」，叫男主「路人男/你这货」"},
-    {"style_name": "恋爱Flag#正文#1", "hex_rgb": "#F29CEC", "ass_bgr": "&H00EC9CF2", "persona": "可爱腹黑吃瓜少女；亲昵称呼「死酱」「生酱」「毁灭君」，叫男主「路人男君」，叫神「神大人」"},
-    {"style_name": "失恋Flag#正文#1", "hex_rgb": "#8AF6FE", "ass_bgr": "&H00FEF68A", "persona": "独占欲强的重女系；唯一固定叫男主「路人君」，叫生存Flag「生酱/小不点」，叫恶魔「芬」"},
-    {"style_name": "死神No.1#正文#1", "hex_rgb": "#D00A80", "ass_bgr": "&H00800AD0", "persona": "暗黑执念系精英死神；冷酷直呼「死神No.269」「天使No.11」，称男主「程序「路人男」」，叫神「神大人/父亲大人」"},
-    {"style_name": "芬#正文#1", "hex_rgb": "#E2471D", "ass_bgr": "&H001D47E2", "persona": "自称「恶魔特工队长『芬』」，傲娇中二；称天界角色「天界人们/你这家伙」，称人类「人类/笨蛋们」"},
-    {"style_name": "毁灭Flag#正文#1", "hex_rgb": "#15DABD", "ass_bgr": "&H00BDDA15", "persona": "赎罪系冷面后辈；统一叫死亡/生存等为「前辈/前辈们」，叫兄长「哥哥」"},
-    {"style_name": "司令官死神#正文#1", "hex_rgb": "#A3FF8D", "ass_bgr": "&H008DFF3A", "persona": "天界行动指挥，语气干练；叫死亡Flag「死神No.269」，敬称「神大人」"}
-  ],
+  "palette": [],
   "translation": {
     "series_name": "《全力回避 Flag 酱》",
     "style_instructions": "自然流畅的日常动画口语中文（主线篇保持剧情严肃与情绪张力）；句尾不要加句号 `。`；换行适中（短句不切太碎，长句不硬撑一整行，语义停顿处用 `\\N`）。务必严格区分不同角色对同一人的称呼：①对死亡Flag：路人男叫「Flag酱」，恋爱Flag叫「死酱」，神/死神No.1/生存Flag/司令叫「死神No.269」（生存Flag常骂「你这货/不成器的死亡Flag」），毁灭Flag叫「前辈」，低龄角色叫「大姐姐们」；②对男主：死亡Flag/神/生存Flag叫「路人男」，恋爱Flag叫「路人男君」，失恋Flag固定叫「路人君」；③对生存Flag：恋爱/失恋Flag叫「生酱」，神/死神No.1叫「天使No.11」；④对神：天界众人敬称「神大人」，死亡Flag用敬语「您」。",

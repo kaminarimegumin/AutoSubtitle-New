@@ -50,19 +50,7 @@
       "margin_v": 160
     }
   },
-  "palette": [
-    {"style_name": "多多光#正文#1", "hex_rgb": "#05C8C7", "ass_bgr": "&H00C7C805", "persona": "常驻核心学生，冷静吐槽担当；直呼「黑井」，称前辈「灵也前辈/新二前辈」"},
-    {"style_name": "黑井正义#正文#1", "hex_rgb": "#F97F58", "ass_bgr": "&H00587FF9", "persona": "核心男主，热血直率常被整蛊；叫多多光「阿光」，叫暗川理子「小理子」"},
-    {"style_name": "暗川理子#正文#1", "hex_rgb": "#FB7EDD", "ass_bgr": "&H00DD7EFB", "persona": "地雷系人气少女，反差感强，常自谦「我这种人」"},
-    {"style_name": "平均#正文#1", "hex_rgb": "#95BFD2", "ass_bgr": "&H00D2BF95", "persona": "口癖高频「平均」，写信称多多光「亲爱的光」"},
-    {"style_name": "洋红#正文#1", "hex_rgb": "#F427B8", "ass_bgr": "&H00B827F4"},
-    {"style_name": "紫色#正文#1", "hex_rgb": "#CA54F9", "ass_bgr": "&H00F954CA"},
-    {"style_name": "红色#正文#1", "hex_rgb": "#F62738", "ass_bgr": "&H003827F6"},
-    {"style_name": "蓝色#正文#1", "hex_rgb": "#2A9DF7", "ass_bgr": "&H00F79D2A"},
-    {"style_name": "深蓝#正文#1", "hex_rgb": "#5653FA", "ass_bgr": "&H00FA5356"},
-    {"style_name": "绿色#正文#1", "hex_rgb": "#3FFC6E", "ass_bgr": "&H006EFC3F"},
-    {"style_name": "暖黄#正文#1", "hex_rgb": "#FFFF70", "ass_bgr": "&H0070FFFF"}
-  ],
+  "palette": [],
   "translation": {
     "series_name": "《超能力高校》",
     "style_instructions": "自然、地道、好笑的二次元短剧口语中文，吐槽干脆利落；句尾不要加句号 `。`；换行适中（短句不切太碎，长句不硬撑一整行，语义停顿处用 `\\N`）；遇到谐音双关/冷梗可在 `note` 字段写一句极简译注候选。称呼按角色关系区分：黑井正义叫多多光「阿光」、叫暗川理子「小理子」，多多光直呼「黑井」，后辈叫「多多前辈/部长」，家家写乐敬称「多多先生/黑井先生」，八本胜马保留方言口吻（自称「咱」、对方「恁」）。",

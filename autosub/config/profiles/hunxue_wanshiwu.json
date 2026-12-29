@@ -19,15 +19,7 @@
     "dialogue_y_range": [0.68, 0.98],
     "face_flip_y_thresh": 0.50
   },
-  "palette": [
-    {"style_name": "影千夜#正文#1", "hex_rgb": "#E51C32", "ass_bgr": "&H00321CE5", "persona": "吸血鬼×僵尸，阴角吐槽役男主；直呼「冰雨」「希迪」，嘴硬心软"},
-    {"style_name": "冰雨#正文#1", "hex_rgb": "#1B2D5E", "ass_bgr": "&H005E2D1B", "persona": "雪女×康娜卡姆依，傲娇易吃醋女主；亲昵简称直呼男主「千夜」"},
-    {"style_name": "希迪#正文#1", "hex_rgb": "#E0F44D", "ass_bgr": "&H004DF4E0", "persona": "狼人×荷鲁斯，爽朗可靠伙伴；常叫全名「影千夜」，直呼「冰雨」「佐藤」"},
-    {"style_name": "响#正文#1", "hex_rgb": "#F0B1E8", "ass_bgr": "&H00E8B1F0", "persona": "影千夜妹妹(ヒビキ)，活泼护短；叫影千夜「小影」，叫兄长「哥」"},
-    {"style_name": "兄长#正文#1", "hex_rgb": "#9A9AE8", "ass_bgr": "&H00E89A9A", "persona": "过去篇哥哥；叫妹妹「响」，叫影千夜「影」"},
-    {"style_name": "康娜#正文#1", "hex_rgb": "#EB6033", "ass_bgr": "&H003360EB", "persona": "冰雨重要羁绊，直率元气；固定叫「冰雨酱」"},
-    {"style_name": "旁白#正文#1", "hex_rgb": "#FAEEB7", "ass_bgr": "&H00B7EEFA", "persona": "剧情解说与PV旁白"}
-  ],
+  "palette": [],
   "translation": {
     "series_name": "《混血万事屋》",
     "style_instructions": "日常篇偏轻快自然的二次元吐槽与高甜互动口语；主线/悬疑篇保持热血、紧凑与情绪张力；句尾不要加句号 `。`；换行适中（短句不切太碎，长句不硬撑一整行，语义停顿处用 `\\N`）。称呼保持组内习惯：冰雨直呼男主「千夜」，希迪常叫全名「影千夜」，响叫他「小影」，同学客气叫「影千夜同学」「冰雨酱」，影千夜直呼「冰雨」「希迪」。",

@@ -860,7 +860,7 @@
         </div>
         <div class="modal-field">
           <label>
-            <span>常用说话人（选填：角色名 / 字幕色 / 简短人设）</span>
+            <span>常用说话人（选填：角色名称 / 字幕颜色；设定默认留空）</span>
             <button id="addSpeakerBtn" class="btn btn-sm" type="button">+ 添加</button>
           </label>
           <div id="speakerList" class="speaker-list"></div>
@@ -915,20 +915,21 @@
       });
     }
 
-    function addSpeakerRow(sp) {
+    function addSpeakerRow(sp, isExample = false) {
       const row = document.createElement("div");
       row.className = "speaker-row";
       const nameInp = document.createElement("input");
       nameInp.type = "text";
-      nameInp.placeholder = "角色名";
+      nameInp.placeholder = isExample ? "示例：死亡Flag" : "角色名称";
       nameInp.value = (sp && sp.name) || "";
 
       const chip = document.createElement("div");
       chip.className = "color-chip";
       const colInp = document.createElement("input");
       colInp.type = "color";
-      const initHex = ((sp && sp.hex_rgb) || "#FFFFFF").toUpperCase();
-      colInp.value = /^#[0-9A-F]{6}$/.test(initHex) ? initHex : "#FFFFFF";
+      const fallbackHex = isExample ? "#F8FF4D" : "#FFFFFF";
+      const initHex = ((sp && sp.hex_rgb) || fallbackHex).toUpperCase();
+      colInp.value = /^#[0-9A-F]{6}$/.test(initHex) ? initHex : fallbackHex;
       const hexSpan = document.createElement("span");
       hexSpan.textContent = colInp.value;
       colInp.addEventListener("input", () => { hexSpan.textContent = colInp.value.toUpperCase(); });
@@ -937,7 +938,7 @@
 
       const personaInp = document.createElement("input");
       personaInp.type = "text";
-      personaInp.placeholder = "简短人设/口吻（选填）";
+      personaInp.placeholder = "设定（选填，默认留空）";
       personaInp.value = (sp && sp.persona) || "";
 
       const delBtn = document.createElement("button");
@@ -966,7 +967,11 @@
       const glLines = Object.entries(it.glossary || {}).map(([k, v]) => `${k} = ${v}`);
       $("mpGlossary").value = glLines.join("\n");
       $("speakerList").innerHTML = "";
-      (it.speakers || []).forEach((sp) => addSpeakerRow(sp));
+      if ((it.speakers || []).length > 0) {
+        it.speakers.forEach((sp) => addSpeakerRow(sp, false));
+      } else {
+        addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, true);
+      }
       $("modalDeleteBtn").style.display = it.builtin ? "none" : "inline-block";
     }
 
@@ -978,7 +983,7 @@
       $("mpTone").value = "自然流畅的口语中文；句尾不加句号；换行适中（短句不切碎，长句不硬撑）。";
       $("mpGlossary").value = "";
       $("speakerList").innerHTML = "";
-      addSpeakerRow({ name: "主角", hex_rgb: "#3BA3F4", persona: "" });
+      addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, true);
       $("modalDeleteBtn").style.display = "none";
       $("mpName").focus();
     }
@@ -1022,7 +1027,7 @@
     });
     $("modalProfileSelect").addEventListener("change", (e) => loadProfileIntoModal(e.target.value));
     $("modalNewBtn").addEventListener("click", startNewProfileInModal);
-    $("addSpeakerBtn").addEventListener("click", () => addSpeakerRow({ name: "", hex_rgb: "#F28BB5", persona: "" }));
+    $("addSpeakerBtn").addEventListener("click", () => addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, false));
 
     $("modalSaveBtn").addEventListener("click", async () => {
       const name = $("mpName").value.trim();
