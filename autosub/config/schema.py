@@ -53,6 +53,15 @@ class HueRescueRule:
 
 
 @dataclass
+class OpTemplate:
+    """Series-configurable OP clip pair: match with `raw_video`, optionally replace with `finished_video`."""
+    name: str
+    raw_video: str
+    finished_video: str = ""
+    scan_max_sec: float = 210.0
+
+
+@dataclass
 class ClassifierConfig:
     """Series-configurable box classification switches (zero hardcoded show tropes in core)."""
     require_white_halo: bool = True
@@ -142,3 +151,4 @@ class ProjectConfig:
     dialogue_y_range: tuple[float, float] = (0.45, 0.85)
     face_flip_y_thresh: float = 0.50
     max_color_delta_e: float = 34.0
+    op_templates: list[OpTemplate] = field(default_factory=list)

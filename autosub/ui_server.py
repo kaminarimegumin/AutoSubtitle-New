@@ -44,6 +44,7 @@ from autosub.core.video_io import calibrate_bt601_to_bt709, is_flash_frame, prob
 from autosub.runtime_paths import default_det_model, get_app_root
 from autosub.timing.det_track import run_det_track
 from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
+from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
 from autosub.translate.api_translator import translate_tracks
 from autosub.translate.prompt_pack import export_web_prompt_pack
 
@@ -497,8 +498,30 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             mapped = 0.08 + 0.62 * max(0.0, min(1.0, float(frac)))
             _update_job(job_id, progress=round(mapped, 3), stage=f"正在打轴识别：{msg}")
 
+        op_match = None
+        skip_intervals_ms: list[tuple[int, int]] | None = None
+        if cfg.op_templates:
+            _update_job(job_id, progress=0.07, stage="正在检测片头 OP…")
+            op_match = detect_op_in_video(vp, cfg.op_templates)
+            if op_match is not None:
+                skip_intervals_ms = [(op_match.start_ms, op_match.end_ms)]
+                _update_job(
+                    job_id,
+                    log=(
+                        f"[OP] 命中「{op_match.name}」({op_match.start_ms/1000.0:.2f}s->{op_match.end_ms/1000.0:.2f}s，"
+                        f"匹配率 {op_match.match_ratio:.0%})，已跳过该段 OCR 与翻译"
+                    ),
+                )
+
         t0 = time.perf_counter()
-        tracks, tel = run_det_track(vp, cfg, detector=det, recognizer=rec, on_progress=_on_prog)
+        tracks, tel = run_det_track(
+            vp,
+            cfg,
+            detector=det,
+            recognizer=rec,
+            on_progress=_on_prog,
+            skip_intervals_ms=skip_intervals_ms,
+        )
         layout_tracks(tracks, meta, cfg)
         dt = time.perf_counter() - t0
         active = [t for t in tracks if t.kind != "decor"]
@@ -589,12 +612,29 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
 
         preview_mp4 = ""
         if do_burn:
-            _update_job(job_id, progress=0.90, stage=f"正在压制预览成片 {burn_out.name} …", log=f"[压制] ffmpeg -> {burn_out.name}")
-            _burn_preview(vp, burn_ass, burn_out)
+            if op_match is not None and op_match.finished_video and Path(op_match.finished_video).is_file():
+                _update_job(
+                    job_id,
+                    progress=0.90,
+                    stage=f"正在压制并用成品 OP 替换（{op_match.start_ms/1000.0:.1f}s–{op_match.end_ms/1000.0:.1f}s）…",
+                    log=f"[压制] ffmpeg 无缝替换 OP「{op_match.name}」-> {burn_out.name}",
+                )
+                burn_with_op_replacement(vp, burn_ass, burn_out, op_match)
+            else:
+                _update_job(job_id, progress=0.90, stage=f"正在压制预览成片 {burn_out.name} …", log=f"[压制] ffmpeg -> {burn_out.name}")
+                _burn_preview(vp, burn_ass, burn_out)
             outputs.append(str(burn_out))
             preview_mp4 = str(burn_out)
             _update_job(job_id, log=f"[完成] 已生成预览：{burn_out.name}")
 
+        summary: dict[str, Any] = {"tracks": len(active), "speed_x": tel["speed_x"], "elapsed_sec": round(dt, 2)}
+        if op_match is not None:
+            summary["op_hit"] = {
+                "name": op_match.name,
+                "start_ms": op_match.start_ms,
+                "end_ms": op_match.end_ms,
+                "replaced": bool(op_match.finished_video and Path(op_match.finished_video).is_file() and do_burn),
+            }
         _update_job(
             job_id,
             progress=1.0,
@@ -602,7 +642,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             done=True,
             outputs=outputs,
             preview_mp4=preview_mp4,
-            summary={"tracks": len(active), "speed_x": tel["speed_x"], "elapsed_sec": round(dt, 2)},
+            summary=summary,
         )
     except Exception as exc:
         _update_job(job_id, done=True, error=str(exc), log=f"[错误] {type(exc).__name__}: {exc}")

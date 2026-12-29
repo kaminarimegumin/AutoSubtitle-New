@@ -2305,6 +2305,180 @@ class TestUniversalAndTranslate(unittest.TestCase):
             txt = ass_path.read_text(encoding="utf-8-sig")
             self.assertIn(f"Style: {cfg.style_main.name},{cfg.style_main.font_name},76,", txt)
 
+    def test_op_matcher_detects_raw_op_skips_ocr_and_splices_finished_op(self):
+        import shutil, tempfile
+        from autosub.config.schema import OpTemplate
+        from autosub.runtime_paths import resolve_binary
+        from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            w, h, fps = 320, 180, 12.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+
+            def _draw_op_frame(t_idx: int) -> np.ndarray:
+                f = np.full((h, w, 3), (30, 35, 45), dtype=np.uint8)
+                # Distinct moving multi-band geometry so every sampled frame has unique dHash
+                band_x = int((t_idx * 9) % (w - 90))
+                band_y = int((t_idx * 7) % (h - 60))
+                cv2.rectangle(f, (band_x, 15), (band_x + 80, 95), (220, 180, 60), -1)
+                cv2.rectangle(f, (20, band_y), (140, band_y + 45), (60, 210, 190), -1)
+                cv2.circle(f, (w - 30 - (t_idx * 6) % 240, 130 - (t_idx * 5) % 80), 26, (210, 70, 220), -1)
+                # Add white-halo box to simulate distracting OP lyrics that must be skipped!
+                cv2.rectangle(f, (80, 128), (240, 162), (255, 255, 255), -1)
+                cv2.rectangle(f, (85, 133), (235, 157), (20, 20, 20), -1)
+                cv2.rectangle(f, (90, 138), (230, 152), (50, 220, 250), -1)
+                return f
+
+            # 1) Full 7s video: 0-2s scene A (sub), 2-5s OP, 5-7s scene B (sub)
+            full_mp4 = root / "full.mp4"
+            raw_op_mp4 = root / "raw_op.mp4"
+            fin_op_mp4 = root / "finished_op.mp4"
+            unrelated_mp4 = root / "unrelated.mp4"
+
+            vw_full = cv2.VideoWriter(str(full_mp4), fourcc, fps, (w, h))
+            vw_op = cv2.VideoWriter(str(raw_op_mp4), fourcc, fps, (w, h))
+            vw_fin = cv2.VideoWriter(str(fin_op_mp4), fourcc, fps, (w, h))
+            vw_unr = cv2.VideoWriter(str(unrelated_mp4), fourcc, fps, (w, h))
+
+            for i in range(int(7 * fps)):
+                if i < int(2 * fps):
+                    f = np.full((h, w, 3), (45, 70, 45), dtype=np.uint8)
+                    cv2.rectangle(f, (60, 130), (260, 164), (255, 255, 255), -1)
+                    cv2.rectangle(f, (65, 135), (255, 159), (20, 20, 20), -1)
+                    cv2.rectangle(f, (70, 140), (250, 154), (240, 180, 60), -1)
+                    vw_full.write(f)
+                elif i < int(5 * fps):
+                    op_f = _draw_op_frame(i - int(2 * fps))
+                    vw_full.write(op_f)
+                    vw_op.write(op_f)
+                    # Distinctive finished OP color: magenta-purple (BGR 200, 40, 180)
+                    fin_f = np.full((h, w, 3), (200, 40, 180), dtype=np.uint8)
+                    vw_fin.write(fin_f)
+                else:
+                    f = np.full((h, w, 3), (85, 55, 35), dtype=np.uint8)
+                    cv2.rectangle(f, (60, 130), (260, 164), (255, 255, 255), -1)
+                    cv2.rectangle(f, (65, 135), (255, 159), (20, 20, 20), -1)
+                    cv2.rectangle(f, (70, 140), (250, 154), (100, 240, 120), -1)
+                    vw_full.write(f)
+
+                uf = np.full((h, w, 3), (120, 120, 120), dtype=np.uint8)
+                cv2.line(uf, (0, (i * 4) % h), (w, h - ((i * 5) % h)), (20, 20, 20), 8)
+                vw_unr.write(uf)
+
+            vw_full.release()
+            vw_op.release()
+            vw_fin.release()
+            vw_unr.release()
+
+            tpls = [OpTemplate(name="测试OP", raw_video=str(raw_op_mp4), finished_video=str(fin_op_mp4))]
+            hit = detect_op_in_video(full_mp4, tpls)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(hit.name, "测试OP")
+            self.assertLessEqual(abs(hit.start_ms - 2000), 250)
+            self.assertLessEqual(abs(hit.end_ms - 5000), 250)
+            self.assertGreaterEqual(hit.match_ratio, 0.8)
+            self.assertTrue((root / "raw_op.mp4.opsig.json").is_file())
+            # Negative control: unrelated video must not false-trigger
+            self.assertIsNone(detect_op_in_video(unrelated_mp4, tpls))
+
+            # Run det_track with skip interval -> OP box must be completely skipped!
+            cfg = load_profile("universal", orientation="horizontal")
+            cfg.timing.sample_fps = 6.0
+            cfg.timing.skip_rec = True
+
+            class FakeDet:
+                provider = "fake"
+                def detect(self, bgr):
+                    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 230)).astype(np.uint8)
+                    ys, xs = np.where(wm > 0)
+                    if len(xs) < 200:
+                        return []
+                    return [DetBox(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()), score=0.95)]
+
+            tracks, tel = run_det_track(
+                full_mp4, cfg, detector=FakeDet(), recognizer=None,
+                skip_intervals_ms=[(hit.start_ms, hit.end_ms)],
+            )
+            self.assertGreaterEqual(tel["op_skipped_frames"], 10)
+            for tr in tracks:
+                mid = 0.5 * (tr.start_ms + tr.end_ms)
+                self.assertFalse(hit.start_ms <= mid < hit.end_ms, f"Track leaked inside OP: {tr}")
+            self.assertEqual(len([t for t in tracks if t.kind != "decor"]), 2)
+
+            # Splice with ffmpeg if available
+            ffmpeg_bin = resolve_binary("ffmpeg")
+            if Path(ffmpeg_bin).is_file() or shutil.which(ffmpeg_bin):
+                meta = VideoMeta(str(full_mp4), w, h, fps, int(7 * fps), 7000)
+                ass_p = write_master_ass(tracks, meta, cfg, root / "op_test.ass")
+                out_mp4 = root / "spliced.mp4"
+                burn_with_op_replacement(full_mp4, ass_p, out_mp4, hit)
+                self.assertTrue(out_mp4.is_file())
+                cap = cv2.VideoCapture(str(out_mp4))
+                self.assertTrue(cap.isOpened())
+                cap.set(cv2.CAP_PROP_POS_MSEC, 3500.0)
+                ok, mid_fr = cap.read()
+                cap.release()
+                self.assertTrue(ok and mid_fr is not None)
+                # Center pixel should now be magenta-purple from finished_op.mp4!
+                mb, mg, mr = [int(x) for x in mid_fr[h // 2, w // 2]]
+                self.assertGreater(mb, 150)
+                self.assertLess(mg, 90)
+                self.assertGreater(mr, 130)
+
+    def test_profile_op_templates_roundtrip_and_ui_controls(self):
+        import json, shutil, tempfile, threading, urllib.request
+        from unittest.mock import patch
+        import autosub.config.profiles as prof_mod
+        from autosub.ui_server import create_ui_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td) / "profiles"
+            shutil.copytree(prof_mod.PROFILES_DIR, tmp_dir)
+            with patch.object(prof_mod, "PROFILES_DIR", tmp_dir):
+                srv = create_ui_server("127.0.0.1", 0)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    html = opener.open(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+                    self.assertIn("opTemplateList", html)
+                    self.assertIn("addOpTemplateBtn", html)
+
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/profiles",
+                        data=json.dumps({
+                            "is_new": False,
+                            "key": "flag_chan",
+                            "display_name": "全力回避 Flag 酱",
+                            "style_instructions": "测试语气",
+                            "glossary": {"死亡フラグ": "死亡Flag"},
+                            "speakers": [],
+                            "op_templates": [
+                                {
+                                    "name": "新OP-短",
+                                    "raw_video": "op_clips/flag_raw.mp4",
+                                    "finished_video": "op_clips/flag_fin.mp4",
+                                }
+                            ],
+                        }).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = json.loads(opener.open(req, timeout=5).read().decode("utf-8"))
+                    self.assertTrue(resp["ok"])
+                    self.assertEqual(len(resp["profile"]["op_templates"]), 1)
+                    reloaded = prof_mod.load_profile("flag_chan", orientation="horizontal")
+                    self.assertEqual(len(reloaded.op_templates), 1)
+                    self.assertEqual(reloaded.op_templates[0].name, "新OP-短")
+                    self.assertEqual(reloaded.op_templates[0].finished_video, "op_clips/flag_fin.mp4")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

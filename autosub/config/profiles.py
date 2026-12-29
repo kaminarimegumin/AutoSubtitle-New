@@ -12,6 +12,7 @@ from typing import Any, Literal
 from autosub.config.schema import (
     ClassifierConfig,
     HueRescueRule,
+    OpTemplate,
     PaletteEntry,
     ProjectConfig,
     StylePreset,
@@ -199,6 +200,18 @@ def load_profile(
         )
 
     hue_rescues = [HueRescueRule(**r) for r in data.get("hue_rescues", [])]
+    op_templates: list[OpTemplate] = []
+    for raw_op in data.get("op_templates", []) or []:
+        if not isinstance(raw_op, dict) or not str(raw_op.get("raw_video") or "").strip():
+            continue
+        op_templates.append(
+            OpTemplate(
+                name=str(raw_op.get("name") or Path(str(raw_op["raw_video"])).stem).strip(),
+                raw_video=str(raw_op["raw_video"]).strip(),
+                finished_video=str(raw_op.get("finished_video") or "").strip(),
+                scan_max_sec=float(raw_op.get("scan_max_sec") or 210.0),
+            )
+        )
     classifier = ClassifierConfig(**data.get("classifier", {}))
     color_policy = data.get("color_policy", "direct_sample")
     color_cluster_delta_e = float(data.get("color_cluster_delta_e", 10.0))
@@ -228,6 +241,7 @@ def load_profile(
         dialogue_y_range=(float(y_rng[0]), float(y_rng[1])),
         face_flip_y_thresh=float(data.get("face_flip_y_thresh", 0.50)),
         max_color_delta_e=float(data.get("max_color_delta_e", 34.0)),
+        op_templates=op_templates,
     )
 
 
@@ -259,6 +273,15 @@ def list_profile_summaries() -> list[dict[str, Any]]:
             "style_instructions": str(tr.get("style_instructions") or ""),
             "glossary": {str(k): str(v) for k, v in glossary.items()},
             "speakers": [_palette_entry_to_summary(sp) for sp in raw.get("palette", []) if isinstance(sp, dict)],
+            "op_templates": [
+                {
+                    "name": str(op.get("name") or ""),
+                    "raw_video": str(op.get("raw_video") or ""),
+                    "finished_video": str(op.get("finished_video") or ""),
+                }
+                for op in raw.get("op_templates", [])
+                if isinstance(op, dict) and str(op.get("raw_video") or "").strip()
+            ],
         })
     return items
 
@@ -352,6 +375,24 @@ def save_profile_editable(payload: dict[str, Any]) -> dict[str, Any]:
                 entry["persona"] = persona
             clean_palette.append(entry)
         raw_data["palette"] = clean_palette
+
+    raw_ops = payload.get("op_templates")
+    if isinstance(raw_ops, list):
+        clean_ops: list[dict[str, Any]] = []
+        for op in raw_ops:
+            if not isinstance(op, dict):
+                continue
+            raw_v = str(op.get("raw_video") or "").strip().strip('"')
+            if not raw_v:
+                continue
+            fin_v = str(op.get("finished_video") or "").strip().strip('"')
+            op_name = str(op.get("name") or "").strip() or Path(raw_v).stem
+            clean_ops.append({
+                "name": op_name,
+                "raw_video": raw_v,
+                "finished_video": fin_v,
+            })
+        raw_data["op_templates"] = clean_ops
 
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     target_path.write_text(json.dumps(raw_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

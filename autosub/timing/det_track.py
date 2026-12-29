@@ -1007,6 +1007,41 @@ def _zone_halo_mask(bgr: np.ndarray, y_lo: float, y_hi: float) -> np.ndarray:
     return ((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 205)).astype(np.uint8)
 
 
+def _in_skip_interval(ts_ms: int, skip_intervals_ms: list[tuple[int, int]] | None) -> tuple[int, int] | None:
+    if not skip_intervals_ms:
+        return None
+    for s_ms, e_ms in skip_intervals_ms:
+        if s_ms <= ts_ms < e_ms:
+            return (s_ms, e_ms)
+    return None
+
+
+def _clip_tracks_outside_intervals(
+    tracks: list[Track],
+    skip_intervals_ms: list[tuple[int, int]] | None,
+) -> list[Track]:
+    if not skip_intervals_ms:
+        return tracks
+    out: list[Track] = []
+    for tr in tracks:
+        drop = False
+        s, e = tr.start_ms, tr.end_ms
+        mid = 0.5 * (s + e)
+        for is_ms, ie_ms in skip_intervals_ms:
+            if is_ms <= mid < ie_ms or (s >= is_ms and e <= ie_ms):
+                drop = True
+                break
+            if s < is_ms < e:
+                e = is_ms
+            elif s < ie_ms < e:
+                s = ie_ms
+        if not drop and (e - s) >= 120:
+            tr.start_ms = int(s)
+            tr.end_ms = int(e)
+            out.append(tr)
+    return out
+
+
 def run_det_track(
     video_path: str | Path,
     cfg: ProjectConfig,
@@ -1015,6 +1050,7 @@ def run_det_track(
     cache: OcrCache | None = None,
     include_decor: bool = False,
     on_progress: Callable[[float, str], None] | None = None,
+    skip_intervals_ms: list[tuple[int, int]] | None = None,
 ) -> tuple[list[Track], dict]:
     """Single-pass streaming Det-Track + 1-frame refinement + lazy batched Rec pipeline."""
     t0 = time.perf_counter()
@@ -1055,6 +1091,7 @@ def run_det_track(
     finished: list[_ActiveTrack] = []
     decor_box_count = 0
     flash_frames_skipped = 0
+    op_skipped_frames = 0
     sampled_frames = 0
     det_frames_run = 0
     det_frames_skipped = 0
@@ -1077,6 +1114,20 @@ def run_det_track(
     ):
         sampled_frames += 1
         sec = ts_ms / 1000.0
+        skip_iv = _in_skip_interval(ts_ms, skip_intervals_ms)
+        if skip_iv is not None:
+            op_skipped_frames += 1
+            if active:
+                s_iv_ms = skip_iv[0]
+                for at in active:
+                    if at.last_ms > s_iv_ms:
+                        at.last_ms = s_iv_ms
+                    at.refined_end_fidx = at.last_fidx
+                    finished.append(at)
+                active = []
+            prev_det_zone_halo = None
+            frames_since_det = 0
+            continue
         if flash != "none":
             flash_frames_skipped += 1
             for at in active:
@@ -1578,6 +1629,7 @@ def run_det_track(
         allow_monochrome=(cfg.color_policy == "monochrome"),
     )
     polished = snap_hard_cut_boundaries(polished, snap_tol_ms=85)
+    polished = _clip_tracks_outside_intervals(polished, skip_intervals_ms)
     if cfg.color_policy == "direct_sample":
         polished = assign_direct_sample_colors(
             polished,
@@ -1602,6 +1654,7 @@ def run_det_track(
         "det_frames_run": det_frames_run,
         "det_frames_skipped": det_frames_skipped,
         "flash_frames_skipped": flash_frames_skipped,
+        "op_skipped_frames": op_skipped_frames,
         "decor_boxes_filtered": decor_box_count,
         "empty_dropped": empty_dropped,
         "gibberish_dropped": gibberish_dropped,

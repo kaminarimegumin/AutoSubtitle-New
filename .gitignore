@@ -17,6 +17,8 @@ build_*/
 
 # 运行时导入与临时文件
 dropped_videos/
+op_clips/
+*.opsig.json
 _tmp*/
 __pycache__/
 *.py[cod]

@@ -522,6 +522,27 @@
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
     }
     .speaker-list { display: flex; flex-direction: column; gap: 7px; }
+    .op-list { display: flex; flex-direction: column; gap: 8px; }
+    .op-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .op-card-head { display: flex; align-items: center; gap: 7px; }
+    .op-card-head input[type="text"] { flex: 1; height: 32px; font-size: 12.5px; padding: 0 9px; }
+    .op-path-row {
+      display: grid;
+      grid-template-columns: 78px minmax(0, 1fr) auto;
+      gap: 7px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .op-path-row input[type="text"] { height: 32px; font-size: 12px; padding: 0 9px; }
     .speaker-row {
       display: grid;
       grid-template-columns: 124px 104px minmax(0, 1fr) 30px;
@@ -1066,6 +1087,13 @@
           </label>
           <div id="speakerList" class="speaker-list"></div>
         </div>
+        <div class="modal-field">
+          <label>
+            <span>片头 OP 模板（选填：用生肉 OP 识别，命中跳过打轴并用成品 OP 替换）</span>
+            <button id="addOpTemplateBtn" class="btn btn-sm" type="button">+ 添加 OP</button>
+          </label>
+          <div id="opTemplateList" class="op-list"></div>
+        </div>
       </div>
       <div class="modal-foot">
         <div>
@@ -1399,6 +1427,79 @@
       $("speakerList").appendChild(row);
     }
 
+    async function pickVideoPathIntoInput(inp, btn) {
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/pick-file", { method: "POST" });
+        const data = await res.json();
+        if (data.path) inp.value = data.path;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function addOpTemplateRow(op) {
+      const card = document.createElement("div");
+      card.className = "op-card";
+
+      const head = document.createElement("div");
+      head.className = "op-card-head";
+      const nameInp = document.createElement("input");
+      nameInp.type = "text";
+      nameInp.className = "op-name-inp";
+      nameInp.placeholder = "OP 名称（例如：新OP-短）";
+      nameInp.value = (op && op.name) || "";
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "icon-del";
+      delBtn.textContent = "✕";
+      delBtn.title = "移除此 OP 模板";
+      delBtn.addEventListener("click", () => card.remove());
+      head.appendChild(nameInp);
+      head.appendChild(delBtn);
+
+      const rawRow = document.createElement("div");
+      rawRow.className = "op-path-row";
+      const rawLbl = document.createElement("span");
+      rawLbl.textContent = "生肉 OP";
+      const rawInp = document.createElement("input");
+      rawInp.type = "text";
+      rawInp.className = "op-raw-inp";
+      rawInp.placeholder = "用于识别匹配的生肉 OP 视频路径 (.mp4)";
+      rawInp.value = (op && op.raw_video) || "";
+      const rawPick = document.createElement("button");
+      rawPick.type = "button";
+      rawPick.className = "btn btn-sm";
+      rawPick.textContent = "选择";
+      rawPick.addEventListener("click", () => pickVideoPathIntoInput(rawInp, rawPick));
+      rawRow.appendChild(rawLbl);
+      rawRow.appendChild(rawInp);
+      rawRow.appendChild(rawPick);
+
+      const finRow = document.createElement("div");
+      finRow.className = "op-path-row";
+      const finLbl = document.createElement("span");
+      finLbl.textContent = "成品 OP";
+      const finInp = document.createElement("input");
+      finInp.type = "text";
+      finInp.className = "op-fin-inp";
+      finInp.placeholder = "用于替换的成品 OP 视频路径（选填，留空仅跳过打轴）";
+      finInp.value = (op && op.finished_video) || "";
+      const finPick = document.createElement("button");
+      finPick.type = "button";
+      finPick.className = "btn btn-sm";
+      finPick.textContent = "选择";
+      finPick.addEventListener("click", () => pickVideoPathIntoInput(finInp, finPick));
+      finRow.appendChild(finLbl);
+      finRow.appendChild(finInp);
+      finRow.appendChild(finPick);
+
+      card.appendChild(head);
+      card.appendChild(rawRow);
+      card.appendChild(finRow);
+      $("opTemplateList").appendChild(card);
+    }
+
     function loadProfileIntoModal(key) {
       $("modalErr").style.display = "none";
       const it = profileItems.find((x) => x.key === key);
@@ -1416,6 +1517,8 @@
       } else {
         addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, true);
       }
+      $("opTemplateList").innerHTML = "";
+      (it.op_templates || []).forEach((op) => addOpTemplateRow(op));
       $("modalDeleteBtn").style.display = it.builtin ? "none" : "inline-block";
     }
 
@@ -1428,6 +1531,7 @@
       $("mpGlossary").value = "";
       $("speakerList").innerHTML = "";
       addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, true);
+      $("opTemplateList").innerHTML = "";
       $("modalDeleteBtn").style.display = "none";
       $("mpName").focus();
     }
@@ -1472,6 +1576,7 @@
     $("modalProfileSelect").addEventListener("change", (e) => loadProfileIntoModal(e.target.value));
     $("modalNewBtn").addEventListener("click", startNewProfileInModal);
     $("addSpeakerBtn").addEventListener("click", () => addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, false));
+    $("addOpTemplateBtn").addEventListener("click", () => addOpTemplateRow({ name: "", raw_video: "", finished_video: "" }));
 
     $("modalSaveBtn").addEventListener("click", async () => {
       const name = $("mpName").value.trim();
@@ -1491,6 +1596,15 @@
           speakers.push({ name: spName, hex_rgb: (col ? col.value : "#FFFFFF").toUpperCase(), persona });
         }
       });
+      const opTemplates = [];
+      $("opTemplateList").querySelectorAll(".op-card").forEach((card) => {
+        const opName = (card.querySelector(".op-name-inp")?.value || "").trim();
+        const rawV = (card.querySelector(".op-raw-inp")?.value || "").trim();
+        const finV = (card.querySelector(".op-fin-inp")?.value || "").trim();
+        if (rawV) {
+          opTemplates.push({ name: opName, raw_video: rawV, finished_video: finV });
+        }
+      });
       $("modalSaveBtn").disabled = true;
       $("modalErr").style.display = "none";
       try {
@@ -1504,6 +1618,7 @@
             style_instructions: $("mpTone").value.trim(),
             glossary: parseGlossaryText($("mpGlossary").value),
             speakers,
+            op_templates: opTemplates,
           }),
         });
         const data = await res.json();

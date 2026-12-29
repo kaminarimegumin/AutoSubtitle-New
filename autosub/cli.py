@@ -12,6 +12,7 @@ from pathlib import Path
 from autosub import __version__
 from autosub.bridge.player_api import export_tracks_json
 from autosub.config.profiles import list_profile_summaries, list_profiles, load_profile
+from autosub.config.schema import OpTemplate
 from autosub.core.ass_io import embed_multiborder, write_master_ass
 from autosub.core.layout import layout_tracks
 from autosub.core.video_io import probe_video
@@ -24,6 +25,7 @@ from autosub.runtime_paths import (
     resolve_binary,
 )
 from autosub.timing.det_track import run_det_track
+from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
 from autosub.timing.ocr_runtime import (
     OnnxDetector,
     OnnxRecognizer,
@@ -177,10 +179,33 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         if args.font_size and args.font_size > 0:
             cfg.style_main.font_size = max(24, min(160, int(args.font_size)))
+        if args.raw_op:
+            cfg.op_templates = [
+                OpTemplate(
+                    name=Path(args.raw_op).stem,
+                    raw_video=args.raw_op,
+                    finished_video=args.finished_op or "",
+                )
+            ] + list(cfg.op_templates)
         print(f"\n[{idx}/{len(videos)}] {vp.name} ({meta.width}x{meta.height}, {orient}, {meta.duration_ms/1000.0:.1f}s) ...", flush=True)
 
+        op_match = detect_op_in_video(vp, cfg.op_templates) if cfg.op_templates else None
+        skip_intervals_ms = [(op_match.start_ms, op_match.end_ms)] if op_match is not None else None
+        if op_match is not None:
+            print(
+                f"  [OP] 命中「{op_match.name}」({op_match.start_ms/1000.0:.2f}s->{op_match.end_ms/1000.0:.2f}s，"
+                f"匹配率 {op_match.match_ratio:.0%})，已跳过该段 OCR 与翻译",
+                flush=True,
+            )
+
         t0 = time.perf_counter()
-        tracks, tel = run_det_track(vp, cfg, detector=det, recognizer=rec)
+        tracks, tel = run_det_track(
+            vp,
+            cfg,
+            detector=det,
+            recognizer=rec,
+            skip_intervals_ms=skip_intervals_ms,
+        )
         layout_tracks(tracks, meta, cfg)
         dt = time.perf_counter() - t0
         active = [t for t in tracks if t.kind != "decor"]
@@ -248,8 +273,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"  [输出] {jp_final.name} | {tracks_json.name}", flush=True)
 
         if args.burn:
-            print(f"  [压制] 正在压制预览视频 {burn_out.name} ...", flush=True)
-            _burn_preview(vp, burn_ass, burn_out)
+            if op_match is not None and op_match.finished_video and Path(op_match.finished_video).is_file():
+                print(f"  [压制] 正在压制并用成品 OP 替换 {op_match.start_ms/1000.0:.1f}s–{op_match.end_ms/1000.0:.1f}s ...", flush=True)
+                burn_with_op_replacement(vp, burn_ass, burn_out, op_match)
+            else:
+                print(f"  [压制] 正在压制预览视频 {burn_out.name} ...", flush=True)
+                _burn_preview(vp, burn_ass, burn_out)
             print(f"  [完成] {burn_out}", flush=True)
 
     return 0
@@ -276,6 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--env", default="", help=".env 文件路径（用于 gemini_free）")
     sp_run.add_argument("--key-suffix", default="", help="可选 GEMINI_API_KEY 尾号安全校验")
     sp_run.add_argument("--font-size", type=int, default=0, help="覆盖正文字号（像素，默认按配置自动）")
+    sp_run.add_argument("--raw-op", default="", help="生肉 OP 片段路径（识别命中后跳过该段打轴与翻译）")
+    sp_run.add_argument("--finished-op", default="", help="成品 OP 片段路径（配合 --raw-op 和 --burn 替换 OP 段）")
     sp_run.set_defaults(func=_cmd_run)
 
     sp_ui = sub.add_parser("ui", help="启动干净的本地桌面打轴机界面")
