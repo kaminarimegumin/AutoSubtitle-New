@@ -43,7 +43,8 @@ def export_web_prompt_pack(
             "jp": t.jp_text.replace("\\N", "\n").strip(),
         }
         asr_hint = (t.asr_text or "").strip()
-        if asr_hint and (t.asr_status == "mismatch" or t.ocr_conf < 0.90):
+        is_prop_tag = "[语音疑似画面道具字]" in (t.note or "")
+        if asr_hint and (not is_prop_tag) and (t.asr_status == "mismatch" or t.ocr_conf < 0.90):
             item["asr"] = asr_hint
         items.append(item)
     has_asr_hints = any("asr" in it for it in items)

@@ -1230,6 +1230,17 @@
     let defaultFontSize = 62;
     let fontSizeUserEdited = false;
     let lastOrientation = null;
+    let videoTitleText = "画面预览";
+    let pendingSeekSec = null;
+
+    $("player").addEventListener("loadedmetadata", () => {
+      if (pendingSeekSec !== null) {
+        const sec = pendingSeekSec;
+        pendingSeekSec = null;
+        $("player").currentTime = sec;
+        $("player").play().catch(() => {});
+      }
+    });
 
     const FONT_MIN = 28;
     const FONT_MAX = 140;
@@ -1285,7 +1296,7 @@
           $("player").style.display = "none";
           $("emptyState").style.display = "block";
         }
-        $("stageTitle").textContent = currentVideoPath ? "原片预览" : "画面预览";
+        $("stageTitle").textContent = videoTitleText || (currentVideoPath ? "原片预览" : "画面预览");
       }
     }
 
@@ -1467,8 +1478,14 @@
       fontSizeUserEdited = false;
       $("frameStage").classList.remove("ready");
       $("frameInfoPill").style.display = "none";
+      $("auditCard").style.display = "none";
+      $("auditCard").innerHTML = "";
+      videoTitleText = "原片预览";
+      pendingSeekSec = null;
       const url = "/api/media?path=" + encodeURIComponent(filePath);
-      $("player").src = url;
+      const vid = $("player");
+      vid.src = url;
+      vid.load();
       $("stageMeta").textContent = filePath.split(/[\\/]/).pop();
       fetchSubtitlePreviewFrame(filePath, 0);
     }
@@ -1882,12 +1899,14 @@
 
     function loadPlayer(filePath, titleText) {
       if (!filePath) return;
+      videoTitleText = titleText || "画面预览";
       const url = "/api/media?path=" + encodeURIComponent(filePath);
       const vid = $("player");
       vid.src = url;
+      vid.load();
       $("emptyState").style.display = "none";
       setPreviewMode("video");
-      $("stageTitle").textContent = titleText || "画面预览";
+      $("stageTitle").textContent = videoTitleText;
       $("stageMeta").textContent = filePath.split(/[\\/]/).pop();
     }
 
@@ -1937,7 +1956,8 @@
           whChk.checked = (wh.device === "cuda" && cachedList.length > 0);
           const devTag = wh.device === "cuda" ? "CUDA" : "CPU";
           const cacheStr = cachedList.length ? ("已缓存 " + cachedList.slice(0, 3).join(" / ")) : "首次运行将下载模型";
-          whHint.textContent = "已就绪（" + devTag + " · " + cacheStr + "），核对有声台词、提示漏轴并辅助纠偏";
+          const awStr = wh.anime_whisper_available ? " · 含日漫二次复核" : "";
+          whHint.textContent = "已就绪（" + devTag + " · " + cacheStr + awStr + "），核对有声台词、提示漏轴并辅助纠偏";
         } else {
           whChk.checked = false;
           whChk.disabled = true;
@@ -2136,27 +2156,27 @@
     });
 
     function fmtAuditTs(ms) {
-      const sec = Math.max(0, Number(ms) || 0) / 1000;
-      const m = Math.floor(sec / 60);
-      const s = sec - m * 60;
-      return `${String(m).padStart(2, "0")}:${s.toFixed(2).padStart(5, "0")}`;
+      const totalCs = Math.round(Math.max(0, Number(ms) || 0) / 10);
+      const m = Math.floor(totalCs / 6000);
+      const sCs = totalCs % 6000;
+      const s = Math.floor(sCs / 100);
+      const cs = sCs % 100;
+      return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
     }
 
     function seekPlayerToMs(ms) {
       const sec = Math.max(0, (Number(ms) || 0) / 1000);
       const p = $("player");
+      pendingSeekSec = sec;
       if (!p.getAttribute("src") && currentVideoPath) {
         loadPlayer(currentVideoPath, "原片回放（点击时间点跳转）");
+      } else {
+        setPreviewMode("video");
       }
-      setPreviewMode("video");
       if (p.readyState >= 1) {
+        pendingSeekSec = null;
         p.currentTime = sec;
         p.play().catch(() => {});
-      } else {
-        p.addEventListener("loadedmetadata", () => {
-          p.currentTime = sec;
-          p.play().catch(() => {});
-        }, { once: true });
       }
     }
 
@@ -2164,8 +2184,22 @@
       const card = $("auditCard");
       if (!card) return;
       card.innerHTML = "";
-      if (!av || !av.enabled) {
+      if (!av) {
         card.style.display = "none";
+        return;
+      }
+      if (!av.enabled) {
+        if (av.error) {
+          const skip = document.createElement("div");
+          skip.className = "audit-title";
+          skip.style.color = "var(--muted)";
+          skip.style.fontWeight = "500";
+          skip.textContent = `Whisper 语音校验已跳过：${av.error}`;
+          card.appendChild(skip);
+          card.style.display = "flex";
+        } else {
+          card.style.display = "none";
+        }
         return;
       }
       const head = document.createElement("div");
@@ -2253,6 +2287,13 @@
       });
 
       card.appendChild(list);
+      if ((av.mismatched || 0) > flagged.length) {
+        const more = document.createElement("div");
+        more.style.fontSize = "11px";
+        more.style.color = "var(--muted)";
+        more.textContent = `仅展示前 ${flagged.length} 条分歧，完整列表见 _audio_verify.txt`;
+        card.appendChild(more);
+      }
       card.style.display = "flex";
     }
 

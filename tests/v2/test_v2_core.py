@@ -2914,9 +2914,10 @@ class TestWhisperAudioVerify(unittest.TestCase):
         self.assertEqual(stats["silent"], 3)
 
     def test_phonetic_similarity_handles_comma_separated_digits_and_interjection_670ms(self):
-        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks, phonetic_similarity
+        from autosub.core.audio_verify import AsrSegment, AsrWord, _has_pyopenjtalk, align_asr_to_tracks, phonetic_similarity
 
-        self.assertGreaterEqual(phonetic_similarity("いちに、いちに", "1,2,1,2"), 0.90)
+        if _has_pyopenjtalk():
+            self.assertGreaterEqual(phonetic_similarity("いちに、いちに", "1,2,1,2"), 0.90)
         t_ah = Track("t_0001", "dialogue", 38710, 39380, (0.3, 0.7, 0.5, 0.8), jp_text="あ…", ocr_conf=0.96)
         t_next = Track("t_0002", "dialogue", 39380, 40500, (0.2, 0.7, 0.8, 0.8), jp_text="こういうこと", ocr_conf=0.98)
         words = [
@@ -3298,13 +3299,20 @@ class TestCycle5AudioAndSeamFixes(unittest.TestCase):
         from autosub.core.audio_verify import verify_tracks_with_whisper
 
         t1 = Track("t1", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8), jp_text="テスト")
-        with mock.patch("autosub.core.audio_verify._video_has_audio_stream", return_value=False):
+        fake_status = {
+            "available": True, "device": "cpu", "compute_type": "int8",
+            "cuda_available": False, "cached_models": [], "default_model": "small",
+            "pyopenjtalk": False, "anime_whisper_available": False,
+        }
+        with mock.patch("autosub.core.audio_verify.probe_whisper_status", return_value=fake_status), \
+             mock.patch("autosub.core.audio_verify._video_has_audio_stream", return_value=False):
             _, rep = verify_tracks_with_whisper("silent.mp4", [t1])
         self.assertFalse(rep.enabled)
         self.assertIn("不含音轨", rep.error)
 
     def test_anime_whisper_mismatch_recheck_rescues_anime_shout_and_keeps_prop(self):
-        from types import SimpleNamespace
+        import sys
+        from types import ModuleType, SimpleNamespace
         from unittest import mock
         from autosub.core.audio_verify import _recheck_mismatches_with_anime_whisper
 
@@ -3327,8 +3335,11 @@ class TestCycle5AudioAndSeamFixes(unittest.TestCase):
             def transcribe(self, chunk, **_kw):
                 return [SimpleNamespace(text=next(reply_texts))], None
 
-        with mock.patch("autosub.core.audio_verify._get_whisper_model", return_value=_StubModel()), \
-             mock.patch("faster_whisper.audio.decode_audio", return_value=np.zeros(16000 * 25, dtype=np.float32)):
+        fake_fw = ModuleType("faster_whisper")
+        fake_fw_audio = ModuleType("faster_whisper.audio")
+        fake_fw_audio.decode_audio = lambda *_a, **_kw: np.zeros(16000 * 25, dtype=np.float32)  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw, "faster_whisper.audio": fake_fw_audio}), \
+             mock.patch("autosub.core.audio_verify._get_whisper_model", return_value=_StubModel()):
             rescued = _recheck_mismatches_with_anime_whisper(
                 Path("dummy.mp4"), [t_shout, t_prop, t_typo],
                 device="cuda", compute_type="float16", anime_dir=Path("dummy_aw"),
@@ -3338,6 +3349,123 @@ class TestCycle5AudioAndSeamFixes(unittest.TestCase):
         self.assertGreaterEqual(t_shout.asr_sim, 0.65)
         self.assertEqual(t_prop.asr_status, "mismatch")
         self.assertEqual(t_typo.asr_status, "mismatch")
+
+    def test_review_regressions_all_critical_and_important_fixes(self):
+        import json
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest import mock
+        from autosub.core.audio_verify import (
+            AsrSegment,
+            AsrWord,
+            _discover_anime_whisper_dir,
+            _discover_cached_whisper_models_map,
+            _format_ts,
+            _recheck_mismatches_with_anime_whisper,
+            align_asr_to_tracks,
+        )
+        from autosub.core.video_io import RawFrameWindow
+        from autosub.timing.det_track import (
+            _frame_crop_is_same,
+            absorb_fade_tail_ghosts,
+            merge_horizontal_split_tracks,
+            merge_split_same_text_tracks,
+        )
+        from autosub.translate.prompt_pack import export_web_prompt_pack
+
+        # Finding #1: higher-obs/higher-conf contained track replaces low-obs/low-conf host
+        t_bad = Track("t1", "dialogue", 1000, 3000, (0.2, 0.7, 0.8, 0.8), jp_text="すごい", ocr_conf=0.70, color_hex="#111111", color_mode="core_fill", obs_count=2)
+        t_good = Track("t2", "dialogue", 1050, 2950, (0.2, 0.7, 0.8, 0.8), jp_text="すごい", ocr_conf=0.99, color_hex="#FF5566", color_mode="core_fill", obs_count=15)
+        m1 = merge_split_same_text_tracks([t_bad, t_good])
+        self.assertEqual(len(m1), 1)
+        self.assertEqual(m1[0].color_hex, "#FF5566")
+        self.assertAlmostEqual(m1[0].ocr_conf, 0.99)
+
+        # Finding #2: 1px horizontal shake on white-halo subtitle MUST still match
+        f1 = np.full((120, 320, 3), (80, 90, 100), dtype=np.uint8)
+        cv2.putText(f1, "HELLO", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 10)
+        cv2.putText(f1, "HELLO", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (20, 20, 220), 4)
+        f1_shift = np.roll(f1, 1, axis=1)
+        win = RawFrameWindow(capacity=4)
+        win.put_bgr(0, f1)
+        win.put_bgr(1, f1_shift)
+        box = (0.05, 0.15, 0.95, 0.90)
+        self.assertTrue(_frame_crop_is_same(win, 1, win.crop_norm(0, box), box))
+
+        # Finding #3: partial rescue count returned even if a later item raises
+        s1 = Track("s1", "dialogue", 1000, 2000, (0.2, 0.7, 0.8, 0.8), jp_text="まっず！？", asr_text="もっつ", asr_status="mismatch", asr_sim=0.33)
+        s2 = Track("s2", "dialogue", 3000, 4000, (0.2, 0.7, 0.8, 0.8), jp_text="おいおい", asr_text="違う", asr_status="mismatch", asr_sim=0.10)
+        calls = {"n": 0}
+        class _BoomAfterOne:
+            def transcribe(self, chunk, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return [SimpleNamespace(text="まっぜぇ!?")], None
+                raise RuntimeError("CUDA OOM")
+        fake_fw = ModuleType("faster_whisper")
+        fake_fw_audio = ModuleType("faster_whisper.audio")
+        fake_fw_audio.decode_audio = lambda *_a, **_kw: np.zeros(16000 * 10, dtype=np.float32)  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw, "faster_whisper.audio": fake_fw_audio}), \
+             mock.patch("autosub.core.audio_verify._get_whisper_model", return_value=_BoomAfterOne()):
+            # Calls CPU fallback once for s2 and still safely returns partial rescue count 1
+            rescued = _recheck_mismatches_with_anime_whisper(
+                Path("d.mp4"), [s1, s2], device="cuda", compute_type="float16", anime_dir=Path("aw"),
+            )
+        self.assertEqual(rescued, 1)
+        self.assertEqual(s1.asr_status, "match")
+
+        # Finding #4: anime-whisper excluded from primary cached_models map
+        with tempfile.TemporaryDirectory() as td:
+            app_root = Path(td)
+            aw_dir = app_root / "models" / "whisper" / "anime-whisper"
+            aw_dir.mkdir(parents=True)
+            (aw_dir / "model.bin").write_bytes(b"ok")
+            with mock.patch("autosub.core.audio_verify.get_app_root", return_value=app_root):
+                self.assertNotIn("anime-whisper", _discover_cached_whisper_models_map())
+                self.assertEqual(_discover_anime_whisper_dir(), aw_dir)
+
+        # Finding #5: sequential high-conf quiz cards kept separate
+        c1 = Track("c1", "card", 1000, 3000, (0.2, 0.3, 0.8, 0.4), jp_text="第1問", ocr_conf=0.99, obs_count=12)
+        c2 = Track("c2", "card", 3050, 3550, (0.2, 0.3, 0.8, 0.4), jp_text="第2問", ocr_conf=0.94, obs_count=5)
+        self.assertEqual(len(absorb_fade_tail_ghosts([c1, c2])), 2)
+
+        # Finding #6: Rule A does NOT silence a 10s card with only 250ms dialogue overlap
+        card10 = Track("k1", "title", 0, 10000, (0.2, 0.1, 0.8, 0.2), jp_text="超長いタイトル", ocr_conf=0.98)
+        dlg_tail = Track("d1", "dialogue", 9750, 10500, (0.2, 0.8, 0.8, 0.9), jp_text="はい", ocr_conf=0.98)
+        ws = [AsrWord(1000, 5000, "全然違う話し声だよ", 0.95), AsrWord(9750, 10500, "はい", 0.95)]
+        align_asr_to_tracks([card10, dlg_tail], ws, [AsrSegment(1000, 5000, "全然違う話し声だよ", -0.1, 0.05)])
+        self.assertEqual(card10.asr_status, "mismatch")
+
+        # Finding #8: Horizontal notes enforce clique concurrency & left-side single note stays \an7
+        cfg_h = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 1500, 60000)
+        n_hdr = Track("n0", "note", 0, 60000, (0.10, 0.10, 0.40, 0.15), jp_text="ヘッダー", cn_text="标题")
+        n_s1 = Track("n1", "note", 1000, 5000, (0.10, 0.17, 0.40, 0.22), jp_text="一", cn_text="第一条")
+        n_s2 = Track("n2", "note", 10000, 15000, (0.10, 0.24, 0.40, 0.29), jp_text="二", cn_text="第二条")
+        layout_tracks([n_hdr, n_s1, n_s2], meta_h, cfg_h)
+        # Sequential non-concurrent n_s1 & n_s2 must not chain into one giant stack
+        self.assertLess(abs(n_s2.pos_y - n_s1.pos_y), 120)
+
+        n_left = Track("nl", "note", 1000, 4000, (0.05, 0.20, 0.30, 0.25), jp_text="左メモ", cn_text="左侧备注文本很长")
+        layout_tracks([n_left], meta_h, cfg_h)
+        self.assertEqual(n_left.alignment, 7)
+
+        # Finding #9: 3 overlapping horizontal fragments dedup cleanly across full accumulated text
+        h1 = Track("h1", "dialogue", 1000, 2000, (0.10, 0.80, 0.40, 0.86), jp_text="ああいい", ocr_conf=0.98, color_hex="#FFFFFF", color_mode="uncolored", obs_count=5)
+        h2 = Track("h2", "dialogue", 1000, 2000, (0.35, 0.80, 0.60, 0.86), jp_text="いいう", ocr_conf=0.98, color_hex="#FFFFFF", color_mode="uncolored", obs_count=5)
+        h3 = Track("h3", "dialogue", 1000, 2000, (0.55, 0.80, 0.85, 0.86), jp_text="いうえ", ocr_conf=0.98, color_hex="#FFFFFF", color_mode="uncolored", obs_count=5)
+        hm = merge_horizontal_split_tracks([h1, h2, h3])
+        self.assertEqual(len(hm), 1)
+        self.assertEqual(hm[0].jp_text, "ああいいうえ")
+
+        # Finding #11: timestamp rounding overflow fixed
+        self.assertEqual(_format_ts(59996), "01:00.00")
+
+        # Prompt pack omits unrelated ASR hint on prop-tagged tracks
+        t_prop = Track("tp", "dialogue", 100, 500, (0.1, 0.3, 0.3, 0.4), jp_text="アイス", asr_text="電子レンジ", asr_status="mismatch", note="[语音疑似画面道具字]")
+        pack = export_web_prompt_pack([t_prop], load_profile("universal"))
+        arr = json.loads(pack.split("待翻译字幕 JSON：\n```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertNotIn("asr", arr[0])
 
 
 if __name__ == "__main__":

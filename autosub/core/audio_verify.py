@@ -147,31 +147,53 @@ def _find_hf_snapshot(model_dir: Path) -> Path | None:
     return None
 
 
+def _hf_hub_roots() -> list[Path]:
+    raw_roots: list[Path] = []
+    env_hub = (os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
+    if env_hub:
+        raw_roots.append(Path(env_hub))
+    env_hf = (os.environ.get("HF_HOME") or "").strip()
+    if env_hf:
+        raw_roots.append(Path(env_hf) / "hub")
+    raw_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    seen: set[str] = set()
+    out: list[Path] = []
+    for r in raw_roots:
+        key = str(r).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
 def _discover_cached_whisper_models_map() -> dict[str, Path]:
-    """Return `{model_name: local_snapshot_dir}` scanning app dir, HF env vars, and default user cache."""
+    """Return `{model_name: local_snapshot_dir}` scanning app dir, HF env vars, and default user cache.
+
+    Excludes secondary `anime-whisper` models (2-layer decoder; unsafe for primary `word_timestamps=True`).
+    """
     found: dict[str, Path] = {}
     local_root = get_app_root() / "models" / "whisper"
     if local_root.is_dir():
-        for child in sorted(local_root.iterdir()):
+        try:
+            children = sorted(local_root.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            if "anime-whisper" in child.name.lower():
+                continue
             if child.is_dir() and (child / "model.bin").is_file():
                 found.setdefault(child.name, child)
 
-    hf_hub_roots: list[Path] = []
-    env_hub = (os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
-    if env_hub:
-        hf_hub_roots.append(Path(env_hub))
-    env_hf = (os.environ.get("HF_HOME") or "").strip()
-    if env_hf:
-        hf_hub_roots.append(Path(env_hf) / "hub")
-    hf_hub_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-
-    seen_roots: set[str] = set()
-    for hf_hub in hf_hub_roots:
-        key = str(hf_hub).lower()
-        if key in seen_roots or not hf_hub.is_dir():
+    for hf_hub in _hf_hub_roots():
+        if not hf_hub.is_dir():
             continue
-        seen_roots.add(key)
-        for child in sorted(hf_hub.iterdir()):
+        try:
+            children = sorted(hf_hub.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if "anime-whisper" in child.name.lower():
+                continue
             if not child.is_dir() or not child.name.startswith("models--Systran--faster-whisper-"):
                 continue
             name = child.name.removeprefix("models--Systran--faster-whisper-")
@@ -331,10 +353,10 @@ def phonetic_similarity(ocr_jp: str, asr_window: str) -> float:
 
 
 def _format_ts(ms: int) -> str:
-    sec = max(0, ms) / 1000.0
-    m = int(sec // 60)
-    s = sec - m * 60
-    return f"{m:02d}:{s:05.2f}"
+    total_cs = int(round(max(0, ms) / 10.0))
+    m = total_cs // 6000
+    s_cs = total_cs % 6000
+    return f"{m:02d}:{s_cs // 100:02d}.{s_cs % 100:02d}"
 
 
 def _overlaps_skip(start_ms: int, end_ms: int, skip_intervals_ms: list[tuple[int, int]] | None) -> bool:
@@ -442,12 +464,13 @@ def align_asr_to_tracks(
         dur = max(1, int(tr.end_ms) - int(tr.start_ms))
         peer_intervals = [(o.start_ms, o.end_ms) for o in matched_dialogues if o is not tr]
 
-        # Rule A: Unspoken visual card/title/note overlapping matched dialogue.
+        # Rule A: Unspoken visual card/title/note overlapping matched dialogue (>=25% and >=250ms).
         if tr.kind in ("card", "title", "note"):
             cov = _union_overlap_ms(tr.start_ms, tr.end_ms, peer_intervals)
-            if cov >= min(250, dur * 0.30) or (cov / float(dur)) >= 0.25:
+            if cov >= max(250, int(dur * 0.25)):
                 tr.asr_status = "silent"
                 tr.asr_text = ""
+                tr.asr_sim = 0.0
             continue
 
         # Rule B: Short high-conf Japanese kana interjection bleeding words from an adjacent matched track.
@@ -479,6 +502,7 @@ def align_asr_to_tracks(
             if is_adjacent_bleed:
                 tr.asr_status = "silent"
                 tr.asr_text = ""
+                tr.asr_sim = 0.0
                 continue
 
         # Rule C: Non-destructive prop-text tag using UNION coverage of all matched dialogue peers.
@@ -533,7 +557,17 @@ def _get_whisper_model(
     device: str,
     compute_type: str,
     local_files_only: bool,
+    use_cache: bool = True,
 ) -> object:
+    if not use_cache:
+        from faster_whisper import WhisperModel
+
+        return WhisperModel(
+            model_size,
+            device=device,
+            compute_type=compute_type,
+            local_files_only=local_files_only,
+        )
     key = (model_size, device, compute_type)
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(key)
@@ -551,29 +585,25 @@ def _get_whisper_model(
         return model
 
 
-def _hf_hub_roots() -> list[Path]:
-    roots: list[Path] = []
-    env_hub = (os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
-    if env_hub:
-        roots.append(Path(env_hub))
-    env_hf = (os.environ.get("HF_HOME") or "").strip()
-    if env_hf:
-        roots.append(Path(env_hf) / "hub")
-    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-    return roots
-
-
 def _discover_anime_whisper_dir() -> Path | None:
     """Locate an optional local CTranslate2 `anime-whisper` model directory (never downloads)."""
     local_root = get_app_root() / "models" / "whisper"
     if local_root.is_dir():
-        for child in sorted(local_root.iterdir()):
+        try:
+            children = sorted(local_root.iterdir())
+        except OSError:
+            children = []
+        for child in children:
             if child.is_dir() and "anime-whisper" in child.name.lower() and (child / "model.bin").is_file():
                 return child
     for hf_hub in _hf_hub_roots():
         if not hf_hub.is_dir():
             continue
-        for child in sorted(hf_hub.iterdir()):
+        try:
+            children = sorted(hf_hub.iterdir())
+        except OSError:
+            continue
+        for child in children:
             if not child.is_dir() or "anime-whisper" not in child.name.lower() or not child.name.startswith("models--"):
                 continue
             snap = _find_hf_snapshot(child)
@@ -600,12 +630,15 @@ def _recheck_mismatches_with_anime_whisper(
     compute_type: str,
     anime_dir: Path | None = None,
     max_items: int = 30,
+    language: str = "ja",
 ) -> int:
     """Single-utterance re-check on non-prop `mismatch` lines using optional local `anime-whisper`.
 
-    Uses `word_timestamps=False` and no `initial_prompt` (required for `kotoba-whisper`/`anime-whisper`
-    2-layer decoders so CT2 never hits 32-layer `alignment_heads` crashes).
+    Uses `word_timestamps=False`, no `initial_prompt`, and `use_cache=False` so it never
+    hits 32-layer `alignment_heads` crashes or permanently pins a second model in VRAM.
     """
+    if (language or "").lower() != "ja":
+        return 0
     candidates = [
         tr for tr in tracks
         if tr.kind == "dialogue"
@@ -619,34 +652,59 @@ def _recheck_mismatches_with_anime_whisper(
     if aw_dir is None:
         return 0
 
+    rescued = 0
     try:
         from faster_whisper.audio import decode_audio
 
+        cur_device = device
         try:
-            aw_model = _get_whisper_model(str(aw_dir), device, compute_type, local_files_only=True)
+            aw_model = _get_whisper_model(
+                str(aw_dir), cur_device, compute_type, local_files_only=True, use_cache=False,
+            )
         except Exception:
-            if device == "cuda":
-                aw_model = _get_whisper_model(str(aw_dir), "cpu", "int8", local_files_only=True)
+            if cur_device == "cuda":
+                cur_device = "cpu"
+                aw_model = _get_whisper_model(
+                    str(aw_dir), "cpu", "int8", local_files_only=True, use_cache=False,
+                )
             else:
                 return 0
         wav = decode_audio(str(video_path), sampling_rate=16000)
         total_samples = len(wav)
-        rescued = 0
+        fell_back_cpu = cur_device == "cpu"
         for tr in candidates:
             s_i = max(0, int((int(tr.start_ms) - 120) * 16))
             e_i = min(total_samples, int((int(tr.end_ms) + 120) * 16))
             if e_i - s_i < 3200:
                 continue
             chunk = wav[s_i:e_i]
-            segs, _ = aw_model.transcribe(  # type: ignore[attr-defined]
-                chunk,
-                language="ja",
-                beam_size=5,
-                vad_filter=False,
-                word_timestamps=False,
-                condition_on_previous_text=False,
-            )
-            aw_text = "".join(str(getattr(sg, "text", "") or "") for sg in segs).strip()
+            try:
+                segs, _ = aw_model.transcribe(  # type: ignore[attr-defined]
+                    chunk,
+                    language="ja",
+                    beam_size=5,
+                    vad_filter=False,
+                    word_timestamps=False,
+                    condition_on_previous_text=False,
+                )
+                aw_text = "".join(str(getattr(sg, "text", "") or "") for sg in segs).strip()
+            except Exception:
+                if not fell_back_cpu:
+                    fell_back_cpu = True
+                    aw_model = _get_whisper_model(
+                        str(aw_dir), "cpu", "int8", local_files_only=True, use_cache=False,
+                    )
+                    segs, _ = aw_model.transcribe(  # type: ignore[attr-defined]
+                        chunk,
+                        language="ja",
+                        beam_size=5,
+                        vad_filter=False,
+                        word_timestamps=False,
+                        condition_on_previous_text=False,
+                    )
+                    aw_text = "".join(str(getattr(sg, "text", "") or "") for sg in segs).strip()
+                else:
+                    continue
             if not _strip_punct(aw_text):
                 continue
             aw_sim = phonetic_similarity(tr.jp_text, aw_text)
@@ -659,7 +717,7 @@ def _recheck_mismatches_with_anime_whisper(
                 rescued += 1
         return rescued
     except Exception:
-        return 0
+        return rescued
 
 
 def verify_tracks_with_whisper(
@@ -781,14 +839,14 @@ def verify_tracks_with_whisper(
         on_progress(0.85, "正在做日文读音对齐与漏轴检测…")
 
     tracks, stats = align_asr_to_tracks(tracks, words, segments, skip_intervals_ms=skip_intervals_ms)
-    rescued = _recheck_mismatches_with_anime_whisper(
-        Path(video_path), tracks, device=use_device, compute_type=compute_type,
+    _recheck_mismatches_with_anime_whisper(
+        Path(video_path), tracks, device=use_device, compute_type=compute_type, language=language,
     )
-    if rescued > 0:
-        active_checked = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
-        stats["matched"] = sum(1 for t in active_checked if t.asr_status == "match")
-        stats["mismatched"] = sum(1 for t in active_checked if t.asr_status == "mismatch")
-        stats["silent"] = sum(1 for t in active_checked if t.asr_status == "silent")
+    # Always recompute counts from tracks so partial recheck updates can never desync report totals.
+    active_checked = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
+    stats["matched"] = sum(1 for t in active_checked if t.asr_status == "match")
+    stats["mismatched"] = sum(1 for t in active_checked if t.asr_status == "mismatch")
+    stats["silent"] = sum(1 for t in active_checked if t.asr_status == "silent")
     elapsed = round(time.perf_counter() - t0, 2)
     report = AudioVerifyReport(
         enabled=True,

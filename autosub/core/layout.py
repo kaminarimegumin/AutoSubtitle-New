@@ -211,9 +211,12 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                 for o in translated_notes:
                     if o.id in visited_n:
                         continue
-                    ov_ms = min(cur.end_ms, o.end_ms) - max(cur.start_ms, o.start_ms)
-                    min_dur = max(1, min(cur.end_ms - cur.start_ms, o.end_ms - o.start_ms))
-                    if ov_ms < max(120, int(0.40 * min_dur)):
+                    # Enforce clique concurrency so a long header never chains sequential sub-notes.
+                    if not all(
+                        (min(m.end_ms, o.end_ms) - max(m.start_ms, o.start_ms))
+                        >= max(120, int(0.40 * max(1, min(m.end_ms - m.start_ms, o.end_ms - o.start_ms))))
+                        for m in group
+                    ):
                         continue
                     oxc = 0.5 * (o.bbox[0] + o.bbox[2])
                     vgap = max(cur.bbox[1] - o.bbox[3], o.bbox[1] - cur.bbox[3])
@@ -231,6 +234,7 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             total_h = sum(_rendered_line_count(o) * note_step for o in group)
             if len(group) >= 2 and grp_y2 <= 0.62:
                 below_y = int(round(grp_y2 * ph)) + 10
+                above_top = int(round(grp_y1 * ph)) - 10 - total_h
                 if below_y + total_h <= safe_h_bottom:
                     cursor = below_y
                     for o in group:
@@ -239,21 +243,29 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                         o.pos_x = grp_cx
                         o.pos_y = cursor
                         cursor += _rendered_line_count(o) * note_step
-                else:
-                    cursor = max(total_h + 16, int(round(grp_y1 * ph)) - 10)
+                elif above_top >= 16:
+                    cursor = int(round(grp_y1 * ph)) - 10
                     for o in reversed(group):
                         o.placement = "above_jp"
                         o.alignment = 2
                         o.pos_x = grp_cx
                         o.pos_y = cursor
                         cursor -= _rendered_line_count(o) * note_step
+                else:
+                    cursor = max(16, min(below_y, ph - total_h - 16))
+                    for o in group:
+                        o.placement = "below_jp"
+                        o.alignment = 8
+                        o.pos_x = grp_cx
+                        o.pos_y = cursor
+                        cursor += _rendered_line_count(o) * note_step
             elif len(group) == 1 and grp_x1 < 0.35 and (0.5 * (grp_x1 + grp_x2)) < 0.42:
                 o = group[0]
                 below_y = int(round(grp_y2 * ph)) + 8
                 if below_y + total_h <= safe_h_bottom:
                     o.placement = "below_jp"
-                    o.alignment = 8
-                    o.pos_x = grp_cx
+                    o.alignment = 7
+                    o.pos_x = max(cfg.style_note.margin_l, int(round(grp_x1 * pw)))
                     o.pos_y = below_y
 
     # Stabilize vertical Y anchors per original JP row (zero bounce on same row!)

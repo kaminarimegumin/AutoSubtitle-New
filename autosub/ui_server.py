@@ -38,6 +38,18 @@ from autosub.config.profiles import (
 )
 from autosub.core.ass_io import embed_multiborder, write_master_ass
 from autosub.core.audio_verify import verify_tracks_with_whisper, write_audio_verify_report
+from autosub.core.color import extract_subtitle_color
+from autosub.core.layout import _anchored_x, layout_tracks
+from autosub.core.models import DetBox
+from autosub.core.video_io import calibrate_bt601_to_bt709, is_flash_frame, probe_video
+from autosub.runtime_paths import default_det_model, get_app_root
+from autosub.timing.det_track import run_det_track
+from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
+from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
+from autosub.translate.api_translator import translate_tracks
+from autosub.translate.prompt_pack import export_web_prompt_pack
+
+_UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
 
 def _build_audio_verify_ui_payload(tracks: list[Any], audio_rep: Any) -> dict[str, Any]:
@@ -62,18 +74,6 @@ def _build_audio_verify_ui_payload(tracks: list[Any], audio_rep: Any) -> dict[st
             break
     data["flagged_tracks"] = flagged
     return data
-from autosub.core.color import extract_subtitle_color
-from autosub.core.layout import _anchored_x, layout_tracks
-from autosub.core.models import DetBox
-from autosub.core.video_io import calibrate_bt601_to_bt709, is_flash_frame, probe_video
-from autosub.runtime_paths import default_det_model, get_app_root
-from autosub.timing.det_track import run_det_track
-from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
-from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
-from autosub.translate.api_translator import translate_tracks
-from autosub.translate.prompt_pack import export_web_prompt_pack
-
-_UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 _MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 _MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 _INVALID_FNAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')

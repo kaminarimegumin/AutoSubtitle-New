@@ -279,7 +279,7 @@ def _should_accept_secondary_ocr(orig_txt: str, orig_conf: float, sec_txt: str, 
     if (not _has_cjk_or_kana(st)) and _has_latin_diacritic_or_backtick(st):
         return False
     # Never upgrade a low-conf 1-char non-CJK glitch ('I', 'O') to a 1-char token unless ultra-confident.
-    if (not _has_cjk_or_kana(ot)) and orig_conf < 0.45 and len(ot) <= 1 and len(st) <= 1 and sec_conf < 0.90:
+    if (not _has_cjk_or_kana(ot)) and orig_conf < 0.45 and len(ot) == 1 and len(st) <= 1 and sec_conf < 0.90:
         return False
     suspect_lat = _is_suspect_latin_ocr(ot)
     # Guard against symbol-dropping models (e.g., '○○と○○が' -> 'とが' at conf=1.00)
@@ -534,10 +534,14 @@ def absorb_fade_tail_ghosts(tracks: list[Track]) -> list[Track]:
                 best_host = j
                 break
             na = _norm_text(host.jp_text)
+            same_digits = [ch for ch in na if ch.isdigit()] == [ch for ch in nb if ch.isdigit()]
             if (
                 len(na) >= 2
-                and tail.ocr_conf < host.ocr_conf - 0.04
+                and tail.start_ms <= host.end_ms + 100
+                and tail.ocr_conf < 0.88
+                and tail.ocr_conf < host.ocr_conf - 0.08
                 and abs(len(na) - len(nb)) <= 1
+                and same_digits
                 and difflib.SequenceMatcher(None, na, nb).ratio() >= 0.40
             ):
                 best_host = j
@@ -731,14 +735,17 @@ def _frame_crop_is_same(raw_win: RawFrameWindow, fidx: int, ref_crop: np.ndarray
     cand = raw_win.crop_norm(fidx, norm_box)
     if cand is None or cand.shape != ref_crop.shape:
         return False
-    # Structural edge IoU rejects hard-cut swaps on non-white-halo subtitles even when
-    # bright backgrounds or low contrast fool bright-pixel IoU / mean L1 difference.
-    ref_e = cv2.Canny(ref_crop, 80, 180) > 0
-    cand_e = cv2.Canny(cand, 80, 180) > 0
-    edge_union = int((ref_e | cand_e).sum())
-    if edge_union >= 40:
-        edge_iou = int((ref_e & cand_e).sum()) / float(edge_union)
-        if edge_iou < 0.35:
+    # 1px-shift-tolerant dilated symmetric edge F1 (5x5 accounts for RawFrameWindow upscaling)
+    # rejects hard-cut swaps (~0.47) while tolerating 1px jitter (~1.00) on crisp white-halo lines.
+    ref_e = (cv2.Canny(ref_crop, 80, 180) > 0).astype(np.uint8)
+    cand_e = (cv2.Canny(cand, 80, 180) > 0).astype(np.uint8)
+    n_ref, n_cand = int(ref_e.sum()), int(cand_e.sum())
+    if n_ref >= 20 and n_cand >= 20:
+        k5 = np.ones((5, 5), dtype=np.uint8)
+        ref_d = cv2.dilate(ref_e, k5)
+        cand_d = cv2.dilate(cand_e, k5)
+        sym_f1 = (int((ref_e & cand_d).sum()) + int((cand_e & ref_d).sum())) / float(n_ref + n_cand)
+        if sym_f1 < 0.62:
             return False
     # Use bright-pixel (white halo) IoU + soft L1 so background motion doesn't confuse start/end!
     ref_b = (ref_crop > 195).astype(np.uint8)
@@ -986,12 +993,13 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
                 hit_contained = is_contained_same_box
                 break
         if hit is not None:
+            prev_obs = hit.obs_count
             hit.start_ms = min(hit.start_ms, tr.start_ms)
             hit.end_ms = max(hit.end_ms, tr.end_ms)
             hit.obs_count += tr.obs_count
             should_replace = (
                 (not hit_contained and tr.ocr_conf > hit.ocr_conf)
-                or (hit_contained and tr.obs_count > hit.obs_count and tr.ocr_conf > hit.ocr_conf)
+                or (hit_contained and tr.obs_count > prev_obs and tr.ocr_conf > hit.ocr_conf)
             )
             if should_replace:
                 hit.jp_text = tr.jp_text
@@ -1119,6 +1127,7 @@ def snap_hard_cut_boundaries(tracks: list[Track], snap_tol_ms: int = 85) -> list
                 # Deep same-region sequential overlap (e.g. b latched early onto background clutter).
                 if (b.end_ms - a.end_ms) >= 300:
                     b.start_ms = a.end_ms
+                    dlg[i + 1 :] = sorted(dlg[i + 1 :], key=lambda t: (t.start_ms, t.bbox[1]))
                 else:
                     a.end_ms = b.start_ms
                 break
@@ -1202,29 +1211,45 @@ def merge_horizontal_split_tracks(
                     continue
                 if not _is_same_multiline_color(a, b, allow_monochrome):
                     continue
-                ha = max(0.01, g_left.bbox[3] - g_left.bbox[1])
-                hb = max(0.01, b.bbox[3] - b.bbox[1])
-                v_inter = max(0.0, min(g_left.bbox[3], b.bbox[3]) - max(g_left.bbox[1], b.bbox[1]))
-                v_ov = v_inter / max(1e-6, min(ha, hb))
-                h_ratio = min(ha, hb) / max(ha, hb)
-                ayc = 0.5 * (g_left.bbox[1] + g_left.bbox[3])
-                byc = 0.5 * (b.bbox[1] + b.bbox[3])
-                if v_ov < 0.65 or h_ratio < 0.65 or abs(ayc - byc) > 0.30 * max(ha, hb):
-                    continue
-                max_gap = max(0.06, 1.2 * max(ha, hb))
+                def _same_row_geom(anchor: Track, cand: Track) -> bool:
+                    ha_ = max(0.01, anchor.bbox[3] - anchor.bbox[1])
+                    hb_ = max(0.01, cand.bbox[3] - cand.bbox[1])
+                    vi = max(0.0, min(anchor.bbox[3], cand.bbox[3]) - max(anchor.bbox[1], cand.bbox[1]))
+                    vov = vi / max(1e-6, min(ha_, hb_))
+                    hr = min(ha_, hb_) / max(ha_, hb_)
+                    ayc_ = 0.5 * (anchor.bbox[1] + anchor.bbox[3])
+                    byc_ = 0.5 * (cand.bbox[1] + cand.bbox[3])
+                    return vov >= 0.65 and hr >= 0.65 and abs(ayc_ - byc_) <= 0.30 * max(ha_, hb_)
+
+                max_gap_r = (
+                    max(0.04, 0.80 * max(g_right.bbox[3] - g_right.bbox[1], b.bbox[3] - b.bbox[1]))
+                    if a.kind == "card"
+                    else max(0.06, 1.2 * max(g_right.bbox[3] - g_right.bbox[1], b.bbox[3] - b.bbox[1]))
+                )
+                max_gap_l = (
+                    max(0.04, 0.80 * max(g_left.bbox[3] - g_left.bbox[1], b.bbox[3] - b.bbox[1]))
+                    if a.kind == "card"
+                    else max(0.06, 1.2 * max(g_left.bbox[3] - g_left.bbox[1], b.bbox[3] - b.bbox[1]))
+                )
                 gap_right = b.bbox[0] - g_right.bbox[2]
                 gap_left = g_left.bbox[0] - b.bbox[2]
-                ok_right = (0.0 <= gap_right <= max_gap) or (
-                    -0.085 <= gap_right < 0.0
-                    and abs(gap_right) <= 0.45 * min(g_right.bbox[2] - g_right.bbox[0], b.bbox[2] - b.bbox[0])
-                    and b.bbox[0] > g_right.bbox[0] + 0.04
-                    and b.bbox[2] > g_right.bbox[2] + 0.04
+                ok_right = _same_row_geom(g_right, b) and (
+                    (0.0 <= gap_right <= max_gap_r)
+                    or (
+                        -0.085 <= gap_right < 0.0
+                        and abs(gap_right) <= 0.45 * min(g_right.bbox[2] - g_right.bbox[0], b.bbox[2] - b.bbox[0])
+                        and b.bbox[0] > g_right.bbox[0] + 0.04
+                        and b.bbox[2] > g_right.bbox[2] + 0.04
+                    )
                 )
-                ok_left = (0.0 <= gap_left <= max_gap) or (
-                    -0.085 <= gap_left < 0.0
-                    and abs(gap_left) <= 0.45 * min(g_left.bbox[2] - g_left.bbox[0], b.bbox[2] - b.bbox[0])
-                    and g_left.bbox[0] > b.bbox[0] + 0.04
-                    and g_left.bbox[2] > b.bbox[2] + 0.04
+                ok_left = _same_row_geom(g_left, b) and (
+                    (0.0 <= gap_left <= max_gap_l)
+                    or (
+                        -0.085 <= gap_left < 0.0
+                        and abs(gap_left) <= 0.45 * min(g_left.bbox[2] - g_left.bbox[0], b.bbox[2] - b.bbox[0])
+                        and g_left.bbox[0] > b.bbox[0] + 0.04
+                        and g_left.bbox[2] > b.bbox[2] + 0.04
+                    )
                 )
                 if not (ok_right or ok_left):
                     continue
@@ -1238,15 +1263,15 @@ def merge_horizontal_split_tracks(
             group.sort(key=lambda g: g.bbox[0])
             parts: list[str] = []
             prev_track: Track | None = None
-            prev_text = ""
             for g in group:
                 t_s = g.jp_text.strip()
                 if not t_s:
                     continue
-                # Deduplicate overlapping seam character(s) when split boxes overlap horizontally.
+                # Deduplicate overlapping seam character(s) against full accumulated text so 3+ fragments stitch cleanly.
                 if prev_track is not None and g.bbox[0] < prev_track.bbox[2] - 0.008:
-                    for k in range(min(3, len(prev_text), len(t_s)), 0, -1):
-                        if prev_text.endswith(t_s[:k]):
+                    accum = "".join(parts)
+                    for k in range(min(3, len(accum), len(t_s)), 0, -1):
+                        if accum.endswith(t_s[:k]):
                             t_s = t_s[k:]
                             break
                 if not t_s:
@@ -1257,7 +1282,6 @@ def merge_horizontal_split_tracks(
                 else:
                     parts.append(t_s)
                 prev_track = g
-                prev_text = t_s
             out.append(Track(
                 id=a.id,
                 kind=a.kind,
@@ -1859,11 +1883,17 @@ def run_det_track(
                         secondary_rec_improved += 1
 
         # Normalize stylized trailing '∞' ellipsis misreads and 3-dot solid ellipsis crops ('88' -> '…')
+        all_kept_tracks = [tr for tr, _ in kept_ats]
         for tr, at in kept_ats:
             if tr.kind != "decor" and tr.jp_text:
                 tr.jp_text = _normalize_ocr_trailing_infinity(tr.jp_text)
-                if _SUSPECT_ELLIPSIS_MISREAD_RE.match(tr.jp_text.strip()) and _is_three_dot_ellipsis_crop(at.best_crop):
+                if (
+                    _SUSPECT_ELLIPSIS_MISREAD_RE.match(tr.jp_text.strip())
+                    and not _is_tiny_concurrent_zero_prop(tr, all_kept_tracks)
+                    and _is_three_dot_ellipsis_crop(at.best_crop)
+                ):
                     tr.jp_text = "…"
+                    tr.ocr_conf = max(tr.ocr_conf, 0.85)
     else:
         secondary_rec_used = 0
         secondary_rec_improved = 0
