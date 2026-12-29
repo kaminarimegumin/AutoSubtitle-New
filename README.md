@@ -151,7 +151,7 @@ python -m autosub.packaging.build_portable --with-group-internal-zip
 
 ## 开发与验证
 
-协作规范、代码铁律与 PR 流程请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+协作规范、代码铁律与 PR 流程请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；生态调研与后续演进计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ```bash
 python -m unittest discover -s tests/v2 -p "test_*.py" -v
