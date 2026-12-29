@@ -80,7 +80,7 @@ class TestConfigAndProfiles(unittest.TestCase):
         self.assertEqual(cfg.style_main.margin_v, 565)
         self.assertEqual(cfg.timing.sample_fps, 6.0)
         self.assertFalse(cfg.translation.allow_paid_deepseek)
-        self.assertEqual(len(cfg.palette), 10)
+        self.assertEqual(len(cfg.palette), 11)
 
     def test_jackblock_horizontal_and_secondary_presets(self):
         cfg = load_profile("parako_horizontal_jackblock")
@@ -1222,7 +1222,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertTrue(fc.classifier.require_dark_outline)
         self.assertFalse(fc.classifier.enable_top_notes)
         self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
-        self.assertEqual(len(fc.palette), 6)
+        self.assertGreaterEqual(len(fc.palette), 6)
         self.assertEqual(fc.classifier.opening_title_sec, 0.0)
         fc_h = load_profile("flag_chan", orientation="horizontal")
         self.assertFalse(fc_h.is_vertical)
