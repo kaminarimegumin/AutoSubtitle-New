@@ -1214,7 +1214,19 @@ def merge_horizontal_split_tracks(
                 max_gap = max(0.06, 1.2 * max(ha, hb))
                 gap_right = b.bbox[0] - g_right.bbox[2]
                 gap_left = g_left.bbox[0] - b.bbox[2]
-                if not ((-0.04 <= gap_right <= max_gap) or (-0.04 <= gap_left <= max_gap)):
+                ok_right = (0.0 <= gap_right <= max_gap) or (
+                    -0.085 <= gap_right < 0.0
+                    and abs(gap_right) <= 0.45 * min(g_right.bbox[2] - g_right.bbox[0], b.bbox[2] - b.bbox[0])
+                    and b.bbox[0] > g_right.bbox[0] + 0.04
+                    and b.bbox[2] > g_right.bbox[2] + 0.04
+                )
+                ok_left = (0.0 <= gap_left <= max_gap) or (
+                    -0.085 <= gap_left < 0.0
+                    and abs(gap_left) <= 0.45 * min(g_left.bbox[2] - g_left.bbox[0], b.bbox[2] - b.bbox[0])
+                    and g_left.bbox[0] > b.bbox[0] + 0.04
+                    and g_left.bbox[2] > b.bbox[2] + 0.04
+                )
+                if not (ok_right or ok_left):
                     continue
                 group.append(b)
                 used.add(j)
@@ -1225,14 +1237,27 @@ def merge_horizontal_split_tracks(
         else:
             group.sort(key=lambda g: g.bbox[0])
             parts: list[str] = []
+            prev_track: Track | None = None
+            prev_text = ""
             for g in group:
                 t_s = g.jp_text.strip()
                 if not t_s:
+                    continue
+                # Deduplicate overlapping seam character(s) when split boxes overlap horizontally.
+                if prev_track is not None and g.bbox[0] < prev_track.bbox[2] - 0.008:
+                    for k in range(min(3, len(prev_text), len(t_s)), 0, -1):
+                        if prev_text.endswith(t_s[:k]):
+                            t_s = t_s[k:]
+                            break
+                if not t_s:
+                    prev_track = g
                     continue
                 if parts and parts[-1][-1].isascii() and parts[-1][-1].isalnum() and t_s[0].isascii() and t_s[0].isalnum():
                     parts.append(" " + t_s)
                 else:
                     parts.append(t_s)
+                prev_track = g
+                prev_text = t_s
             out.append(Track(
                 id=a.id,
                 kind=a.kind,

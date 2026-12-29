@@ -3270,5 +3270,75 @@ class TestCycle4HardeningAndUiAudit(unittest.TestCase):
             srv.server_close()
 
 
+class TestCycle5AudioAndSeamFixes(unittest.TestCase):
+    def test_horizontal_split_seam_overlap_dedups_duplicated_char(self):
+        from autosub.timing.det_track import merge_horizontal_split_tracks
+
+        t_l = Track(
+            "t3", "dialogue", 1210, 2830, (0.1743, 0.6612, 0.5941, 0.7148),
+            jp_text="いやあぶな、な", ocr_conf=0.95, color_hex="#16DBC6", color_mode="core_fill", obs_count=8,
+        )
+        t_r = Track(
+            "t2", "dialogue", 1210, 2830, (0.5431, 0.6603, 0.8299, 0.7133),
+            jp_text="なにこれ", ocr_conf=1.00, color_hex="#16DBC6", color_mode="core_fill", obs_count=8,
+        )
+        res = merge_horizontal_split_tracks([t_r, t_l])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].jp_text, "いやあぶな、なにこれ")
+
+        # Non-overlapping adjacent boxes MUST NOT strip matching boundary characters
+        a_l = Track("a1", "dialogue", 1000, 2000, (0.20, 0.66, 0.45, 0.71), jp_text="いい", ocr_conf=0.98, color_hex="#16DBC6", color_mode="core_fill", obs_count=5)
+        a_r = Track("a2", "dialogue", 1000, 2000, (0.46, 0.66, 0.70, 0.71), jp_text="いの", ocr_conf=0.98, color_hex="#16DBC6", color_mode="core_fill", obs_count=5)
+        res_adj = merge_horizontal_split_tracks([a_l, a_r])
+        self.assertEqual(len(res_adj), 1)
+        self.assertEqual(res_adj[0].jp_text, "いいいの")
+
+    def test_audio_verify_skips_cleanly_on_video_without_audio_stream(self):
+        from unittest import mock
+        from autosub.core.audio_verify import verify_tracks_with_whisper
+
+        t1 = Track("t1", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8), jp_text="テスト")
+        with mock.patch("autosub.core.audio_verify._video_has_audio_stream", return_value=False):
+            _, rep = verify_tracks_with_whisper("silent.mp4", [t1])
+        self.assertFalse(rep.enabled)
+        self.assertIn("不含音轨", rep.error)
+
+    def test_anime_whisper_mismatch_recheck_rescues_anime_shout_and_keeps_prop(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from autosub.core.audio_verify import _recheck_mismatches_with_anime_whisper
+
+        t_shout = Track(
+            "t1", "dialogue", 18870, 19570, (0.2, 0.7, 0.8, 0.8),
+            jp_text="まっず！？", asr_text="もっつ!全", asr_status="mismatch", asr_sim=0.33,
+        )
+        t_prop = Track(
+            "t2", "dialogue", 630, 1000, (0.1, 0.3, 0.3, 0.4),
+            jp_text="イス", asr_text="子レンジで", asr_status="mismatch", asr_sim=0.0,
+            note="[语音疑似画面道具字]",
+        )
+        t_typo = Track(
+            "t3", "dialogue", 3000, 3800, (0.2, 0.7, 0.8, 0.8),
+            jp_text="力ゲチ习", asr_text="影千代", asr_status="mismatch", asr_sim=0.25,
+        )
+        reply_texts = iter(["まっぜぇ!?", "影千代"])
+
+        class _StubModel:
+            def transcribe(self, chunk, **_kw):
+                return [SimpleNamespace(text=next(reply_texts))], None
+
+        with mock.patch("autosub.core.audio_verify._get_whisper_model", return_value=_StubModel()), \
+             mock.patch("faster_whisper.audio.decode_audio", return_value=np.zeros(16000 * 25, dtype=np.float32)):
+            rescued = _recheck_mismatches_with_anime_whisper(
+                Path("dummy.mp4"), [t_shout, t_prop, t_typo],
+                device="cuda", compute_type="float16", anime_dir=Path("dummy_aw"),
+            )
+        self.assertEqual(rescued, 1)
+        self.assertEqual(t_shout.asr_status, "match")
+        self.assertGreaterEqual(t_shout.asr_sim, 0.65)
+        self.assertEqual(t_prop.asr_status, "mismatch")
+        self.assertEqual(t_typo.asr_status, "mismatch")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

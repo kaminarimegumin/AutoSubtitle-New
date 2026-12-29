@@ -239,6 +239,7 @@ def probe_whisper_status() -> dict:
         "cached_models": cached,
         "default_model": default_model,
         "pyopenjtalk": _has_pyopenjtalk(),
+        "anime_whisper_available": _discover_anime_whisper_dir() is not None,
     }
 
 
@@ -550,6 +551,117 @@ def _get_whisper_model(
         return model
 
 
+def _hf_hub_roots() -> list[Path]:
+    roots: list[Path] = []
+    env_hub = (os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
+    if env_hub:
+        roots.append(Path(env_hub))
+    env_hf = (os.environ.get("HF_HOME") or "").strip()
+    if env_hf:
+        roots.append(Path(env_hf) / "hub")
+    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    return roots
+
+
+def _discover_anime_whisper_dir() -> Path | None:
+    """Locate an optional local CTranslate2 `anime-whisper` model directory (never downloads)."""
+    local_root = get_app_root() / "models" / "whisper"
+    if local_root.is_dir():
+        for child in sorted(local_root.iterdir()):
+            if child.is_dir() and "anime-whisper" in child.name.lower() and (child / "model.bin").is_file():
+                return child
+    for hf_hub in _hf_hub_roots():
+        if not hf_hub.is_dir():
+            continue
+        for child in sorted(hf_hub.iterdir()):
+            if not child.is_dir() or "anime-whisper" not in child.name.lower() or not child.name.startswith("models--"):
+                continue
+            snap = _find_hf_snapshot(child)
+            if snap is not None:
+                return snap
+    return None
+
+
+def _video_has_audio_stream(video_path: Path) -> bool:
+    """Return True if `video_path` contains at least one audio stream (safe fallback True)."""
+    try:
+        import av
+
+        with av.open(str(video_path)) as container:
+            return len(container.streams.audio) > 0
+    except Exception:
+        return True
+
+
+def _recheck_mismatches_with_anime_whisper(
+    video_path: Path,
+    tracks: list[Track],
+    device: str,
+    compute_type: str,
+    anime_dir: Path | None = None,
+    max_items: int = 30,
+) -> int:
+    """Single-utterance re-check on non-prop `mismatch` lines using optional local `anime-whisper`.
+
+    Uses `word_timestamps=False` and no `initial_prompt` (required for `kotoba-whisper`/`anime-whisper`
+    2-layer decoders so CT2 never hits 32-layer `alignment_heads` crashes).
+    """
+    candidates = [
+        tr for tr in tracks
+        if tr.kind == "dialogue"
+        and tr.asr_status == "mismatch"
+        and "[语音疑似画面道具字]" not in (tr.note or "")
+        and len(_strip_punct(tr.jp_text)) >= 2
+    ][:max_items]
+    if not candidates:
+        return 0
+    aw_dir = anime_dir if anime_dir is not None else _discover_anime_whisper_dir()
+    if aw_dir is None:
+        return 0
+
+    try:
+        from faster_whisper.audio import decode_audio
+
+        try:
+            aw_model = _get_whisper_model(str(aw_dir), device, compute_type, local_files_only=True)
+        except Exception:
+            if device == "cuda":
+                aw_model = _get_whisper_model(str(aw_dir), "cpu", "int8", local_files_only=True)
+            else:
+                return 0
+        wav = decode_audio(str(video_path), sampling_rate=16000)
+        total_samples = len(wav)
+        rescued = 0
+        for tr in candidates:
+            s_i = max(0, int((int(tr.start_ms) - 120) * 16))
+            e_i = min(total_samples, int((int(tr.end_ms) + 120) * 16))
+            if e_i - s_i < 3200:
+                continue
+            chunk = wav[s_i:e_i]
+            segs, _ = aw_model.transcribe(  # type: ignore[attr-defined]
+                chunk,
+                language="ja",
+                beam_size=5,
+                vad_filter=False,
+                word_timestamps=False,
+                condition_on_previous_text=False,
+            )
+            aw_text = "".join(str(getattr(sg, "text", "") or "") for sg in segs).strip()
+            if not _strip_punct(aw_text):
+                continue
+            aw_sim = phonetic_similarity(tr.jp_text, aw_text)
+            clean_jp = _strip_punct(tr.jp_text)
+            match_thresh = 0.50 if len(clean_jp) <= 2 else 0.60
+            if aw_sim >= match_thresh and aw_sim >= float(tr.asr_sim or 0.0) + 0.12:
+                tr.asr_status = "match"
+                tr.asr_text = aw_text
+                tr.asr_sim = round(aw_sim, 3)
+                rescued += 1
+        return rescued
+    except Exception:
+        return 0
+
+
 def verify_tracks_with_whisper(
     video_path: str | Path,
     tracks: list[Track],
@@ -567,6 +679,13 @@ def verify_tracks_with_whisper(
             enabled=False, model="", device="", compute_type="",
             elapsed_sec=0.0, total_checked=0, matched=0, mismatched=0, silent=0,
             error="未安装 faster-whisper，已跳过语音校验。",
+        )
+    if not _video_has_audio_stream(Path(video_path)):
+        return tracks, AudioVerifyReport(
+            enabled=False, model="", device="", compute_type="",
+            elapsed_sec=round(time.perf_counter() - t0, 2),
+            total_checked=0, matched=0, mismatched=0, silent=0,
+            error="视频不含音轨，已跳过语音校验。",
         )
 
     use_device = status["device"] if device == "auto" else device
@@ -662,6 +781,14 @@ def verify_tracks_with_whisper(
         on_progress(0.85, "正在做日文读音对齐与漏轴检测…")
 
     tracks, stats = align_asr_to_tracks(tracks, words, segments, skip_intervals_ms=skip_intervals_ms)
+    rescued = _recheck_mismatches_with_anime_whisper(
+        Path(video_path), tracks, device=use_device, compute_type=compute_type,
+    )
+    if rescued > 0:
+        active_checked = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
+        stats["matched"] = sum(1 for t in active_checked if t.asr_status == "match")
+        stats["mismatched"] = sum(1 for t in active_checked if t.asr_status == "mismatch")
+        stats["silent"] = sum(1 for t in active_checked if t.asr_status == "silent")
     elapsed = round(time.perf_counter() - t0, 2)
     report = AudioVerifyReport(
         enabled=True,
