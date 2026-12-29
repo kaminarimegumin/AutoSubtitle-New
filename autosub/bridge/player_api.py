@@ -11,11 +11,41 @@ from autosub.core.models import Track, VideoMeta
 SCHEMA_VERSION = "autosub.tracks.v1"
 
 
+def _serialize_track(t: Track) -> dict:
+    item = {
+        "id": t.id,
+        "kind": t.kind,
+        "start_ms": t.start_ms,
+        "end_ms": t.end_ms,
+        "bbox": list(t.bbox),
+        "placement": t.placement,
+        "speaker_style": t.speaker_style,
+        "color_hex": t.color_hex,
+        "color_mode": t.color_mode,
+        "jp_text": t.jp_text,
+        "cn_text": t.cn_text,
+        "ocr_conf": t.ocr_conf,
+        "rep_frame_idx": t.rep_frame_idx,
+        "translation_source": t.translation_source,
+        "note": t.note,
+        "pos_x": t.pos_x,
+        "pos_y": t.pos_y,
+        "alignment": t.alignment,
+    }
+    if t.asr_status != "unchecked":
+        item["asr_text"] = t.asr_text
+        item["asr_status"] = t.asr_status
+        item["asr_sim"] = t.asr_sim
+        item["speech_ratio"] = t.speech_ratio
+    return item
+
+
 def export_tracks_json(
     tracks: list[Track],
     meta: VideoMeta,
     cfg: ProjectConfig,
     out_path: str | Path,
+    audio_verify: dict | None = None,
 ) -> Path:
     payload = {
         "schema": SCHEMA_VERSION,
@@ -28,30 +58,10 @@ def export_tracks_json(
             "fps": meta.fps,
             "duration_ms": meta.duration_ms,
         },
-        "tracks": [
-            {
-                "id": t.id,
-                "kind": t.kind,
-                "start_ms": t.start_ms,
-                "end_ms": t.end_ms,
-                "bbox": list(t.bbox),
-                "placement": t.placement,
-                "speaker_style": t.speaker_style,
-                "color_hex": t.color_hex,
-                "color_mode": t.color_mode,
-                "jp_text": t.jp_text,
-                "cn_text": t.cn_text,
-                "ocr_conf": t.ocr_conf,
-                "rep_frame_idx": t.rep_frame_idx,
-                "translation_source": t.translation_source,
-                "note": t.note,
-                "pos_x": t.pos_x,
-                "pos_y": t.pos_y,
-                "alignment": t.alignment,
-            }
-            for t in tracks
-        ],
+        "tracks": [_serialize_track(t) for t in tracks],
     }
+    if audio_verify is not None:
+        payload["audio_verify"] = audio_verify
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -72,6 +82,8 @@ def load_tracks_json(path: str | Path) -> tuple[VideoMeta, dict, list[Track]]:
         duration_ms=int(v["duration_ms"]),
     )
     info = {"profile": data.get("profile"), "outline_preset": data.get("outline_preset")}
+    if "audio_verify" in data:
+        info["audio_verify"] = data["audio_verify"]
     tracks = [
         Track(
             id=t["id"],
@@ -92,6 +104,10 @@ def load_tracks_json(path: str | Path) -> tuple[VideoMeta, dict, list[Track]]:
             pos_x=t.get("pos_x"),
             pos_y=t.get("pos_y"),
             alignment=t.get("alignment"),
+            asr_text=t.get("asr_text", ""),
+            asr_status=t.get("asr_status", "unchecked"),
+            asr_sim=float(t.get("asr_sim", 0.0)),
+            speech_ratio=float(t.get("speech_ratio", 0.0)),
         )
         for t in data.get("tracks", [])
     ]

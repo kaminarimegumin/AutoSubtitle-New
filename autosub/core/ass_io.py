@@ -24,6 +24,33 @@ def _fmt_ass_time(ms: int) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def _fmt_style_line(
+    name: str,
+    font_name: str,
+    font_size: int,
+    primary_ass: str,
+    outline_ass: str,
+    back_color: str,
+    bold: bool,
+    spacing: float,
+    border_style: int,
+    outline: float,
+    shadow: float,
+    alignment: int,
+    margin_l: int,
+    margin_r: int,
+    margin_v: int,
+    scale_x: int = 100,
+) -> str:
+    bold_i = -1 if bold else 0
+    bc = back_color or "&H00000000"
+    return (
+        f"Style: {name},{font_name},{font_size},{primary_ass},&H00FFFFFF,{outline_ass},{bc},"
+        f"{bold_i},0,0,0,{scale_x},100,{spacing},0,{border_style},{outline},{shadow},{alignment},"
+        f"{margin_l},{margin_r},{margin_v},1"
+    )
+
+
 def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tuple[list[str], dict[str, str]]:
     pw, ph = cfg.reference_resolution
     sm, sn, st = cfg.style_main, cfg.style_note, cfg.style_title
@@ -34,6 +61,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
         f"PlayResY: {ph}",
         "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
         f"; Profile: {cfg.profile_key} | OutlinePreset: {cfg.outline_preset}",
         "",
         "[V4+ Styles]",
@@ -45,26 +73,33 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
     primary_ass = rgb_to_ass_bgr(sm.primary_color)
     inner_ass = rgb_to_ass_bgr(sm.inner_color)
     outer_ass = rgb_to_ass_bgr(sm.outer_color)
-    bold_i = -1 if sm.bold else 0
+    pal_by_style = {p.style_name: p for p in cfg.palette}
+    extra_by_name = {es.name: es for es in cfg.extra_styles}
     emitted: dict[str, str] = {}
     lines.append(
-        f"Style: {sm.name},{sm.font_name},{sm.font_size},{primary_ass},&H00FFFFFF,{inner_ass},&H00000000,"
-        f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
-        f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+        _fmt_style_line(
+            sm.name, sm.font_name, sm.font_size, primary_ass, inner_ass, sm.back_color,
+            sm.bold, sm.spacing, sm.border_style, sm.inner_bord, sm.shadow,
+            sm.alignment, sm.margin_l, sm.margin_r, sm.margin_v, scale_x=sm.scale_x,
+        )
     )
     emitted[sm.name] = sm.primary_color.upper()
     if "原文同色#正文#1" not in emitted and tracks and any(t.speaker_style == "原文同色#正文#1" for t in tracks):
         lines.append(
-            f"Style: 原文同色#正文#1,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{inner_ass},&H00000000,"
-            f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
-            f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+            _fmt_style_line(
+                "原文同色#正文#1", sm.font_name, sm.font_size, "&H00FFFFFF", inner_ass, sm.back_color,
+                sm.bold, sm.spacing, sm.border_style, sm.inner_bord, sm.shadow,
+                sm.alignment, sm.margin_l, sm.margin_r, sm.margin_v, scale_x=sm.scale_x,
+            )
         )
         emitted["原文同色#正文#1"] = "#FFFFFF"
     if sm.outer_bord > 0:
         lines.append(
-            f"Style: 白边框#正文#2,{sm.font_name},{sm.font_size},&H00FFFFFF,&H00FFFFFF,{outer_ass},&H00000000,"
-            f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.outer_bord},0,{sm.alignment},"
-            f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+            _fmt_style_line(
+                "白边框#正文#2", sm.font_name, sm.font_size, "&H00FFFFFF", outer_ass, sm.outer_back_color or "&H17000000",
+                sm.bold, sm.spacing, 1, sm.outer_bord, sm.outer_shadow,
+                sm.alignment, sm.margin_l, sm.margin_r, sm.margin_v, scale_x=sm.scale_x,
+            )
         )
         emitted["白边框#正文#2"] = "#FFFFFF"
     # Emit hardcoded palette styles ONLY when color_policy == "palette"
@@ -72,35 +107,62 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
         for p in cfg.palette:
             if p.style_name in emitted:
                 continue
+            p_inner = p.outline_ass_bgr or (rgb_to_ass_bgr(p.outline_hex) if p.outline_hex else inner_ass)
+            p_back = p.back_color or sm.back_color
             lines.append(
-                f"Style: {p.style_name},{sm.font_name},{sm.font_size},{p.ass_bgr},&H00FFFFFF,{inner_ass},&H00000000,"
-                f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
-                f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+                _fmt_style_line(
+                    p.style_name, sm.font_name, sm.font_size, p.ass_bgr, p_inner, p_back,
+                    sm.bold, sm.spacing, sm.border_style, sm.inner_bord, sm.shadow,
+                    sm.alignment, sm.margin_l, sm.margin_r, sm.margin_v, scale_x=sm.scale_x,
+                )
             )
             emitted[p.style_name] = p.hex_rgb.upper()
     # Dynamic exact-sampled or auto-clustered speaker styles (raw subtitle hex!)
     if tracks:
         for tr in tracks:
-            if tr.kind not in ("dialogue", "card") or not tr.speaker_style or tr.speaker_style in emitted:
+            if tr.kind not in ("dialogue", "card") or not tr.speaker_style or tr.speaker_style in emitted or tr.speaker_style in extra_by_name:
                 continue
             hx = tr.color_hex.upper()
+            pe = pal_by_style.get(tr.speaker_style)
+            t_inner = (pe.outline_ass_bgr or (rgb_to_ass_bgr(pe.outline_hex) if pe.outline_hex else inner_ass)) if pe else inner_ass
+            t_back = (pe.back_color or sm.back_color) if pe else sm.back_color
             lines.append(
-                f"Style: {tr.speaker_style},{sm.font_name},{sm.font_size},{rgb_to_ass_bgr(hx)},&H00FFFFFF,{inner_ass},&H00000000,"
-                f"{bold_i},0,0,0,100,100,{sm.spacing},0,1,{sm.inner_bord},{sm.shadow},{sm.alignment},"
-                f"{sm.margin_l},{sm.margin_r},{sm.margin_v},1"
+                _fmt_style_line(
+                    tr.speaker_style, sm.font_name, sm.font_size, rgb_to_ass_bgr(hx), t_inner, t_back,
+                    sm.bold, sm.spacing, sm.border_style, sm.inner_bord, sm.shadow,
+                    sm.alignment, sm.margin_l, sm.margin_r, sm.margin_v, scale_x=sm.scale_x,
+                )
             )
             emitted[tr.speaker_style] = hx
     # Note & title styles
     lines.append(
-        f"Style: {sn.name},{sn.font_name},{sn.font_size},&H00FFFFFF,&H00FFFFFF,{rgb_to_ass_bgr(sn.inner_color)},"
-        f"&H910E0807,-1,0,0,0,100,100,{sn.spacing},0,1,{sn.inner_bord},{sn.shadow},{sn.alignment},"
-        f"{sn.margin_l},{sn.margin_r},{sn.margin_v},1"
+        _fmt_style_line(
+            sn.name, sn.font_name, sn.font_size, rgb_to_ass_bgr(sn.primary_color), rgb_to_ass_bgr(sn.inner_color),
+            sn.back_color or "&H910E0807", sn.bold, sn.spacing, sn.border_style, sn.inner_bord, sn.shadow,
+            sn.alignment, sn.margin_l, sn.margin_r, sn.margin_v, scale_x=sn.scale_x,
+        )
     )
+    emitted[sn.name] = sn.primary_color.upper()
     lines.append(
-        f"Style: {st.name},{st.font_name},{st.font_size},&H00FFFFFF,&H00FFFFFF,{rgb_to_ass_bgr(st.inner_color)},"
-        f"&H910E0807,-1,0,0,0,100,100,{st.spacing},0,1,{st.inner_bord},{st.shadow},{st.alignment},"
-        f"{st.margin_l},{st.margin_r},{st.margin_v},1"
+        _fmt_style_line(
+            st.name, st.font_name, st.font_size, rgb_to_ass_bgr(st.primary_color), rgb_to_ass_bgr(st.inner_color),
+            st.back_color or "&H910E0807", st.bold, st.spacing, st.border_style, st.inner_bord, st.shadow,
+            st.alignment, st.margin_l, st.margin_r, st.margin_v, scale_x=st.scale_x,
+        )
     )
+    emitted[st.name] = st.primary_color.upper()
+    # Optional series extra styles (e.g. secondary title, box banner, narration, transition)
+    for es in cfg.extra_styles:
+        if es.name in emitted:
+            continue
+        lines.append(
+            _fmt_style_line(
+                es.name, es.font_name, es.font_size, rgb_to_ass_bgr(es.primary_color), rgb_to_ass_bgr(es.inner_color),
+                es.back_color or "&H910E0807", es.bold, es.spacing, es.border_style, es.inner_bord, es.shadow,
+                es.alignment, es.margin_l, es.margin_r, es.margin_v, scale_x=es.scale_x,
+            )
+        )
+        emitted[es.name] = es.primary_color.upper()
     lines += [
         "",
         "[Events]",
@@ -151,7 +213,13 @@ def write_master_ass(
                 tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}"
         prefix = f"{{{tags}}}" if tags else ""
         # On horizontal native bilingual, emit CN above JP
-        if (not cfg.is_vertical) and tr.kind == "dialogue" and tr.cn_text.strip() and tr.jp_text.strip():
+        if (
+            (not cfg.is_vertical)
+            and cfg.default_placement == "bilingual_bottom"
+            and tr.kind == "dialogue"
+            and tr.cn_text.strip()
+            and tr.jp_text.strip()
+        ):
             jp_size = int(round(cfg.style_main.font_size / 0.79))
             body = f"{prefix}{tr.cn_text.strip()}\\N{{\\fs{jp_size}}}{tr.jp_text.strip()}"
         else:
@@ -183,6 +251,15 @@ def embed_multiborder(
     sm = cfg.style_main
     outer_ass = rgb_to_ass_bgr(sm.outer_color)
 
+    box_styles: set[str] = set()
+    for line in raw_lines:
+        if line.startswith("Style:"):
+            s_parts = [p.strip() for p in line[6:].split(",")]
+            if len(s_parts) >= 16 and s_parts[15] == "3":
+                box_styles.add(s_parts[0])
+
+    bord_str = f"{sm.outer_bord:g}"
+    shad_str = f"{sm.outer_shadow:g}"
     out_lines: list[str] = []
     seen_marker = False
     for line in raw_lines:
@@ -201,8 +278,8 @@ def embed_multiborder(
                 continue
             if eff == L1_MARKER:
                 eff = ""
-            # Only apply multiborder to dialogue/card styles
-            is_main = "#正文#" in style
+            # Only apply multiborder to non-box dialogue/card styles
+            is_main = ("#正文#" in style) and (style not in box_styles)
             if is_main and sm.outer_bord > 0:
                 if not seen_marker:
                     out_lines.append(BORDER_MARKER)
@@ -214,9 +291,9 @@ def embed_multiborder(
                     import re
                     outer_text = re.sub(r"\\3c&H[0-9A-Fa-f]{8}&", "", outer_text)
                 if outer_text.startswith("{"):
-                    outer_text = outer_text.replace("}", f"\\3c{outer_ass}\\bord{sm.outer_bord}\\shad0}}", 1)
+                    outer_text = outer_text.replace("}", f"\\3c{outer_ass}\\bord{bord_str}\\shad{shad_str}}}", 1)
                 else:
-                    outer_text = f"{{\\3c{outer_ass}\\bord{sm.outer_bord}\\shad0}}{outer_text}"
+                    outer_text = f"{{\\3c{outer_ass}\\bord{bord_str}\\shad{shad_str}}}{outer_text}"
                 out_lines.append(f"Dialogue: 0,{start},{end},白边框#正文#2,{name},{ml},{mr},{mv},{L2_MARKER},{outer_text}")
                 out_lines.append(f"Dialogue: 1,{start},{end},{style},{name},{ml},{mr},{mv},{L1_MARKER},{text}")
             else:

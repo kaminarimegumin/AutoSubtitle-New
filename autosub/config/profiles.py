@@ -27,7 +27,23 @@ BUILTIN_PROFILES: tuple[str, ...] = ("flag_chan", "parako", "hunxue_wanshiwu", "
 
 _PROFILE_ALIASES: dict[str, tuple[str, Literal["vertical", "horizontal"], dict[str, Any] | None]] = {
     "flag_chan_vertical": ("flag_chan", "vertical", None),
-    "parako_vertical_jackblock": ("parako", "vertical", {"_legacy_palette_file": "_legacy_parako_palette.json"}),
+    "parako_vertical_jackblock": (
+        "parako",
+        "vertical",
+        {
+            "_legacy_palette_file": "_legacy_parako_palette.json",
+            "style_main": {
+                "font_size": 62,
+                "inner_color": "#202020",
+                "inner_bord": 4.0,
+                "outer_bord": 11.0,
+                "outer_shadow": 0.0,
+                "margin_l": 30,
+                "margin_r": 30,
+                "margin_v": 565,
+            },
+        },
+    ),
     "parako_horizontal_jackblock": ("parako", "horizontal", {"_legacy_palette_file": "_legacy_parako_palette.json"}),
     "generic_vertical_auto": ("universal", "vertical", None),
     "generic_horizontal_auto": ("universal", "horizontal", None),
@@ -155,15 +171,23 @@ def load_profile(
     if not path.exists():
         raise FileNotFoundError(f"Unknown profile '{requested_key}'. Available: {list_profiles()}")
 
+    leaf_raw = json.loads(path.read_text(encoding="utf-8"))
     data = _load_raw_profile_dict(path)
     horiz_patch = data.pop("horizontal", None)
 
-    if eff_orient == "horizontal" or (eff_orient == "auto" and data.get("is_vertical") is False):
+    is_target_horiz = eff_orient == "horizontal" or (eff_orient == "auto" and data.get("is_vertical") is False)
+    if is_target_horiz:
         if isinstance(horiz_patch, dict):
             data = _deep_merge(data, horiz_patch)
         data["is_vertical"] = False
     elif eff_orient == "vertical":
         data["is_vertical"] = True
+
+    leaf_explicit_main: set[str] = set()
+    if isinstance(leaf_raw.get("style_main"), dict):
+        leaf_explicit_main.update(leaf_raw["style_main"].keys())
+    if is_target_horiz and isinstance((leaf_raw.get("horizontal") or {}).get("style_main"), dict):
+        leaf_explicit_main.update(leaf_raw["horizontal"]["style_main"].keys())
 
     if alias_overrides:
         data = _deep_merge(data, alias_overrides)
@@ -178,26 +202,49 @@ def load_profile(
     is_vert = bool(data.get("is_vertical", True))
     outline_preset = data.get("outline_preset", "jackblock_default")
     main_dict = dict(data["style_main"])
+    explicit_ov_preset = isinstance(overrides, dict) and "outline_preset" in overrides
+    explicit_al_preset = isinstance(alias_overrides, dict) and "outline_preset" in alias_overrides
+    ov_main = (overrides or {}).get("style_main")
+    al_main = (alias_overrides or {}).get("style_main")
     if outline_preset in OUTLINE_PRESETS:
         orient_key = "vertical" if is_vert else "horizontal"
         for fk, fv in OUTLINE_PRESETS[outline_preset][orient_key].items():
-            ov_main = (overrides or {}).get("style_main")
-            al_main = (alias_overrides or {}).get("style_main")
-            if not (isinstance(ov_main, dict) and fk in ov_main) and not (isinstance(al_main, dict) and fk in al_main):
+            if isinstance(ov_main, dict) and fk in ov_main:
+                continue
+            if explicit_ov_preset:
                 main_dict[fk] = fv
+                continue
+            if isinstance(al_main, dict) and fk in al_main:
+                continue
+            if (not explicit_al_preset) and fk in leaf_explicit_main:
+                continue
+            main_dict[fk] = fv
 
     palette: list[PaletteEntry] = []
     for p in data.get("palette", []):
         hx = _normalize_hex(p.get("hex_rgb", "#FFFFFF"))
         bgr = str(p.get("ass_bgr") or "").strip() or rgb_to_ass_bgr(hx)
+        raw_out_hex = str(p.get("outline_hex") or "").strip()
+        out_hex = _normalize_hex(raw_out_hex) if raw_out_hex else ""
+        out_bgr = str(p.get("outline_ass_bgr") or "").strip() or (rgb_to_ass_bgr(out_hex) if out_hex else "")
+        b_col = str(p.get("back_color") or "").strip()
         palette.append(
             PaletteEntry(
                 style_name=str(p["style_name"]),
                 hex_rgb=hx,
                 ass_bgr=bgr,
                 persona=str(p.get("persona") or "").strip(),
+                outline_hex=out_hex,
+                outline_ass_bgr=out_bgr,
+                back_color=b_col,
             )
         )
+
+    extra_styles = [
+        StylePreset(**es)
+        for es in (data.get("extra_styles") or [])
+        if isinstance(es, dict) and es.get("name")
+    ]
 
     hue_rescues = [HueRescueRule(**r) for r in data.get("hue_rescues", [])]
     op_templates: list[OpTemplate] = []
@@ -242,16 +289,19 @@ def load_profile(
         face_flip_y_thresh=float(data.get("face_flip_y_thresh", 0.50)),
         max_color_delta_e=float(data.get("max_color_delta_e", 34.0)),
         op_templates=op_templates,
+        extra_styles=extra_styles,
     )
 
 
 def _palette_entry_to_summary(entry: dict[str, Any]) -> dict[str, str]:
     raw_style = str(entry.get("style_name") or "").strip()
     short_name = raw_style.split("#")[0].strip() or raw_style
+    raw_out = str(entry.get("outline_hex") or "").strip()
     return {
         "name": short_name,
         "hex_rgb": _normalize_hex(entry.get("hex_rgb", "#FFFFFF")),
         "persona": str(entry.get("persona") or "").strip(),
+        "outline_hex": _normalize_hex(raw_out) if raw_out else "",
     }
 
 
@@ -265,6 +315,11 @@ def list_profile_summaries() -> list[dict[str, Any]]:
         raw = json.loads(p.read_text(encoding="utf-8"))
         tr = raw.get("translation") if isinstance(raw.get("translation"), dict) else {}
         glossary = tr.get("glossary") if isinstance(tr.get("glossary"), dict) else {}
+        try:
+            fs_v = int(load_profile(key, orientation="vertical").style_main.font_size)
+            fs_h = int(load_profile(key, orientation="horizontal").style_main.font_size)
+        except Exception:
+            fs_v, fs_h = 62, 84
         items.append({
             "key": key,
             "display_name": str(raw.get("display_name") or key),
@@ -273,6 +328,8 @@ def list_profile_summaries() -> list[dict[str, Any]]:
             "style_instructions": str(tr.get("style_instructions") or ""),
             "glossary": {str(k): str(v) for k, v in glossary.items()},
             "speakers": [_palette_entry_to_summary(sp) for sp in raw.get("palette", []) if isinstance(sp, dict)],
+            "default_font_size_vertical": fs_v,
+            "default_font_size_horizontal": fs_h,
             "op_templates": [
                 {
                     "name": str(op.get("name") or ""),
@@ -353,9 +410,19 @@ def save_profile_editable(payload: dict[str, Any]) -> dict[str, Any]:
     tr["glossary"] = clean_glossary
     raw_data["translation"] = tr
 
-    # Update speakers (palette) while computing ass_bgr cleanly
+    # Update speakers (palette) while computing ass_bgr cleanly and preserving hidden outline/back colors
     raw_speakers = payload.get("speakers")
     if isinstance(raw_speakers, list):
+        prev_pal_by_style = {
+            str(p.get("style_name") or ""): p
+            for p in raw_data.get("palette", [])
+            if isinstance(p, dict) and p.get("style_name")
+        }
+        prev_pal_by_short = {
+            str(p.get("style_name") or "").split("#")[0].strip(): p
+            for p in raw_data.get("palette", [])
+            if isinstance(p, dict) and p.get("style_name")
+        }
         clean_palette: list[dict[str, Any]] = []
         for sp in raw_speakers:
             if not isinstance(sp, dict):
@@ -364,6 +431,7 @@ def save_profile_editable(payload: dict[str, Any]) -> dict[str, Any]:
             if not name:
                 continue
             style_name = name if "#" in name else f"{name}#正文#1"
+            prev = prev_pal_by_style.get(style_name) or prev_pal_by_short.get(name) or {}
             hx = _normalize_hex(sp.get("hex_rgb", "#FFFFFF"))
             entry: dict[str, Any] = {
                 "style_name": style_name,
@@ -373,6 +441,22 @@ def save_profile_editable(payload: dict[str, Any]) -> dict[str, Any]:
             persona = str(sp.get("persona") or "").strip()
             if persona:
                 entry["persona"] = persona
+            raw_out_hex = str(sp.get("outline_hex") or "").strip()
+            if raw_out_hex:
+                out_hx = _normalize_hex(raw_out_hex)
+                entry["outline_hex"] = out_hx
+                entry["outline_ass_bgr"] = str(sp.get("outline_ass_bgr") or "").strip() or rgb_to_ass_bgr(out_hx)
+            elif str(prev.get("outline_hex") or "").strip():
+                out_hx = _normalize_hex(str(prev["outline_hex"]))
+                entry["outline_hex"] = out_hx
+                entry["outline_ass_bgr"] = str(prev.get("outline_ass_bgr") or "").strip() or rgb_to_ass_bgr(out_hx)
+            elif str(prev.get("outline_ass_bgr") or "").strip():
+                entry["outline_ass_bgr"] = str(prev["outline_ass_bgr"]).strip()
+            raw_back = str(sp.get("back_color") or "").strip()
+            if raw_back:
+                entry["back_color"] = raw_back
+            elif str(prev.get("back_color") or "").strip():
+                entry["back_color"] = str(prev["back_color"]).strip()
             clean_palette.append(entry)
         raw_data["palette"] = clean_palette
 

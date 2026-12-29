@@ -37,6 +37,7 @@ from autosub.config.profiles import (
     save_profile_editable,
 )
 from autosub.core.ass_io import embed_multiborder, write_master_ass
+from autosub.core.audio_verify import verify_tracks_with_whisper, write_audio_verify_report
 from autosub.core.color import extract_subtitle_color
 from autosub.core.layout import _anchored_x, layout_tracks
 from autosub.core.models import DetBox
@@ -326,14 +327,26 @@ def _capture_subtitle_preview_frame(
         fh, fw = chosen_frame.shape[:2]
         m_box = best_hit["merged_box"]
         bbox = [round(v, 4) for v in m_box.normalized(fw, fh)]
-        color_res = extract_subtitle_color(chosen_frame, best_hit["main_box"], [])
+        color_res = extract_subtitle_color(
+            chosen_frame,
+            best_hit["main_box"],
+            cfg.palette,
+            hue_rescues=cfg.hue_rescues,
+        )
         color_hex = color_res.hex_rgb if color_res.confidence >= 0.15 else "#FFFFFF"
+        preview_inner_color = str(cfg.style_main.inner_color)
+        if color_res.matched_style:
+            for pe in cfg.palette:
+                if pe.style_name == color_res.matched_style and pe.outline_hex:
+                    preview_inner_color = pe.outline_hex
+                    break
         has_subtitle = True
     else:
         chosen_frame, ts_sec = fallback  # type: ignore[misc]
         fh, fw = chosen_frame.shape[:2]
         bbox = [0.18, 0.65, 0.82, 0.72] if is_vertical else [0.20, 0.84, 0.80, 0.93]
         color_hex = "#FFFFFF"
+        preview_inner_color = str(cfg.style_main.inner_color)
         has_subtitle = False
 
     if is_vertical:
@@ -367,9 +380,12 @@ def _capture_subtitle_preview_frame(
         "play_res_x": int(pw),
         "play_res_y": int(ph),
         "default_font_size": int(cfg.style_main.font_size),
+        "font_name": str(cfg.style_main.font_name),
         "inner_bord": float(cfg.style_main.inner_bord),
         "outer_bord": float(cfg.style_main.outer_bord),
-        "inner_color": str(cfg.style_main.inner_color),
+        "shadow": float(cfg.style_main.shadow),
+        "outer_shadow": float(cfg.style_main.outer_shadow),
+        "inner_color": preview_inner_color,
         "outer_color": str(cfg.style_main.outer_color),
         "spacing": float(cfg.style_main.spacing),
         "color_hex": str(color_hex),
@@ -459,6 +475,8 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         cpu_hq = bool(payload.get("cpu_high_accuracy", False))
         tr_mode = str(payload.get("translate") or "gemini_free")
         do_burn = bool(payload.get("burn", False))
+        use_whisper = bool(payload.get("whisper_verify", False))
+        whisper_model = str(payload.get("whisper_model") or "auto")
 
         meta = probe_video(vp)
         orient = "vertical" if meta.height >= meta.width else "horizontal"
@@ -536,6 +554,46 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         stem = vp.stem
         outputs: list[str] = []
 
+        audio_rep_dict: dict[str, Any] | None = None
+        if use_whisper:
+            _update_job(job_id, progress=0.75, stage="正在运行 Whisper 语音校验…")
+            tracks, audio_rep = verify_tracks_with_whisper(
+                vp,
+                tracks,
+                model_size=whisper_model,
+                device=("cpu" if not use_gpu else "auto"),
+                skip_intervals_ms=skip_intervals_ms,
+                on_progress=lambda frac, msg: _update_job(
+                    job_id,
+                    progress=round(0.74 + 0.04 * max(0.0, min(1.0, float(frac))), 3),
+                    stage=msg,
+                ),
+            )
+            audio_rep_dict = audio_rep.to_dict()
+            av_txt = out_dir / f"{stem}_audio_verify.txt"
+            write_audio_verify_report(tracks, audio_rep, av_txt)
+            outputs.append(str(av_txt))
+            if audio_rep.enabled:
+                _update_job(
+                    job_id,
+                    log=(
+                        f"[语音] Whisper ({audio_rep.model}/{audio_rep.device}) {audio_rep.elapsed_sec:.2f}s "
+                        f"| 匹配={audio_rep.matched} | 分歧={audio_rep.mismatched} "
+                        f"| 无声={audio_rep.silent} | 疑似漏轴={len(audio_rep.missed_segments)} -> {av_txt.name}"
+                    ),
+                )
+            else:
+                _update_job(job_id, log=f"[语音] 跳过：{audio_rep.error}")
+
+        def _fmt_asr_tag(t: Any) -> str:
+            if t.asr_status == "match":
+                return " [ASR✓]"
+            if t.asr_status == "mismatch":
+                return f" [ASR? {t.asr_text}]"
+            if t.asr_status == "silent":
+                return " [无声]"
+            return ""
+
         jp_master = out_dir / f"{stem}.jp.master.ass"
         jp_final = out_dir / f"{stem}.jp.final.ass"
         ocr_txt = out_dir / f"{stem}_ocr.txt"
@@ -543,7 +601,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         embed_multiborder(jp_master, cfg, jp_final)
         ocr_txt.write_text(
             "\n".join(
-                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}) {t.jp_text}"
+                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text}"
                 for t in active
             ) + "\n",
             encoding="utf-8",
@@ -607,7 +665,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             )
 
         tracks_json = out_dir / f"{stem}.tracks.json"
-        export_tracks_json(tracks, meta, cfg, tracks_json)
+        export_tracks_json(tracks, meta, cfg, tracks_json, audio_verify=audio_rep_dict)
         outputs.append(str(tracks_json))
 
         preview_mp4 = ""
@@ -628,6 +686,8 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             _update_job(job_id, log=f"[完成] 已生成预览：{burn_out.name}")
 
         summary: dict[str, Any] = {"tracks": len(active), "speed_x": tel["speed_x"], "elapsed_sec": round(dt, 2)}
+        if audio_rep_dict is not None:
+            summary["audio_verify"] = audio_rep_dict
         if op_match is not None:
             summary["op_hit"] = {
                 "name": op_match.name,

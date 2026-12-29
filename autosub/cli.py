@@ -14,6 +14,11 @@ from autosub.bridge.player_api import export_tracks_json
 from autosub.config.profiles import list_profile_summaries, list_profiles, load_profile
 from autosub.config.schema import OpTemplate
 from autosub.core.ass_io import embed_multiborder, write_master_ass
+from autosub.core.audio_verify import (
+    probe_whisper_status,
+    verify_tracks_with_whisper,
+    write_audio_verify_report,
+)
 from autosub.core.layout import layout_tracks
 from autosub.core.video_io import probe_video
 from autosub.runtime_paths import (
@@ -103,6 +108,7 @@ def _gather_probe_info() -> dict:
         "models": models,
         "profiles": list_profiles(),
         "profile_items": list_profile_summaries(),
+        "whisper": probe_whisper_status(),
     }
 
 
@@ -122,6 +128,15 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         st = f"{m['mb']:.2f} MB" if m["exists"] else "未安装"
         print(f"    - {k:11s}: {st}")
     print(f"  可用配置  : {', '.join(info['profiles'])}")
+    wh = info.get("whisper") or {}
+    if wh.get("available"):
+        cached = ", ".join(wh.get("cached_models") or []) or "无（首次运行需下载）"
+        print(
+            f"  语音校验  : faster-whisper ({wh.get('device', 'cpu').upper()}/{wh.get('compute_type', 'int8')}，"
+            f"默认 {wh.get('default_model')}，已缓存: {cached})"
+        )
+    else:
+        print("  语音校验  : 未安装 faster-whisper（可选扩展）")
     return 0
 
 
@@ -215,14 +230,46 @@ def _cmd_run(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+        audio_rep_dict: dict | None = None
+        if args.whisper:
+            tracks, audio_rep = verify_tracks_with_whisper(
+                vp,
+                tracks,
+                model_size=args.whisper_model,
+                device=("cpu" if use_gpu is False else "auto"),
+                skip_intervals_ms=skip_intervals_ms,
+            )
+            audio_rep_dict = audio_rep.to_dict()
+            av_txt = out_dir / f"{stem}_audio_verify.txt"
+            write_audio_verify_report(tracks, audio_rep, av_txt)
+            if audio_rep.enabled:
+                print(
+                    f"  [语音] Whisper ({audio_rep.model}/{audio_rep.device}) {audio_rep.elapsed_sec:.2f}s "
+                    f"| 匹配={audio_rep.matched} | 分歧={audio_rep.mismatched} "
+                    f"| 无声={audio_rep.silent} | 疑似漏轴={len(audio_rep.missed_segments)}",
+                    flush=True,
+                )
+            else:
+                print(f"  [语音] 跳过：{audio_rep.error}", flush=True)
+
         jp_master = out_dir / f"{stem}.jp.master.ass"
         jp_final = out_dir / f"{stem}.jp.final.ass"
         ocr_txt = out_dir / f"{stem}_ocr.txt"
         write_master_ass(tracks, meta, cfg, jp_master)
         embed_multiborder(jp_master, cfg, jp_final)
+
+        def _fmt_asr_tag(t) -> str:
+            if t.asr_status == "match":
+                return " [ASR✓]"
+            if t.asr_status == "mismatch":
+                return f" [ASR? {t.asr_text}]"
+            if t.asr_status == "silent":
+                return " [无声]"
+            return ""
+
         ocr_txt.write_text(
             "\n".join(
-                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}) {t.jp_text}"
+                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text}"
                 for t in active
             ) + "\n",
             encoding="utf-8",
@@ -269,7 +316,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             burn_out = out_dir / f"{stem}_cn_preview.mp4"
 
         tracks_json = out_dir / f"{stem}.tracks.json"
-        export_tracks_json(tracks, meta, cfg, tracks_json)
+        export_tracks_json(tracks, meta, cfg, tracks_json, audio_verify=audio_rep_dict)
         print(f"  [输出] {jp_final.name} | {tracks_json.name}", flush=True)
 
         if args.burn:
@@ -307,6 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--font-size", type=int, default=0, help="覆盖正文字号（像素，默认按配置自动）")
     sp_run.add_argument("--raw-op", default="", help="生肉 OP 片段路径（识别命中后跳过该段打轴与翻译）")
     sp_run.add_argument("--finished-op", default="", help="成品 OP 片段路径（配合 --raw-op 和 --burn 替换 OP 段）")
+    sp_run.add_argument("--whisper", action="store_true", help="启用本地 Whisper 对有声台词做语音校验、漏轴预警与翻译辅助纠偏")
+    sp_run.add_argument("--whisper-model", default="auto", choices=["auto", "tiny", "base", "small", "medium", "large-v3"], help="Whisper 模型大小（默认 auto 自动推荐）")
     sp_run.set_defaults(func=_cmd_run)
 
     sp_ui = sub.add_parser("ui", help="启动干净的本地桌面打轴机界面")

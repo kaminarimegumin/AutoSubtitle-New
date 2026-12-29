@@ -117,6 +117,27 @@ def _match_palette(
     return "原文同色#正文#1", round(best_de, 2)
 
 
+def _compute_bt709_luma(bgr: np.ndarray) -> np.ndarray:
+    return (
+        0.0722 * bgr[:, :, 0].astype(np.float32)
+        + 0.7152 * bgr[:, :, 1].astype(np.float32)
+        + 0.2126 * bgr[:, :, 2].astype(np.float32)
+    )
+
+
+def _compute_dark_outline_mask(
+    bgr: np.ndarray,
+    hsv: np.ndarray,
+    luma: np.ndarray | None = None,
+) -> np.ndarray:
+    """Detect neutral black/charcoal AND chromatic dark outlines (low Y, moderate V)."""
+    if luma is None:
+        luma = _compute_bt709_luma(bgr)
+    v = hsv[:, :, 2]
+    s = hsv[:, :, 1]
+    return (v < 76) | ((v < 92) & (s < 110)) | ((luma < 68.0) & (v < 125))
+
+
 def _peak_median_rgb(
     bgr_pixels: np.ndarray,
     hsv_pixels: np.ndarray,
@@ -125,8 +146,10 @@ def _peak_median_rgb(
     if len(bgr_pixels) < 12:
         return None
     if not skip_sat_boost:
-        sats = hsv_pixels[:, 1]
-        strong = sats >= 115
+        # Use RGB chroma (max - min) with a brightness guard so high-HSV-S dark
+        # outlines never discard bright pastel glyph fills.
+        chroma = bgr_pixels.max(axis=1).astype(np.int16) - bgr_pixels.min(axis=1).astype(np.int16)
+        strong = (chroma >= 90) & (hsv_pixels[:, 2] >= 135)
         if int(strong.sum()) >= max(16, int(len(bgr_pixels) * 0.14)):
             bgr_pixels = bgr_pixels[strong]
             hsv_pixels = hsv_pixels[strong]
@@ -163,11 +186,16 @@ def _extract_dark_core_pixels(
     (e.g., S=20..55 mint/cream/lavender) that older white-halo subtraction swallowed.
     """
     ch, cw = crop.shape[:2]
+    luma = _compute_bt709_luma(crop)
     white_strict = (
         ((hsv[:, :, 1] < 22) & (hsv[:, :, 2] > 215))
         | ((hsv[:, :, 1] < 30) & (hsv[:, :, 2] > 235))
     )
-    dark_raw = (hsv[:, :, 2] < 76) | ((hsv[:, :, 2] < 92) & (hsv[:, :, 1] < 110))
+    achromatic_bright = (
+        ((hsv[:, :, 1] < 20) & (hsv[:, :, 2] >= 175))
+        | ((hsv[:, :, 1] < 28) & (hsv[:, :, 2] >= 225))
+    )
+    dark_raw = _compute_dark_outline_mask(crop, hsv, luma)
     k3 = np.ones((3, 3), dtype=np.uint8)
     dark_closed = cv2.morphologyEx(dark_raw.astype(np.uint8) * 255, cv2.MORPH_CLOSE, k3) > 0
     not_dark = (~dark_closed).astype(np.uint8)
@@ -194,6 +222,7 @@ def _extract_dark_core_pixels(
         x1, y1 = min(cw, lx + lw + 1), min(ch, ly + lh + 1)
         comp = labels[y0:y1, x0:x1] == lid
         ws_sub = white_strict[y0:y1, x0:x1]
+        ab_sub = achromatic_bright[y0:y1, x0:x1]
         if area > ch * cw * 0.35 and float(ws_sub[comp].mean()) > 0.05:
             continue
         bndry = (cv2.dilate(comp.astype(np.uint8), k3) > 0) & (~comp)
@@ -201,19 +230,48 @@ def _extract_dark_core_pixels(
             continue
         dc_sub = dark_closed[y0:y1, x0:x1]
         if float(dc_sub[bndry].mean()) >= 0.60 and float(ws_sub[bndry].mean()) <= 0.15:
-            if float(ws_sub[comp].mean()) > 0.65:
+            # Skip bimodal white-core + vivid-colored-ring glyphs enclosed by dark backgrounds
+            # so the fallback branch can classify them as white_core_ring.
+            sub_hsv = hsv[y0:y1, x0:x1][comp]
+            near_white_r = float(((sub_hsv[:, 1] < 38) & (sub_hsv[:, 2] >= 225)).mean())
+            vivid_ring_r = float(((sub_hsv[:, 1] >= 110) & (sub_hsv[:, 2] >= 135)).mean())
+            if near_white_r >= 0.22 and vivid_ring_r >= 0.18:
+                continue
+            # Classify component by its bright centerline (top-50% luma) to stay immune
+            # to anti-aliased colored-outline fringes on thin white strokes.
+            comp_y = luma[y0:y1, x0:x1][comp]
+            hi_mask = comp_y >= float(np.percentile(comp_y, 50))
+            center_white_r = float(ab_sub[comp][hi_mask].mean()) if hi_mask.any() else 0.0
+            if center_white_r >= 0.60:
                 white_core_mask[y0:y1, x0:x1][comp] = 1
             else:
                 core_mask[y0:y1, x0:x1][comp] = 1
 
     pastel_core = (
         (core_mask > 0)
-        & (~white_strict)
+        & (~achromatic_bright)
         & (~dark_raw)
         & (hsv[:, :, 1] >= 20)
         & (hsv[:, :, 2] >= 78)
     )
-    if int(pastel_core.sum()) >= max(32, int(ch * cw * 0.02)):
+    white_core = (white_core_mask > 0) & achromatic_bright
+    raw_white_r = float(achromatic_bright.mean())
+    bdr_white_r = float(np.concatenate([
+        achromatic_bright[0, :], achromatic_bright[-1, :],
+        achromatic_bright[:, 0], achromatic_bright[:, -1],
+    ]).mean())
+    pastel_n = int(pastel_core.sum())
+    white_n = int(white_core.sum())
+    white_valid = (
+        white_n >= max(100, int(ch * cw * 0.03))
+        and raw_white_r <= 0.72
+        and bdr_white_r <= 0.72
+    )
+    # Prefer enclosed white glyphs when they clearly dominate over small colored specks.
+    if white_valid and white_n >= max(pastel_n * 1.5, 100):
+        return crop[white_core], hsv[white_core]
+
+    if pastel_n >= max(32, int(ch * cw * 0.02)):
         er = cv2.erode(pastel_core.astype(np.uint8), np.ones((2, 2), dtype=np.uint8))
         use = (er > 0) if int(er.sum()) >= 20 else pastel_core
         bgr_px = crop[use]
@@ -225,12 +283,8 @@ def _extract_dark_core_pixels(
                 hsv_px = hsv_px[keep]
         return bgr_px, hsv_px
 
-    # Experiment-A proven guard: pure-white fill strictly enclosed by closed dark outline
-    # (white cards score 0.083-0.172 vs white shirts 0.008-0.012 and bdr_w >= 0.94).
-    white_core = (white_core_mask > 0) & white_strict
-    raw_white_r = float(white_strict.mean())
-    bdr_white_r = float(np.concatenate([white_strict[0, :], white_strict[-1, :], white_strict[:, 0], white_strict[:, -1]]).mean())
-    if int(white_core.sum()) >= max(120, int(ch * cw * 0.035)) and raw_white_r <= 0.72 and bdr_white_r <= 0.72:
+    # Experiment-A proven guard: pure/dimmed-white fill strictly enclosed by closed dark outline.
+    if white_valid:
         return crop[white_core], hsv[white_core]
     return None
 
@@ -245,9 +299,11 @@ def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     if dc is not None:
         return dc[0], dc[1], False, True
 
+    luma = _compute_bt709_luma(crop)
     white_mask = (hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 208)
-    dark_mask = hsv[:, :, 2] < 76
-    chroma_mask = (hsv[:, :, 1] >= 62) & (hsv[:, :, 2] >= 78)
+    dark_mask = _compute_dark_outline_mask(crop, hsv, luma)
+    dark_neutral = hsv[:, :, 2] < 76
+    chroma_mask = (hsv[:, :, 1] >= 62) & (hsv[:, :, 2] >= 78) & (~dark_mask)
 
     # Close tiny 2-3px gaps in thin white outer halos before filling contour holes
     w_u8 = white_mask.astype(np.uint8) * 255
@@ -264,7 +320,12 @@ def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     if int(interior_chroma.sum()) < 20:
         interior_chroma = chroma_mask & near_halo
     if int(interior_chroma.sum()) < 16:
-        interior_chroma = chroma_mask.copy()
+        pastel_fb = (hsv[:, :, 1] >= 30) & (hsv[:, :, 2] >= 150) & (~white_mask) & (~dark_mask)
+        cand_pastel = pastel_fb & ((halo_interior > 0) | near_halo)
+        if int(cand_pastel.sum()) >= 20:
+            interior_chroma = cand_pastel
+        else:
+            interior_chroma = chroma_mask.copy()
 
     border_chroma = np.concatenate([chroma_mask[0, :], chroma_mask[-1, :], chroma_mask[:, 0], chroma_mask[:, -1]])
     if float(border_chroma.mean()) > 0.65 and int((chroma_mask & (halo_interior > 0)).sum()) < 20:
@@ -284,7 +345,9 @@ def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     chroma_ring = cv2.dilate(chroma_u8, dil_k) & (~chroma_u8)
     ring_white = float(white_mask[chroma_ring > 0].mean()) if (chroma_ring > 0).any() else 0.0
     white_touch_chroma = ((cv2.dilate(chroma_u8, dil_k) > 0) & white_mask)
-    dark_touch_chroma = ((cv2.dilate(chroma_u8, dil_k) > 0) & dark_mask)
+    # Count only neutral black/charcoal edges so anti-aliased colored edges around a vivid
+    # ring do not suppress white_core_ring classification.
+    dark_touch_chroma = ((cv2.dilate(chroma_u8, dil_k) > 0) & dark_neutral)
     inner_y1 = max(0, int(ch * 0.22))
     inner_y2 = min(ch, max(inner_y1 + 2, int(ch * 0.78)))
     inner_white_ratio = float(white_mask[inner_y1:inner_y2, :].mean())
@@ -324,7 +387,7 @@ def extract_subtitle_color(
     if ext is None:
         return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 999.0, 0.0, 0.0)
     bgr_px, hsv_px, is_white_core, is_dark_core = ext
-    if is_dark_core and float(np.median(hsv_px[:, 1])) < 24.0 and float(np.median(hsv_px[:, 2])) > 215.0:
+    if is_dark_core and float(np.median(hsv_px[:, 1])) < 24.0 and float(np.median(hsv_px[:, 2])) >= 175.0:
         return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 0.95)
     picked = _peak_median_rgb(bgr_px, hsv_px, skip_sat_boost=is_dark_core)
     if picked is None:
@@ -369,7 +432,7 @@ def extract_track_color_multiframe(
             bp = bp[::step]
             hp = hp[::step]
         if is_dc:
-            if float(np.median(hp[:, 1])) < 24.0 and float(np.median(hp[:, 2])) > 215.0:
+            if float(np.median(hp[:, 1])) < 24.0 and float(np.median(hp[:, 2])) >= 175.0:
                 dark_white_votes += 1
             else:
                 dark_color_votes += 1
@@ -381,18 +444,26 @@ def extract_track_color_multiframe(
             if is_wc:
                 white_core_votes += 1
             valid_n += 1
-    if dark_white_votes > 0 and dark_white_votes >= dark_color_votes:
+    white_ring_majority = (
+        white_core_votes >= 2
+        and white_core_votes > dark_color_votes + dark_white_votes
+    )
+    if (
+        (not white_ring_majority)
+        and dark_white_votes > 0
+        and dark_white_votes >= dark_color_votes
+        and dark_white_votes >= white_core_votes
+    ):
         return ColorResult("#FFFFFF", (255, 255, 255), "uncolored", "原文同色#正文#1", 0.0, 0.0, 0.95)
-    if dark_bgr_parts:
+    if (not white_ring_majority) and dark_bgr_parts:
         all_bgr = np.concatenate(dark_bgr_parts, axis=0)
         all_hsv = np.concatenate(dark_hsv_parts, axis=0)
         picked = _peak_median_rgb(all_bgr, all_hsv, skip_sat_boost=True)
-        if picked is None:
-            return None
-        rgb, med_h, purity = picked
-        hex_c = rgb_to_hex(rgb)
-        style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e, hue_rescues=hue_rescues)
-        return ColorResult(hex_c, rgb, "core_fill", style_name, de, round(med_h, 1), round(purity, 3))
+        if picked is not None:
+            rgb, med_h, purity = picked
+            hex_c = rgb_to_hex(rgb)
+            style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e, hue_rescues=hue_rescues)
+            return ColorResult(hex_c, rgb, "core_fill", style_name, de, round(med_h, 1), round(purity, 3))
     if not bgr_parts:
         return None
     all_bgr = np.concatenate(bgr_parts, axis=0)

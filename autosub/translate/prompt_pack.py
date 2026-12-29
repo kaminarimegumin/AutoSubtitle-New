@@ -34,15 +34,19 @@ def export_web_prompt_pack(
     out_path: str | Path | None = None,
 ) -> str:
     """Build a ready-to-paste translation prompt for ANY free web chat AI."""
-    items = [
-        {
+    items = []
+    for t in _translatable_tracks(tracks):
+        item = {
             "id": t.id,
             "kind": t.kind,
             "speaker": t.speaker_style.split("#")[0] if t.speaker_style else "",
             "jp": t.jp_text.replace("\\N", "\n").strip(),
         }
-        for t in _translatable_tracks(tracks)
-    ]
+        asr_hint = (t.asr_text or "").strip()
+        if asr_hint and (t.asr_status == "mismatch" or t.ocr_conf < 0.90):
+            item["asr"] = asr_hint
+        items.append(item)
+    has_asr_hints = any("asr" in it for it in items)
     series_label = cfg.translation.series_name.strip() or cfg.display_name
     style_hint = cfg.translation.style_instructions.strip() or (
         "自然、流畅、贴合原片语气的中文；句尾不要加句号 `。`；需要换行时用 `\\N`（不要用空格代替标点）；"
@@ -61,6 +65,11 @@ def export_web_prompt_pack(
     ]
     if persona_items:
         extra_lines.append(f"{next_idx}. 常用说话人设定：{'、'.join(persona_items)}。\n")
+        next_idx += 1
+    if has_asr_hints:
+        extra_lines.append(
+            f"{next_idx}. 部分条目附带 \"asr\"（Whisper 语音听写参考），仅在 \"jp\" 疑似 OCR 错字、漏字或乱码时结合上下文辅助纠偏；汉字写法、专有名词与标点优先以画面 \"jp\" 及对照表为准。\n"
+        )
     glossary_block = "".join(extra_lines)
     rules = (
         f"你是{series_label}的资深中文字幕组翻译。\n"

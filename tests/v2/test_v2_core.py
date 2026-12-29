@@ -193,6 +193,119 @@ class TestColorExtractor(unittest.TestCase):
         )
         self.assertEqual(res.matched_style, "红色#正文#1")
 
+    def test_colored_dark_outlines_extract_bright_pastel_fills(self):
+        from autosub.core.color import cie_delta_e
+        cases = [
+            ("#A0FFFC", "#192C6A", "#EEDAD3", 4.0),
+            ("#EE7BFB", "#4E2A0D", "#363B41", 4.0),
+            ("#F38994", "#563620", "#DABD54", 5.0),
+        ]
+        for fill_hex, outline_hex, bg_hex, max_de in cases:
+            fill_rgb = hex_to_rgb(fill_hex)
+            crop = _make_outlined_glyph_crop(
+                fill_rgb=fill_rgb,
+                inner_rgb=hex_to_rgb(outline_hex),
+                outer_rgb=hex_to_rgb(bg_hex),
+                bg_rgb=hex_to_rgb(bg_hex),
+                size=(96, 260),
+            )
+            res = extract_subtitle_color(crop, DetBox(0, 0, 260, 96), [])
+            self.assertEqual(res.mode, "core_fill", f"Unexpected mode for {fill_hex}/{outline_hex}: {res}")
+            de = cie_delta_e(res.rgb, fill_rgb)
+            self.assertLessEqual(
+                de, max_de,
+                f"Expected {fill_hex} inside {outline_hex}, got {res.hex_rgb} (ΔE={de:.2f})",
+            )
+
+    def test_unclosed_colored_dark_outline_fallback_does_not_invert_to_outline(self):
+        from autosub.core.color import cie_delta_e
+        fill_rgb = hex_to_rgb("#A0FFFC")
+        outline_rgb = hex_to_rgb("#192C6A")
+        bg_rgb = hex_to_rgb("#EEDAD3")
+        h, w = 96, 260
+        crop = np.full((h, w, 3), bg_rgb[::-1], dtype=np.uint8)
+        # Draw dark navy outline open at top & bottom borders so dark_core cannot close
+        cv2.rectangle(crop, (20, 0), (w - 20, h - 1), outline_rgb[::-1], -1)
+        cv2.rectangle(crop, (60, 0), (88, h - 1), bg_rgb[::-1], -1)
+        cv2.rectangle(crop, (165, 0), (195, h - 1), bg_rgb[::-1], -1)
+        # Bright pastel cyan strokes (lower HSV saturation than dark navy outline)
+        for x in (34, 98, 130, 206):
+            cv2.rectangle(crop, (x, 22), (x + 18, h - 22), fill_rgb[::-1], -1)
+        res = extract_subtitle_color(crop, DetBox(0, 0, w, h), [])
+        self.assertEqual(res.mode, "core_fill")
+        de = cie_delta_e(res.rgb, fill_rgb)
+        self.assertLessEqual(de, 6.0, f"Fallback inverted to outline: got {res.hex_rgb} (ΔE={de:.2f})")
+
+    def test_dimmed_white_and_thin_white_with_colored_dark_outline_and_aa_fringe(self):
+        # Case A: dimmed white fill (#D5D4D3, V=213) + dark brown outline + AA fringe + tiny red speck
+        h, w = 100, 320
+        crop_a = np.full((h, w, 3), hex_to_rgb("#2B2320")[::-1], dtype=np.uint8)
+        cv2.rectangle(crop_a, (16, 12), (w - 16, h - 12), hex_to_rgb("#42320F")[::-1], -1)
+        for x in (30, 82, 134, 186, 238):
+            cv2.rectangle(crop_a, (x, 24), (x + 34, h - 24), hex_to_rgb("#754320")[::-1], -1)
+            cv2.rectangle(crop_a, (x + 2, 26), (x + 32, h - 26), hex_to_rgb("#D5D4D3")[::-1], -1)
+        # Add one small enclosed red accent square (~4% of glyph interior)
+        cv2.rectangle(crop_a, (280, 38), (294, 52), hex_to_rgb("#DC3654")[::-1], -1)
+        res_a = extract_subtitle_color(crop_a, DetBox(0, 0, w, h), [])
+        self.assertEqual(res_a.hex_rgb, "#FFFFFF", f"Dimmed white failed: {res_a}")
+        self.assertEqual(res_a.mode, "uncolored", f"Dimmed white mode failed: {res_a}")
+
+        # Case B: thin white strokes (#FFF3FD) + dark purple outline + 2px purple AA fringe
+        crop_b = np.full((h, w, 3), hex_to_rgb("#0F0713")[::-1], dtype=np.uint8)
+        cv2.rectangle(crop_b, (16, 14), (w - 16, h - 14), hex_to_rgb("#1B0415")[::-1], -1)
+        for x in (32, 86, 140, 194, 248):
+            cv2.rectangle(crop_b, (x, 26), (x + 24, h - 26), hex_to_rgb("#723758")[::-1], -1)
+            cv2.rectangle(crop_b, (x + 2, 28), (x + 22, h - 28), hex_to_rgb("#FFF3FD")[::-1], -1)
+        res_b = extract_subtitle_color(crop_b, DetBox(0, 0, w, h), [])
+        self.assertEqual(res_b.hex_rgb, "#FFFFFF", f"Thin white with AA fringe failed: {res_b}")
+        self.assertEqual(res_b.mode, "uncolored", f"Thin white mode failed: {res_b}")
+
+    def test_white_core_vivid_blue_ring_on_dark_background_stays_white_core_ring(self):
+        from autosub.core.color import cie_delta_e
+        h, w = 110, 320
+        bg_rgb = hex_to_rgb("#262626")
+        edge_rgb = hex_to_rgb("#132075")
+        ring_rgb = hex_to_rgb("#0619B9")
+        core_rgb = hex_to_rgb("#E4EEFE")
+        crop = np.full((h, w, 3), bg_rgb[::-1], dtype=np.uint8)
+        for x in (26, 98, 170, 242):
+            cv2.rectangle(crop, (x, 18), (x + 54, h - 18), edge_rgb[::-1], -1)
+            cv2.rectangle(crop, (x + 2, 20), (x + 52, h - 20), ring_rgb[::-1], -1)
+            cv2.rectangle(crop, (x + 8, 26), (x + 46, h - 26), core_rgb[::-1], -1)
+        res = extract_subtitle_color(crop, DetBox(0, 0, w, h), [])
+        self.assertEqual(res.mode, "white_core_ring", f"Lost white_core_ring mode: {res}")
+        self.assertLessEqual(
+            cie_delta_e(res.rgb, ring_rgb), 8.0,
+            f"Expected vivid blue ring #0619B9, got {res.hex_rgb}",
+        )
+
+    def test_multiframe_white_core_ring_consensus_not_overridden_by_single_stray_frame(self):
+        from autosub.core.color import cie_delta_e
+        h, w = 110, 320
+        bg_rgb = hex_to_rgb("#262626")
+        edge_rgb = hex_to_rgb("#132075")
+        ring_rgb = hex_to_rgb("#0619B9")
+        core_rgb = hex_to_rgb("#E4EEFE")
+        wc_crop = np.full((h, w, 3), bg_rgb[::-1], dtype=np.uint8)
+        for x in (26, 98, 170, 242):
+            cv2.rectangle(wc_crop, (x, 18), (x + 54, h - 18), edge_rgb[::-1], -1)
+            cv2.rectangle(wc_crop, (x + 2, 20), (x + 52, h - 20), ring_rgb[::-1], -1)
+            cv2.rectangle(wc_crop, (x + 8, 26), (x + 46, h - 26), core_rgb[::-1], -1)
+        stray_white = _make_outlined_glyph_crop(
+            fill_rgb=(250, 250, 250),
+            inner_rgb=(20, 20, 20),
+            outer_rgb=(20, 20, 20),
+            bg_rgb=bg_rgb,
+            size=(h, w),
+        )
+        res = extract_track_color_multiframe([wc_crop, wc_crop, wc_crop, wc_crop, stray_white], [])
+        self.assertIsNotNone(res)
+        self.assertEqual(res.mode, "white_core_ring", f"Consensus overridden by stray frame: {res}")
+        self.assertLessEqual(
+            cie_delta_e(res.rgb, ring_rgb), 8.0,
+            f"Expected #0619B9 ring consensus, got {res.hex_rgb}",
+        )
+
 
 class TestOcrRuntimeHelpers(unittest.TestCase):
     def test_cpu_thread_cap_and_buckets(self):
@@ -1231,15 +1344,79 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertTrue(fc.classifier.require_dark_outline)
         self.assertFalse(fc.classifier.enable_top_notes)
         self.assertEqual(fc.dialogue_y_range, (0.43, 0.81))
-        self.assertEqual(fc.palette, [])
-        self.assertEqual(load_profile("parako").palette, [])
-        self.assertEqual(load_profile("hunxue_wanshiwu").palette, [])
+        self.assertEqual(fc.style_main.font_size, 105)
+        self.assertEqual(fc.style_main.inner_bord, 8.0)
+        self.assertEqual(fc.style_main.outer_bord, 12.0)
+        self.assertEqual(fc.style_main.outer_shadow, 4.0)
+        self.assertEqual(fc.style_title.name, "开场白")
+        self.assertEqual(len(fc.palette), 10)
+        fc_map = {p.style_name: p for p in fc.palette}
+        self.assertEqual(fc_map["死亡flag#正文#1"].hex_rgb, "#F8FF42")
+        self.assertEqual(fc_map["路人男#正文#1"].hex_rgb, "#39A4FC")
+        self.assertTrue(all(not p.persona for p in fc.palette))
+        self.assertTrue({"旁白#1", "转场#1"}.issubset({es.name for es in fc.extra_styles}))
+        pk_v = load_profile("parako", orientation="vertical")
+        pk_h = load_profile("parako", orientation="horizontal")
+        self.assertEqual(len(pk_v.palette), 11)
+        pk_map = {p.style_name: p for p in pk_v.palette}
+        self.assertEqual(pk_map["多多光#正文#1"].hex_rgb, "#05C8C7")
+        self.assertEqual(pk_map["多多光#正文#1"].outline_hex, "#342A20")
+        self.assertEqual(pk_map["黑井正义#正文#1"].hex_rgb, "#F97F58")
+        self.assertEqual(pk_map["黑井正义#正文#1"].outline_hex, "#2C2837")
+        self.assertTrue(all(not p.persona for p in pk_v.palette))
+        for arc_name in ("二宫合", "嘘松实里", "鲛岛明子", "马田止戈夫", "小作奈留"):
+            self.assertFalse(any(arc_name in p.style_name for p in pk_v.palette))
+        for p_cfg in (pk_v, pk_h):
+            self.assertEqual(p_cfg.style_main.font_size, 90)
+            self.assertEqual(p_cfg.style_main.inner_bord, 3.0)
+            self.assertEqual(p_cfg.style_main.outer_bord, 10.0)
+            self.assertEqual(p_cfg.style_main.outer_shadow, 0.0)
+            self.assertEqual(p_cfg.style_note.font_size, 80)
+            self.assertEqual(p_cfg.style_note.inner_bord, 5.0)
+            self.assertEqual(p_cfg.style_note.shadow, 2.0)
+            self.assertEqual((p_cfg.style_note.margin_l, p_cfg.style_note.margin_r, p_cfg.style_note.margin_v), (50, 0, 50))
+            self.assertEqual(p_cfg.style_title.font_size, 120)
+            self.assertEqual(p_cfg.style_title.inner_bord, 7.0)
+        pk_extras = {es.name: es for es in pk_v.extra_styles}
+        self.assertEqual(pk_extras["标题2"].primary_color, "#FFDE0B")
+        self.assertEqual(pk_extras["黑色#正文#1"].border_style, 3)
+        hx_v = load_profile("hunxue_wanshiwu", orientation="vertical")
+        hx_h = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        self.assertEqual(len(hx_v.palette), 8)
+        hx_map = {p.style_name: p for p in hx_v.palette}
+        self.assertEqual(hx_map["千夜#正文#1"].hex_rgb, "#FD3132")
+        self.assertEqual(hx_map["千夜#正文#1"].outline_hex, "#34240F")
+        self.assertEqual(hx_map["冰雨#正文#1"].hex_rgb, "#97FDF9")
+        self.assertEqual(hx_map["冰雨#正文#1"].outline_hex, "#163661")
+        self.assertEqual(hx_map["希迪#正文#1"].hex_rgb, "#FFFD38")
+        self.assertEqual(hx_map["希迪#正文#1"].outline_hex, "#4B2F02")
+        self.assertTrue(all(not p.persona for p in hx_v.palette))
+        for ch3_name in ("阿萨沃", "奇代", "马查索"):
+            self.assertFalse(any(ch3_name in p.style_name for p in hx_v.palette))
+        self.assertEqual(hx_v.style_main.font_name, "Source Han Sans CN Heavy")
+        self.assertEqual(hx_v.style_main.font_size, 80)
+        self.assertEqual(hx_v.style_main.scale_x, 105)
+        self.assertEqual(hx_v.style_main.inner_bord, 4.5)
+        self.assertEqual(hx_v.style_main.outer_bord, 0.0)
+        self.assertEqual(hx_v.style_main.shadow, 3.0)
+        self.assertEqual(hx_v.style_title.name, "开场白")
+        self.assertTrue({"白色-棕边框", "旁白#1"}.issubset({es.name for es in hx_v.extra_styles}))
+        self.assertEqual(hx_h.style_main.font_name, "Source Han Sans CN Heavy")
+        self.assertEqual(hx_h.style_main.font_size, 85)
+        self.assertEqual(hx_h.style_main.scale_x, 105)
+        self.assertEqual(hx_h.style_main.inner_bord, 6.5)
+        self.assertEqual(hx_h.style_main.outer_bord, 0.0)
+        self.assertEqual(hx_h.style_main.shadow, 3.0)
         self.assertEqual(len(load_profile("parako_vertical_jackblock").palette), 11)
         self.assertEqual(fc.classifier.opening_title_sec, 0.0)
         fc_h = load_profile("flag_chan", orientation="horizontal")
         self.assertFalse(fc_h.is_vertical)
         self.assertEqual(fc_h.reference_resolution, (1920, 1080))
         self.assertEqual(fc_h.default_placement, "bilingual_bottom")
+        self.assertEqual(fc_h.style_main.font_size, 107)
+        self.assertEqual(fc_h.style_main.inner_bord, 7.0)
+        self.assertEqual(fc_h.style_main.outer_bord, 11.0)
+        self.assertEqual(fc_h.style_main.outer_shadow, 4.0)
         hx = load_profile("hunxue_wanshiwu", orientation="vertical")
         self.assertFalse(hx.classifier.require_white_halo)
         self.assertFalse(hx.classifier.require_dark_outline)
@@ -2269,7 +2446,10 @@ class TestUniversalAndTranslate(unittest.TestCase):
                 self.assertTrue(data["is_vertical"])
                 self.assertEqual(data["play_res_x"], 1080)
                 self.assertEqual(data["play_res_y"], 1920)
-                self.assertEqual(data["default_font_size"], 62)
+                self.assertEqual(data["default_font_size"], 105)
+                self.assertEqual(data["inner_bord"], 8.0)
+                self.assertEqual(data["outer_bord"], 12.0)
+                self.assertEqual(data["outer_shadow"], 4.0)
                 self.assertEqual(len(data["bbox"]), 4)
 
                 bad_req = urllib.request.Request(
@@ -2478,6 +2658,201 @@ class TestUniversalAndTranslate(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+    def test_ass_tv709_per_char_outlines_box_skip_and_ui_outline_preserve(self):
+        import shutil, tempfile
+        from unittest.mock import patch
+        import autosub.config.profiles as prof_mod
+
+        pk = load_profile("parako", orientation="vertical")
+        fc = load_profile("flag_chan", orientation="horizontal")
+        with tempfile.TemporaryDirectory() as td:
+            meta_v = VideoMeta("pk.mp4", 1080, 1920, 24.0, 120, 5000)
+            tracks_pk = [
+                Track("t1", "dialogue", 0, 1000, (0.2, 0.6, 0.8, 0.7), speaker_style="多多光#正文#1", color_hex="#07C6C4", color_mode="core_fill", jp_text="あ"),
+                Track("t2", "dialogue", 1000, 2000, (0.2, 0.6, 0.8, 0.7), speaker_style="黑井正义#正文#1", color_hex="#FA815A", color_mode="core_fill", jp_text="い"),
+                Track("t3", "dialogue", 2000, 3000, (0.2, 0.6, 0.8, 0.7), speaker_style="黑色#正文#1", color_hex="#000000", color_mode="core_fill", jp_text="题"),
+            ]
+            m_pk = write_master_ass(tracks_pk, meta_v, pk, Path(td) / "pk.master.ass")
+            f1_pk = embed_multiborder(m_pk, pk, Path(td) / "pk1.final.ass")
+            f2_pk = embed_multiborder(f1_pk, pk, Path(td) / "pk2.final.ass")
+            self.assertEqual(f1_pk.read_bytes(), f2_pk.read_bytes())
+            pk_txt = f1_pk.read_text(encoding="utf-8-sig")
+            self.assertIn("YCbCr Matrix: TV.709", pk_txt)
+            self.assertIn("Style: 多多光#正文#1,Resource Han Rounded CN,90,&H00C4C607,&H00FFFFFF,&H00202A34,&H910E0807", pk_txt)
+            self.assertIn("Style: 黑井正义#正文#1,Resource Han Rounded CN,90,&H005A81FA,&H00FFFFFF,&H0037282C,&H910E0807", pk_txt)
+            self.assertIn("Style: 白边框#正文#2,Resource Han Rounded CN,90,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H17000000,-1,0,0,0,100,100,2.0,0,1,10.0,0.0,2,135,135,140,1", pk_txt)
+            self.assertIn("Style: 标题2,Resource Han Rounded CN,120,&H000BDEFF,", pk_txt)
+            self.assertIn("Style: 黑色#正文#1,Resource Han Rounded CN,90,&H00000000,&H00FFFFFF,&H00FFFFFF,&H910E0807,-1,0,0,0,100,100,2.0,0,3,5.0,0.0,2,135,135,140,1", pk_txt)
+            self.assertIn("\\3c&H00FFFFFF\\bord10\\shad0", pk_txt)
+            # BorderStyle=3 white-box line must NOT be wrapped by 白边框#正文#2
+            dlg_lines = [l for l in pk_txt.splitlines() if l.startswith("Dialogue:")]
+            self.assertEqual(len(dlg_lines), 5)  # 2*2 normal dialogues + 1 unwrapped box banner
+
+            meta_h = VideoMeta("fc.mp4", 1920, 1080, 24.0, 120, 5000)
+            tracks_fc = [
+                Track("f1", "dialogue", 0, 1000, (0.2, 0.8, 0.8, 0.9), speaker_style="死亡flag#正文#1", color_hex="#F8FF42", color_mode="core_fill", jp_text="う"),
+            ]
+            m_fc = write_master_ass(tracks_fc, meta_h, fc, Path(td) / "fc.master.ass")
+            f1_fc = embed_multiborder(m_fc, fc, Path(td) / "fc1.final.ass")
+            fc_txt = f1_fc.read_text(encoding="utf-8-sig")
+            self.assertIn("YCbCr Matrix: TV.709", fc_txt)
+            self.assertIn("Style: 白边框#正文#2,Resource Han Rounded CN,107,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H17000000,-1,0,0,0,100,100,2.0,0,1,11.0,4.0,2,135,135,160,1", fc_txt)
+            self.assertIn("\\3c&H00FFFFFF\\bord11\\shad4", fc_txt)
+
+            hx = load_profile("hunxue_wanshiwu", orientation="horizontal")
+            self.assertEqual(hx.default_placement, "above_jp")
+            tracks_hx = [
+                Track("h1", "dialogue", 0, 1000, (0.2, 0.89, 0.8, 0.99), speaker_style="千夜#正文#1", color_hex="#FD3132", color_mode="core_fill", jp_text="あ", cn_text="测试译文"),
+                Track("h2", "dialogue", 1000, 2000, (0.2, 0.89, 0.8, 0.99), speaker_style="冰雨#正文#1", color_hex="#97FDF9", color_mode="core_fill", jp_text="い"),
+            ]
+            layout_tracks(tracks_hx, meta_h, hx)
+            self.assertEqual(tracks_hx[0].placement, "above_jp")
+            self.assertLessEqual(tracks_hx[0].pos_y, 965)
+            m_hx = write_master_ass(tracks_hx, meta_h, hx, Path(td) / "hx.master.ass")
+            f1_hx = embed_multiborder(m_hx, hx, Path(td) / "hx1.final.ass")
+            hx_txt = f1_hx.read_text(encoding="utf-8-sig")
+            self.assertIn("YCbCr Matrix: TV.709", hx_txt)
+            self.assertIn("Style: 千夜#正文#1,Source Han Sans CN Heavy,85,&H003231FD,&H00FFFFFF,&H000F2434,&HA0000000,-1,0,0,0,105,100,0.0,0,1,6.5,3.0,2,10,10,115,1", hx_txt)
+            self.assertIn("Style: 冰雨#正文#1,Source Han Sans CN Heavy,85,&H00F9FD97,&H00FFFFFF,&H00613616,&HA0000000,-1,0,0,0,105,100,0.0,0,1,6.5,3.0,2,10,10,115,1", hx_txt)
+            self.assertIn("测试译文", hx_txt)
+            self.assertNotIn("\\N{\\fs", hx_txt)
+            self.assertNotIn("白边框#正文#2", hx_txt)
+
+            # UI save_profile_editable preserves hidden outline_hex / outline_ass_bgr / back_color
+            tmp_dir = Path(td) / "profiles"
+            shutil.copytree(prof_mod.PROFILES_DIR, tmp_dir)
+            with patch.object(prof_mod, "PROFILES_DIR", tmp_dir):
+                prof_mod.save_profile_editable({
+                    "is_new": False,
+                    "key": "parako",
+                    "display_name": "超能力高校",
+                    "style_instructions": "保留描边测试",
+                    "glossary": {"パラ高": "超能力高校"},
+                    "speakers": [{"name": "多多光", "hex_rgb": "#05C8C7", "persona": ""}],
+                })
+                reloaded = prof_mod.load_profile("parako")
+                self.assertEqual(reloaded.palette[0].outline_hex, "#342A20")
+                self.assertEqual(reloaded.palette[0].outline_ass_bgr, "&H00202A34")
+                self.assertEqual(reloaded.palette[0].back_color, "&H910E0807")
+
+
+class TestWhisperAudioVerify(unittest.TestCase):
+    def test_phonetic_kana_matches_japanese_homophones_and_variants(self):
+        from autosub.core.audio_verify import phonetic_similarity
+
+        self.assertGreaterEqual(phonetic_similarity("頭キレるよな", "頭切れるよなそういう"), 0.90)
+        self.assertGreaterEqual(phonetic_similarity("熱い空気は上へ", "暑い空気は上"), 0.90)
+        self.assertGreaterEqual(phonetic_similarity("保健室いこ！", "保健室行こう"), 0.90)
+        self.assertGreaterEqual(phonetic_similarity("ドロドロだ", "どろどろだ"), 0.90)
+        self.assertLess(phonetic_similarity("イス", "電子レンジで温"), 0.25)
+        # Garbled OCR kanji/kana stays below the 0.60 match threshold so it is flagged for review.
+        self.assertLess(phonetic_similarity("力ゲチ习", "ちょうど今影"), 0.60)
+
+    def test_align_asr_to_tracks_classifies_match_mismatch_silent_prop_and_missed_gaps(self):
+        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks
+
+        t_match = Track("t_0001", "dialogue", 1000, 2200, (0.2, 0.7, 0.8, 0.8), jp_text="頭キレるよな", ocr_conf=0.98)
+        t_prop = Track("t_0002", "dialogue", 1100, 1900, (0.1, 0.4, 0.3, 0.5), jp_text="アイス", ocr_conf=0.91)
+        t_typo = Track("t_0003", "dialogue", 3000, 3800, (0.2, 0.7, 0.8, 0.8), jp_text="力ゲチ习", ocr_conf=0.80)
+        t_card = Track("t_0004", "card", 5000, 6200, (0.2, 0.2, 0.8, 0.3), jp_text="能力紹介", ocr_conf=0.99)
+        t_silent = Track("t_0005", "dialogue", 7000, 7800, (0.2, 0.7, 0.8, 0.8), jp_text="…", ocr_conf=0.90)
+
+        words = [
+            AsrWord(1000, 2200, "頭切れるよな", 0.95),
+            AsrWord(3000, 3800, "影千代", 0.92),
+            AsrWord(9000, 10200, "それ本当なのか", 0.94),
+        ]
+        segments = [
+            AsrSegment(1000, 2200, "頭切れるよな", avg_logprob=-0.15, no_speech_prob=0.05),
+            AsrSegment(3000, 3800, "影千代", avg_logprob=-0.20, no_speech_prob=0.08),
+            # Inside OP skip window -> must NOT be flagged as missed
+            AsrSegment(12000, 14000, "主題歌の歌詞だよ", avg_logprob=-0.15, no_speech_prob=0.05),
+            # Real missed spoken line -> MUST be reported
+            AsrSegment(9000, 10200, "それ本当なのか", avg_logprob=-0.18, no_speech_prob=0.05),
+        ]
+        tracks, stats = align_asr_to_tracks(
+            [t_match, t_prop, t_typo, t_card, t_silent],
+            words,
+            segments,
+            skip_intervals_ms=[(11500, 15000)],
+        )
+        self.assertEqual(t_match.asr_status, "match")
+        self.assertEqual(t_prop.asr_status, "mismatch")
+        self.assertIn("[语音疑似画面道具字]", t_prop.note)
+        self.assertEqual(t_typo.asr_status, "mismatch")
+        self.assertEqual(t_card.asr_status, "silent")
+        self.assertEqual(t_silent.asr_status, "silent")
+        self.assertEqual(stats["matched"], 1)
+        self.assertEqual(stats["mismatched"], 2)
+        self.assertEqual(stats["silent"], 2)
+        self.assertEqual(len(stats["missed_segments"]), 1)
+        self.assertEqual(stats["missed_segments"][0]["text"], "それ本当なのか")
+
+    def test_prompt_pack_includes_asr_hint_only_on_mismatch_or_low_conf(self):
+        import json
+        from autosub.translate.prompt_pack import export_web_prompt_pack
+
+        cfg = load_profile("universal")
+        t_ok = Track("t_0001", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8), jp_text="おはよう", ocr_conf=0.98, asr_text="おはよう", asr_status="match")
+        t_mis = Track("t_0002", "dialogue", 1000, 2000, (0.2, 0.7, 0.8, 0.8), jp_text="力ゲチ习", ocr_conf=0.95, asr_text="影千代", asr_status="mismatch")
+        t_low = Track("t_0003", "dialogue", 2000, 3000, (0.2, 0.7, 0.8, 0.8), jp_text="え?", ocr_conf=0.77, asr_text="えっ?", asr_status="match")
+        pack = export_web_prompt_pack([t_ok, t_mis, t_low], cfg)
+        self.assertIn("Whisper 语音听写参考", pack)
+        # Extract the JSON array block from the generated prompt
+        m = pack.split("待翻译字幕 JSON：\n```json\n", 1)[1].split("\n```", 1)[0]
+        arr = json.loads(m)
+        by_id = {x["id"]: x for x in arr}
+        self.assertNotIn("asr", by_id["t_0001"])
+        self.assertEqual(by_id["t_0002"]["asr"], "影千代")
+        self.assertEqual(by_id["t_0003"]["asr"], "えっ?")
+
+    def test_tracks_json_roundtrip_preserves_asr_fields_and_audio_verify_summary(self):
+        import json
+
+        cfg = load_profile("universal")
+        meta = VideoMeta("sample.mp4", 1080, 1920, 24.0, 240, 10000)
+        t_unchecked = Track("t_0001", "dialogue", 0, 500, (0.2, 0.7, 0.8, 0.8), jp_text="テスト")
+        t_checked = Track(
+            "t_0002", "dialogue", 500, 1500, (0.2, 0.7, 0.8, 0.8),
+            jp_text="力ゲチ习", asr_text="影千代", asr_status="mismatch", asr_sim=0.25, speech_ratio=0.95,
+        )
+        summary = {"enabled": True, "model": "large-v3", "matched": 0, "mismatched": 1, "silent": 0, "missed_segments": []}
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "x.tracks.json"
+            export_tracks_json([t_unchecked, t_checked], meta, cfg, out, audio_verify=summary)
+            raw = json.loads(out.read_text(encoding="utf-8"))
+            self.assertNotIn("asr_status", raw["tracks"][0])
+            self.assertEqual(raw["tracks"][1]["asr_status"], "mismatch")
+            self.assertEqual(raw["audio_verify"]["model"], "large-v3")
+            _, info, loaded = load_tracks_json(out)
+            self.assertEqual(info["audio_verify"]["mismatched"], 1)
+            self.assertEqual(loaded[0].asr_status, "unchecked")
+            self.assertEqual(loaded[1].asr_text, "影千代")
+            self.assertAlmostEqual(loaded[1].speech_ratio, 0.95)
+
+    def test_probe_whisper_status_and_ui_probe_endpoint(self):
+        import json
+        import threading
+        import urllib.request
+        from autosub.core.audio_verify import probe_whisper_status
+        from autosub.ui_server import create_ui_server
+
+        st = probe_whisper_status()
+        for k in ("available", "device", "compute_type", "cuda_available", "cached_models", "default_model"):
+            self.assertIn(k, st)
+        srv = create_ui_server(host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/probe", timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("whisper", body)
+            self.assertIn("available", body["whisper"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

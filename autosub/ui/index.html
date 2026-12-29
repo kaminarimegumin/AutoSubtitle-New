@@ -991,6 +991,22 @@
             </div>
             <div id="apiKeyHint" class="api-key-hint">默认可直接使用，推荐更换为自己的免费 API Key，或在该 API Key 无法使用时更换。</div>
           </div>
+          <div id="whisperBox" style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--surface-soft);">
+            <label class="check-row" style="margin-top:0;justify-content:space-between;gap:8px;">
+              <span style="display:flex;align-items:center;gap:7px;min-width:0;">
+                <input id="whisperVerify" type="checkbox">
+                <span style="font-size:12.5px;font-weight:600;">Whisper 语音校验</span>
+              </span>
+              <select id="whisperModel" style="height:26px;font-size:11.5px;padding:0 6px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--ink);">
+                <option value="auto">自动推荐</option>
+                <option value="large-v3">large-v3（高精度）</option>
+                <option value="small">small（更快）</option>
+                <option value="base">base</option>
+                <option value="tiny">tiny</option>
+              </select>
+            </label>
+            <div id="whisperHint" style="margin-top:4px;font-size:11.5px;line-height:1.4;color:var(--muted);">正在检测本地 Whisper…</div>
+          </div>
           <label class="check-row">
             <input id="burnPreview" type="checkbox" checked>
             <span>同时压制预览成片（.mp4）</span>
@@ -1215,6 +1231,8 @@
       const svgFs = (fs * 0.86).toFixed(2);
       const innerBord = Number(previewData.inner_bord ?? 4);
       const outerBord = Number(previewData.outer_bord ?? 11);
+      const innerShadow = Number(previewData.shadow ?? 0);
+      const outerShadow = Number(previewData.outer_shadow ?? 0);
       const innerColor = previewData.inner_color || "#202020";
       const outerColor = previewData.outer_color || "#FFFFFF";
       const fillColor = previewData.color_hex || "#FFFFFF";
@@ -1245,15 +1263,18 @@
       svg.setAttribute("viewBox", `0 0 ${pw} ${ph}`);
       svg.innerHTML = "";
       const ns = "http://www.w3.org/2000/svg";
-      const fontFamily = "'Resource Han Rounded CN', 'Microsoft YaHei UI', sans-serif";
+      const fontName = previewData.font_name || "Resource Han Rounded CN";
+      const fontFamily = fontName.includes("Source Han Sans")
+        ? "'Source Han Sans CN Heavy', 'Source Han Sans CN', 'Microsoft YaHei UI', sans-serif"
+        : "'Resource Han Rounded CN', 'Microsoft YaHei UI', sans-serif";
       const layers = [];
       if (outerBord > 0) {
-        layers.push({ fill: outerColor, stroke: outerColor, sw: outerBord * 2 });
+        layers.push({ fill: outerColor, stroke: outerColor, sw: outerBord * 2, shadow: outerShadow });
       }
       if (innerBord > 0) {
-        layers.push({ fill: innerColor, stroke: innerColor, sw: innerBord * 2 });
+        layers.push({ fill: innerColor, stroke: innerColor, sw: innerBord * 2, shadow: outerBord === 0 ? innerShadow : 0 });
       }
-      layers.push({ fill: fillColor, stroke: "none", sw: 0 });
+      layers.push({ fill: fillColor, stroke: "none", sw: 0, shadow: 0 });
 
       layers.forEach((ly) => {
         const t = document.createElementNS(ns, "text");
@@ -1271,6 +1292,9 @@
           t.setAttribute("stroke-width", String(ly.sw));
           t.setAttribute("stroke-linejoin", "round");
           t.setAttribute("stroke-linecap", "round");
+        }
+        if (ly.shadow > 0) {
+          t.setAttribute("style", `filter: drop-shadow(${ly.shadow}px ${ly.shadow}px 0 rgba(0,0,0,0.45))`);
         }
         t.textContent = text;
         svg.appendChild(t);
@@ -1376,6 +1400,7 @@
       } else if (profileItems.some((it) => it.key === "flag_chan")) {
         mainSel.value = "flag_chan";
       }
+      syncDefaultFontSizeFromProfile();
 
       const mSel = $("modalProfileSelect");
       mSel.innerHTML = "";
@@ -1385,6 +1410,16 @@
         opt.textContent = it.display_name || it.key;
         mSel.appendChild(opt);
       });
+    }
+
+    function syncDefaultFontSizeFromProfile() {
+      if (previewData) return;
+      const curKey = $("profileSelect").value;
+      const it = profileItems.find((x) => x.key === curKey);
+      if (!it || !it.default_font_size_vertical) return;
+      defaultFontSize = clampFontSize(it.default_font_size_vertical);
+      $("fontSizeDefaultHint").textContent = "默认 " + defaultFontSize;
+      if (!fontSizeUserEdited) setFontSizeInputs(defaultFontSize);
     }
 
     function addSpeakerRow(sp, isExample = false) {
@@ -1399,7 +1434,7 @@
       chip.className = "color-chip";
       const colInp = document.createElement("input");
       colInp.type = "color";
-      const fallbackHex = isExample ? "#F8FF4D" : "#FFFFFF";
+      const fallbackHex = isExample ? "#F8FF42" : "#FFFFFF";
       const initHex = ((sp && sp.hex_rgb) || fallbackHex).toUpperCase();
       colInp.value = /^#[0-9A-F]{6}$/.test(initHex) ? initHex : fallbackHex;
       const hexSpan = document.createElement("span");
@@ -1515,7 +1550,7 @@
       if ((it.speakers || []).length > 0) {
         it.speakers.forEach((sp) => addSpeakerRow(sp, false));
       } else {
-        addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, true);
+        addSpeakerRow({ name: "", hex_rgb: "#F8FF42", persona: "" }, true);
       }
       $("opTemplateList").innerHTML = "";
       (it.op_templates || []).forEach((op) => addOpTemplateRow(op));
@@ -1530,7 +1565,7 @@
       $("mpTone").value = "自然流畅的口语中文；句尾不加句号；换行适中（短句不切碎，长句不硬撑）。";
       $("mpGlossary").value = "";
       $("speakerList").innerHTML = "";
-      addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, true);
+      addSpeakerRow({ name: "", hex_rgb: "#F8FF42", persona: "" }, true);
       $("opTemplateList").innerHTML = "";
       $("modalDeleteBtn").style.display = "none";
       $("mpName").focus();
@@ -1575,7 +1610,7 @@
     });
     $("modalProfileSelect").addEventListener("change", (e) => loadProfileIntoModal(e.target.value));
     $("modalNewBtn").addEventListener("click", startNewProfileInModal);
-    $("addSpeakerBtn").addEventListener("click", () => addSpeakerRow({ name: "", hex_rgb: "#F8FF4D", persona: "" }, false));
+    $("addSpeakerBtn").addEventListener("click", () => addSpeakerRow({ name: "", hex_rgb: "#F8FF42", persona: "" }, false));
     $("addOpTemplateBtn").addEventListener("click", () => addOpTemplateRow({ name: "", raw_video: "", finished_video: "" }));
 
     $("modalSaveBtn").addEventListener("click", async () => {
@@ -1801,6 +1836,25 @@
         }
         renderGeminiKeyStatus(data.gemini_key || {});
         updateApiKeyBoxVisibility();
+
+        const wh = data.whisper || {};
+        const whChk = $("whisperVerify");
+        const whSel = $("whisperModel");
+        const whHint = $("whisperHint");
+        if (wh.available) {
+          whChk.disabled = false;
+          whSel.disabled = false;
+          const cachedList = wh.cached_models || [];
+          whChk.checked = (wh.device === "cuda" && cachedList.length > 0);
+          const devTag = wh.device === "cuda" ? "CUDA" : "CPU";
+          const cacheStr = cachedList.length ? ("已缓存 " + cachedList.slice(0, 3).join(" / ")) : "首次运行将下载模型";
+          whHint.textContent = "已就绪（" + devTag + " · " + cacheStr + "），核对有声台词、提示漏轴并辅助纠偏";
+        } else {
+          whChk.checked = false;
+          whChk.disabled = true;
+          whSel.disabled = true;
+          whHint.textContent = "未安装 faster-whisper（可选扩展，不影响纯视觉打轴）";
+        }
       } catch (e) {
         $("hwPillText").textContent = "环境检测失败";
       }
@@ -1921,6 +1975,8 @@
     $("profileSelect").addEventListener("change", () => {
       if (currentVideoPath) {
         fetchSubtitlePreviewFrame(currentVideoPath, previewSeed, { preserveFontSize: fontSizeUserEdited });
+      } else {
+        syncDefaultFontSizeFromProfile();
       }
     });
 
@@ -2057,6 +2113,8 @@
         gemini_api_key: inlineGeminiKey,
         burn: $("burnPreview").checked,
         font_size: getCurrentFontSize(),
+        whisper_verify: $("whisperVerify").checked && !$("whisperVerify").disabled,
+        whisper_model: $("whisperModel").value,
       };
       $("runBtn").disabled = true;
       $("runBtn").textContent = "正在打轴…";

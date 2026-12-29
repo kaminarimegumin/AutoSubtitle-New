@@ -8,6 +8,7 @@ from typing import Literal
 TrackKind = Literal["dialogue", "title", "card", "note", "decor"]
 PlacementTag = Literal["above_jp", "below_jp", "top_avoid", "bilingual_bottom", "in_place", "below_banner"]
 ColorMode = Literal["core_fill", "white_core_ring", "uncolored"]
+AsrStatus = Literal["unchecked", "match", "mismatch", "silent"]
 
 
 @dataclass
@@ -74,6 +75,11 @@ class Track:
     pos_x: int | None = None
     pos_y: int | None = None
     alignment: int | None = None
+    # Optional Whisper audio cross-validation metadata
+    asr_text: str = ""
+    asr_status: AsrStatus = "unchecked"
+    asr_sim: float = 0.0
+    speech_ratio: float = 0.0
     # Internal debug/telemetry fields
     obs_count: int = 1
     is_static_card: bool = False

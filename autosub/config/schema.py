@@ -19,17 +19,22 @@ class StylePreset:
     font_name: str = "Resource Han Rounded CN"
     font_size: int = 62
     bold: bool = True
+    scale_x: int = 100
     spacing: float = 2.0
     primary_color: str = "#FFFFFF"
     inner_color: str = "#202020"
+    back_color: str = "&H00000000"
     inner_bord: float = 4.0
     outer_color: str = "#FFFFFF"
     outer_bord: float = 11.0
+    outer_back_color: str = "&H17000000"
     shadow: float = 0.0
+    outer_shadow: float = 0.0
     alignment: int = 2
     margin_l: int = 30
     margin_r: int = 30
     margin_v: int = 565
+    border_style: int = 1
     white_core_mode: bool = False
 
 
@@ -39,6 +44,9 @@ class PaletteEntry:
     hex_rgb: str
     ass_bgr: str
     persona: str = ""
+    outline_hex: str = ""
+    outline_ass_bgr: str = ""
+    back_color: str = ""
 
 
 @dataclass
@@ -152,3 +160,4 @@ class ProjectConfig:
     face_flip_y_thresh: float = 0.50
     max_color_delta_e: float = 34.0
     op_templates: list[OpTemplate] = field(default_factory=list)
+    extra_styles: list[StylePreset] = field(default_factory=list)

@@ -20,6 +20,104 @@
     "card_keywords": ["能力：", "能力:"],
     "opening_title_sec": 3.8
   },
+  "style_main": {
+    "name": "原文同色#正文#1",
+    "font_name": "Resource Han Rounded CN",
+    "font_size": 90,
+    "bold": true,
+    "spacing": 2.0,
+    "primary_color": "#FFFFFF",
+    "inner_color": "#342A20",
+    "back_color": "&H910E0807",
+    "inner_bord": 3.0,
+    "outer_color": "#FFFFFF",
+    "outer_bord": 10.0,
+    "outer_back_color": "&H17000000",
+    "shadow": 0.0,
+    "outer_shadow": 0.0,
+    "alignment": 2,
+    "margin_l": 135,
+    "margin_r": 135,
+    "margin_v": 140,
+    "white_core_mode": false
+  },
+  "style_note": {
+    "name": "译注",
+    "font_name": "Source Han Sans CN",
+    "font_size": 80,
+    "bold": true,
+    "spacing": 2.0,
+    "primary_color": "#FFFFFF",
+    "inner_color": "#000000",
+    "back_color": "&H910E0807",
+    "inner_bord": 5.0,
+    "outer_color": "#FFFFFF",
+    "outer_bord": 0.0,
+    "shadow": 2.0,
+    "alignment": 7,
+    "margin_l": 50,
+    "margin_r": 0,
+    "margin_v": 50,
+    "white_core_mode": false
+  },
+  "style_title": {
+    "name": "标题",
+    "font_name": "Resource Han Rounded CN",
+    "font_size": 120,
+    "bold": true,
+    "spacing": 2.0,
+    "primary_color": "#FFFFFF",
+    "inner_color": "#000000",
+    "back_color": "&H910E0807",
+    "inner_bord": 7.0,
+    "outer_color": "#FFFFFF",
+    "outer_bord": 0.0,
+    "shadow": 0.0,
+    "alignment": 2,
+    "margin_l": 135,
+    "margin_r": 135,
+    "margin_v": 160,
+    "white_core_mode": false
+  },
+  "extra_styles": [
+    {
+      "name": "标题2",
+      "font_name": "Resource Han Rounded CN",
+      "font_size": 120,
+      "bold": true,
+      "spacing": 2.0,
+      "primary_color": "#FFDE0B",
+      "inner_color": "#000000",
+      "back_color": "&H910E0807",
+      "inner_bord": 7.0,
+      "outer_color": "#FFFFFF",
+      "outer_bord": 0.0,
+      "shadow": 0.0,
+      "alignment": 2,
+      "margin_l": 135,
+      "margin_r": 135,
+      "margin_v": 160
+    },
+    {
+      "name": "黑色#正文#1",
+      "font_name": "Resource Han Rounded CN",
+      "font_size": 90,
+      "bold": true,
+      "spacing": 2.0,
+      "primary_color": "#000000",
+      "inner_color": "#FFFFFF",
+      "back_color": "&H910E0807",
+      "border_style": 3,
+      "inner_bord": 5.0,
+      "outer_color": "#FFFFFF",
+      "outer_bord": 0.0,
+      "shadow": 0.0,
+      "alignment": 2,
+      "margin_l": 135,
+      "margin_r": 135,
+      "margin_v": 140
+    }
+  ],
   "horizontal": {
     "dialogue_y_range": [0.72, 0.99],
     "face_flip_y_thresh": 0.50,
@@ -30,6 +128,7 @@
       "font_size": 90,
       "inner_bord": 3.0,
       "outer_bord": 10.0,
+      "outer_shadow": 0.0,
       "margin_l": 135,
       "margin_r": 135,
       "margin_v": 140
@@ -39,7 +138,7 @@
       "spacing": 2.0,
       "inner_bord": 5.0,
       "margin_l": 50,
-      "margin_r": 50,
+      "margin_r": 0,
       "margin_v": 50
     },
     "style_title": {
@@ -50,7 +149,19 @@
       "margin_v": 160
     }
   },
-  "palette": [],
+  "palette": [
+    {"style_name": "多多光#正文#1", "hex_rgb": "#05C8C7", "ass_bgr": "&H00C7C805", "outline_hex": "#342A20", "outline_ass_bgr": "&H00202A34", "back_color": "&H910E0807"},
+    {"style_name": "黑井正义#正文#1", "hex_rgb": "#F97F58", "ass_bgr": "&H00587FF9", "outline_hex": "#2C2837", "outline_ass_bgr": "&H0037282C", "back_color": "&H910E0807"},
+    {"style_name": "紫色#正文#1", "hex_rgb": "#CA54F9", "ass_bgr": "&H00F954CA", "outline_hex": "#58173A", "outline_ass_bgr": "&H003A1758", "back_color": "&H910E0807"},
+    {"style_name": "粉色#正文#1", "hex_rgb": "#FB7EDD", "ass_bgr": "&H00DD7EFB", "outline_hex": "#420748", "outline_ass_bgr": "&H00480742", "back_color": "&H910E0807"},
+    {"style_name": "红色#正文#1", "hex_rgb": "#F62738", "ass_bgr": "&H003827F6", "outline_hex": "#3F401A", "outline_ass_bgr": "&H001A403F", "back_color": "&H910E0807"},
+    {"style_name": "深蓝#正文#1", "hex_rgb": "#5653FA", "ass_bgr": "&H00FA5356", "outline_hex": "#4D3431", "outline_ass_bgr": "&H0031344D", "back_color": "&H910E0807"},
+    {"style_name": "蓝色#正文#1", "hex_rgb": "#2A9DF7", "ass_bgr": "&H00F79D2A", "outline_hex": "#4D2F46", "outline_ass_bgr": "&H00462F4D", "back_color": "&H910E0807"},
+    {"style_name": "绿色#正文#1", "hex_rgb": "#3FFC6E", "ass_bgr": "&H006EFC3F", "outline_hex": "#3B2323", "outline_ass_bgr": "&H0023233B", "back_color": "&H910E0807"},
+    {"style_name": "品红色#正文#1", "hex_rgb": "#F627BA", "ass_bgr": "&H00BA27F6", "outline_hex": "#41412E", "outline_ass_bgr": "&H002E4141", "back_color": "&H910E0807"},
+    {"style_name": "黄绿#正文#1", "hex_rgb": "#B2FF54", "ass_bgr": "&H0054FFB2", "outline_hex": "#482709", "outline_ass_bgr": "&H00092748", "back_color": "&H910E0807"},
+    {"style_name": "亮黄#正文#1", "hex_rgb": "#FFF052", "ass_bgr": "&H0052F0FF", "outline_hex": "#3C1D00", "outline_ass_bgr": "&H00001D3C", "back_color": "&H910E0807"}
+  ],
   "translation": {
     "series_name": "《超能力高校》",
     "style_instructions": "自然、地道、好笑的二次元短剧口语中文，吐槽干脆利落；句尾不要加句号 `。`；换行适中（短句不切太碎，长句不硬撑一整行，语义停顿处用 `\\N`）；遇到谐音双关/冷梗可在 `note` 字段写一句极简译注候选。核心称呼：黑井正义叫多多光「阿光」、叫暗川理子「小理子」，多多光直呼「黑井」。",
@@ -59,7 +170,11 @@
       "ただひかる": "多多光",
       "ひかる": "阿光",
       "マサ": "黑井正义",
-      "りこてゃ": "暗川理子"
+      "りこてゃ": "暗川理子",
+      "みらい": "未来",
+      "ひらこ": "平子",
+      "毒島": "毒岛",
+      "翔子": "翔子"
     }
   }
 }

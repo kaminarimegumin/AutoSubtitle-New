@@ -148,13 +148,26 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
 
         # --- Dialogue tracks ---
         if not cfg.is_vertical:
-            # Horizontal: default bilingual bottom, jump to top_avoid if concurrent lower nameplate/card exists
+            # Horizontal: default bilingual bottom, above_jp CN-only, or top_avoid if lower card exists
             has_bottom_card = any(_overlaps_ms(tr, c) and c.bbox[3] > 0.65 for c in card_tracks)
             if has_bottom_card:
                 tr.placement = "top_avoid"
                 tr.alignment = 8
                 tr.pos_x = center_x
                 tr.pos_y = 32
+            elif cfg.default_placement == "above_jp":
+                if y1 < 0.25:
+                    tr.placement = "below_jp"
+                    tr.alignment = 8
+                    tr.pos_x = center_x
+                    tr.pos_y = int(round(min(0.90, y2) * ph)) + 10
+                else:
+                    tr.placement = "above_jp"
+                    tr.alignment = 2
+                    tr.pos_x = center_x
+                    base_y = ph - cfg.style_main.margin_v
+                    jp_top_y = int(round(y1 * ph)) - 6
+                    tr.pos_y = max(line_step + 24, min(base_y, jp_top_y))
             else:
                 tr.placement = "bilingual_bottom"
                 tr.alignment = 2
