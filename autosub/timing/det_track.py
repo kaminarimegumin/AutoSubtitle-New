@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import difflib
 import re
 import time
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ _RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！+＋\
 _SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
 _LANDOLT_RING_RE = re.compile(r"^[COo0c〇○●◎]+$")
 _PURE_LATIN_GIB_RE = re.compile(r"^[A-Za-z0-9\s\.\-_,:;!?'\"`~]+$")
+_SUSPECT_ELLIPSIS_MISREAD_RE = re.compile(r"^[08oO°。〇○●・･\.]{2,4}$")
 
 
 def _is_landolt_ring_prop(txt: str) -> bool:
@@ -138,6 +140,96 @@ def _normalize_ocr_trailing_infinity(txt: str) -> str:
     if len(s) >= 2 and s.endswith("∞") and _has_cjk_or_kana(s[:-1]):
         return s[:-1] + "…"
     return txt
+
+
+def _is_three_dot_ellipsis_crop(crop: np.ndarray) -> bool:
+    """Detect stylized 3-dot ellipsis ('•••') misread as hollow digits/symbols (e.g. '88').
+
+    Requires exactly 3 interior, border-detached, collinear, evenly spaced, near-circular,
+    solid (zero significant holes) blobs in chroma, white, or dark HSV masks.
+    """
+    if crop is None or crop.ndim != 3 or crop.shape[0] < 12 or crop.shape[1] < 24:
+        return False
+    ch, cw = crop.shape[:2]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+    masks = (
+        ((s_ch >= 45) & (v_ch >= 55)).astype(np.uint8) * 255,
+        ((v_ch >= 185) & (s_ch <= 50)).astype(np.uint8) * 255,
+        (v_ch <= 75).astype(np.uint8) * 255,
+    )
+    min_speck = max(12.0, cw * ch * 0.002)
+    for mask_u8 in masks:
+        contours, hierarchy = cv2.findContours(mask_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hierarchy is None or not contours:
+            continue
+        hier = hierarchy[0]
+        interior_blobs: list[tuple[int, int, int, int, float, int]] = []
+        for i, cnt in enumerate(contours):
+            if hier[i][3] != -1:
+                continue
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (x >= 1 and y >= 1 and x + w <= cw - 1 and y + h <= ch - 1):
+                continue
+            area = float(cv2.contourArea(cnt))
+            if area < min_speck:
+                continue
+            # Use rasterized mask pixel count inside the bounding box so small circles
+            # aren't underestimated by contourArea()'s half-pixel center polygon shrink.
+            interior_blobs.append((x, y, w, h, area, i))
+        if len(interior_blobs) != 3:
+            continue
+        valid = True
+        dots: list[tuple[float, float, int, int, float]] = []
+        for x, y, w, h, outer_area, idx in interior_blobs:
+            hole_area = 0.0
+            for c_idx, c_cnt in enumerate(contours):
+                if hier[c_idx][3] == idx:
+                    hole_area += float(cv2.contourArea(c_cnt))
+            if hole_area >= 0.05 * outer_area:
+                valid = False
+                break
+            if not (max(4.0, cw * 0.06) <= w <= cw * 0.32 and max(4.0, ch * 0.12) <= h <= ch * 0.55):
+                valid = False
+                break
+            aspect = w / float(h)
+            px_area = float(cv2.countNonZero(mask_u8[y : y + h, x : x + w]))
+            fill = px_area / float(max(1, w * h))
+            if not (0.75 <= aspect <= 1.35 and fill >= 0.65):
+                valid = False
+                break
+            dots.append((x + 0.5 * w, y + 0.5 * h, w, h, px_area))
+        if not valid:
+            continue
+        dots.sort(key=lambda d: d[0])
+        cxs = [d[0] for d in dots]
+        ycs = [d[1] for d in dots]
+        ws = [d[2] for d in dots]
+        hs = [d[3] for d in dots]
+        areas = [d[4] for d in dots]
+        if (min(ws) / float(max(ws))) < 0.72:
+            continue
+        if (min(hs) / float(max(hs))) < 0.72:
+            continue
+        if (min(areas) / max(areas)) < 0.62:
+            continue
+        med_w = float(np.median(ws))
+        med_h = float(np.median(hs))
+        if (max(ycs) - min(ycs)) > 0.35 * med_h:
+            continue
+        dx1 = cxs[1] - cxs[0]
+        dx2 = cxs[2] - cxs[1]
+        if dx1 < med_w * 1.15 or dx2 < med_w * 1.15:
+            continue
+        if (min(dx1, dx2) / max(dx1, dx2)) < 0.72:
+            continue
+        x0_left = dots[0][0] - 0.5 * dots[0][2]
+        x2_right = dots[2][0] + 0.5 * dots[2][2]
+        if (x2_right - x0_left) < cw * 0.42:
+            continue
+        return True
+    return False
 
 
 def _cjk_char_ratio(txt: str) -> tuple[int, float]:
@@ -356,6 +448,52 @@ def dedup_contained_tracks(tracks: list[Track]) -> list[Track]:
     return kept
 
 
+def absorb_fade_tail_ghosts(tracks: list[Track]) -> list[Track]:
+    """Absorb short duplicate or garbled fade-out tail tracks into their preceding card/title host."""
+    if len(tracks) <= 1:
+        return tracks
+    ordered = sorted(tracks, key=lambda t: (t.start_ms, -(t.end_ms - t.start_ms), -t.ocr_conf))
+    absorbed: set[int] = set()
+    for i, tail in enumerate(ordered):
+        if i in absorbed or tail.kind not in ("card", "title", "dialogue"):
+            continue
+        dur_b = tail.end_ms - tail.start_ms
+        if dur_b > 600:
+            continue
+        nb = _norm_text(tail.jp_text)
+        best_host: int | None = None
+        for j, host in enumerate(ordered):
+            if j == i or j in absorbed or host.kind not in ("card", "title"):
+                continue
+            dur_a = host.end_ms - host.start_ms
+            if dur_a < max(600, int(dur_b * 1.8)):
+                continue
+            if _bbox_iou(host.bbox, tail.bbox) < 0.75:
+                continue
+            if tail.start_ms < host.start_ms + 150 or tail.start_ms > host.end_ms + 220:
+                continue
+            if tail.end_ms < host.end_ms - 150:
+                continue
+            if _text_similar(host.jp_text, tail.jp_text):
+                best_host = j
+                break
+            na = _norm_text(host.jp_text)
+            if (
+                len(na) >= 2
+                and tail.ocr_conf < host.ocr_conf - 0.04
+                and abs(len(na) - len(nb)) <= 1
+                and difflib.SequenceMatcher(None, na, nb).ratio() >= 0.40
+            ):
+                best_host = j
+                break
+        if best_host is not None:
+            host = ordered[best_host]
+            host.end_ms = max(host.end_ms, tail.end_ms)
+            host.obs_count += tail.obs_count
+            absorbed.add(i)
+    return [t for idx, t in enumerate(ordered) if idx not in absorbed]
+
+
 def _norm_text(s: str) -> str:
     return "".join(ch for ch in s if ch.isalnum())
 
@@ -395,6 +533,20 @@ def _halo_shift_sim(a: np.ndarray, b: np.ndarray, max_shift: int = 4) -> float:
     return val if np.isfinite(val) else 0.0
 
 
+def _gray_shift_ncc(a: np.ndarray, b: np.ndarray, max_shift: int = 3) -> float:
+    """Shift-tolerant zero-mean NCC on grayscale thumbs (linearly invariant to alpha fade-out)."""
+    if a is None or b is None or a.size == 0 or b.size == 0 or a.shape != b.shape:
+        return 0.0
+    af = a.astype(np.float32)
+    bf = b.astype(np.float32)
+    if float(af.std()) < 1e-3 or float(bf.std()) < 1e-3:
+        return 0.0
+    pad = cv2.copyMakeBorder(bf, max_shift, max_shift, max_shift, max_shift, cv2.BORDER_REPLICATE)
+    res = cv2.matchTemplate(pad, af, cv2.TM_CCOEFF_NORMED)
+    val = float(np.max(res))
+    return val if np.isfinite(val) else 0.0
+
+
 def _same_track_match(
     active: "_ActiveTrack",
     norm_box: tuple[float, float, float, float],
@@ -405,8 +557,6 @@ def _same_track_match(
     cfg: ProjectConfig,
     shake_ncc_thresh: float = 0.64,
 ) -> bool:
-    if active.kind != kind:
-        return False
     iou = _bbox_iou(active.last_norm_box, norm_box)
     axc = 0.5 * (active.last_norm_box[0] + active.last_norm_box[2])
     nxc = 0.5 * (norm_box[0] + norm_box[2])
@@ -420,6 +570,22 @@ def _same_track_match(
     nw = max(1e-4, norm_box[2] - norm_box[0])
     w_ratio = min(aw, nw) / max(aw, nw)
     h_ratio = min(ah, nh) / max(ah, nh)
+
+    if active.kind != kind:
+        # Allow fade-out continuity only when an active card/title dims and flips kind to dialogue.
+        if (
+            active.kind in ("card", "title")
+            and kind == "dialogue"
+            and iou >= 0.75
+            and w_ratio >= 0.90
+            and h_ratio >= 0.90
+        ):
+            if active.color.mode != "uncolored" and color.mode != "uncolored":
+                if hue_diff_deg(active.color.hue_deg, color.hue_deg) > cfg.timing.color_split_hue_deg:
+                    return False
+            return _gray_shift_ncc(active.last_thumb, thumb_gray, max_shift=3) >= 0.72
+        return False
+
     shake_geom_ok = (
         w_ratio >= 0.70
         and h_ratio >= 0.70
@@ -435,6 +601,16 @@ def _same_track_match(
         dh = hue_diff_deg(active.color.hue_deg, color.hue_deg)
         if dh > cfg.timing.color_split_hue_deg:
             return False
+
+    # Same-bbox card/title alpha fade-out continuity via fade-invariant grayscale NCC.
+    if (
+        active.kind in ("card", "title")
+        and iou >= 0.80
+        and w_ratio >= 0.92
+        and h_ratio >= 0.92
+        and _gray_shift_ncc(active.last_thumb, thumb_gray, max_shift=3) >= 0.78
+    ):
+        return True
 
     # Background-invariant silhouette IoU check FIRST — guarded by zero-mean NCC so solid white
     # quiz/info cards with changing text (hiou=0.876, ncc=0.045..0.074) NEVER bleed across lines!
@@ -1484,10 +1660,12 @@ def run_det_track(
                         tr.ocr_conf = best_conf
                         secondary_rec_improved += 1
 
-        # Normalize stylized trailing '∞' ellipsis misreads on CJK/kana subtitles
-        for tr, _ in kept_ats:
+        # Normalize stylized trailing '∞' ellipsis misreads and 3-dot solid ellipsis crops ('88' -> '…')
+        for tr, at in kept_ats:
             if tr.kind != "decor" and tr.jp_text:
                 tr.jp_text = _normalize_ocr_trailing_infinity(tr.jp_text)
+                if _SUSPECT_ELLIPSIS_MISREAD_RE.match(tr.jp_text.strip()) and _is_three_dot_ellipsis_crop(at.best_crop):
+                    tr.jp_text = "…"
     else:
         secondary_rec_used = 0
         secondary_rec_improved = 0
@@ -1647,6 +1825,7 @@ def run_det_track(
     # Timing polish pipeline + series-configurable color consistency / exact direct sampling
     polished = filtered if cfg.timing.skip_rec else merge_split_same_text_tracks(filtered, max_gap_ms=300)
     polished = dedup_contained_tracks(polished)
+    polished = absorb_fade_tail_ghosts(polished)
     shake_absorbed = 0
     if not cfg.timing.skip_rec:
         polished, shake_absorbed = consolidate_shaking_fragments(polished)

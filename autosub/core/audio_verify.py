@@ -295,6 +295,30 @@ def _overlaps_skip(start_ms: int, end_ms: int, skip_intervals_ms: list[tuple[int
     return False
 
 
+def _union_overlap_ms(start_ms: int, end_ms: int, intervals: list[tuple[int, int]]) -> int:
+    """Return total milliseconds inside [start_ms, end_ms] covered by the union of intervals."""
+    spans: list[tuple[int, int]] = []
+    for a, b in intervals:
+        s = max(start_ms, int(a))
+        e = min(end_ms, int(b))
+        if e > s:
+            spans.append((s, e))
+    if not spans:
+        return 0
+    spans.sort()
+    cur_s, cur_e = spans[0]
+    total = 0
+    for s, e in spans[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
 def align_asr_to_tracks(
     tracks: list[Track],
     words: list[AsrWord],
@@ -302,9 +326,6 @@ def align_asr_to_tracks(
     skip_intervals_ms: list[tuple[int, int]] | None = None,
 ) -> tuple[list[Track], dict]:
     """Align Whisper word/segment timestamps to OCR tracks without modifying `jp_text`."""
-    matched = 0
-    mismatched = 0
-    silent = 0
     active_tracks = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
 
     for tr in active_tracks:
@@ -335,7 +356,11 @@ def align_asr_to_tracks(
         clean_jp = _strip_punct(tr.jp_text)
 
         sim = 0.0
-        if speech_ratio < 0.10 and not _strip_punct(asr_text):
+        if not clean_jp:
+            # Pure punctuation lines (e.g. '…', '！？') never mismatch due to neighbor speech bleed.
+            status = "silent"
+            asr_text = ""
+        elif speech_ratio < 0.10 and not _strip_punct(asr_text):
             status = "silent"
         else:
             sim = max(
@@ -357,29 +382,63 @@ def align_asr_to_tracks(
         tr.asr_sim = round(sim, 3)
         tr.speech_ratio = round(speech_ratio, 3)
 
-        if status == "match":
-            matched += 1
-        elif status == "mismatch":
-            mismatched += 1
-        else:
-            silent += 1
+    # Post-alignment refinement pass (Rules A/B/C).
+    matched_dialogues = [t for t in active_tracks if t.kind == "dialogue" and t.asr_status == "match"]
 
-    # Non-destructive tag for short visual prop text overlapping a matched spoken dialogue line.
     for tr in active_tracks:
-        if tr.kind != "dialogue" or tr.asr_status != "mismatch" or tr.asr_sim >= 0.40:
+        if tr.asr_status != "mismatch":
             continue
-        if len(_strip_punct(tr.jp_text)) > 4:
+        dur = max(1, int(tr.end_ms) - int(tr.start_ms))
+        peer_intervals = [(o.start_ms, o.end_ms) for o in matched_dialogues if o is not tr]
+
+        # Rule A: Unspoken visual card/title/note overlapping matched dialogue.
+        if tr.kind in ("card", "title", "note"):
+            cov = _union_overlap_ms(tr.start_ms, tr.end_ms, peer_intervals)
+            if cov >= min(250, dur * 0.30) or (cov / float(dur)) >= 0.25:
+                tr.asr_status = "silent"
+                tr.asr_text = ""
             continue
-        dur = max(1, tr.end_ms - tr.start_ms)
-        has_matched_peer = any(
-            other is not tr
-            and other.kind == "dialogue"
-            and other.asr_status == "match"
-            and (min(tr.end_ms, other.end_ms) - max(tr.start_ms, other.start_ms)) >= dur * 0.50
-            for other in active_tracks
-        )
-        if has_matched_peer and "[语音疑似画面道具字]" not in (tr.note or ""):
-            tr.note = (tr.note + " | " if tr.note else "") + "[语音疑似画面道具字]"
+
+        # Rule B: Short high-conf Japanese kana interjection bleeding words from an adjacent matched track.
+        clean_jp = _strip_punct(tr.jp_text)
+        asr_clean = _strip_punct(tr.asr_text)
+        if (
+            tr.kind == "dialogue"
+            and 1 <= len(clean_jp) <= 3
+            and _CJK_OR_KANA_RE.search(clean_jp)
+            and tr.ocr_conf >= 0.75
+            and dur <= 650
+            and asr_clean
+        ):
+            is_adjacent_bleed = False
+            for other in matched_dialogues:
+                if other is tr:
+                    continue
+                ov = max(0, min(tr.end_ms, other.end_ms) - max(tr.start_ms, other.start_ms))
+                if ov >= dur * 0.50:
+                    continue
+                if (-180 <= (other.start_ms - tr.end_ms) <= 280) or (-180 <= (tr.start_ms - other.end_ms) <= 280):
+                    bleed_sim = max(
+                        phonetic_similarity(tr.asr_text, other.jp_text),
+                        phonetic_similarity(tr.asr_text, other.asr_text),
+                    )
+                    if bleed_sim >= 0.60:
+                        is_adjacent_bleed = True
+                        break
+            if is_adjacent_bleed:
+                tr.asr_status = "silent"
+                tr.asr_text = ""
+                continue
+
+        # Rule C: Non-destructive prop-text tag using UNION coverage of all matched dialogue peers.
+        if tr.kind == "dialogue" and tr.asr_sim < 0.40 and len(clean_jp) <= 4:
+            cov = _union_overlap_ms(tr.start_ms, tr.end_ms, peer_intervals)
+            if cov >= dur * 0.50 and "[语音疑似画面道具字]" not in (tr.note or ""):
+                tr.note = (tr.note + " | " if tr.note else "") + "[语音疑似画面道具字]"
+
+    matched = sum(1 for t in active_tracks if t.asr_status == "match")
+    mismatched = sum(1 for t in active_tracks if t.asr_status == "mismatch")
+    silent = sum(1 for t in active_tracks if t.asr_status == "silent")
 
     # Detect clear spoken segments with NO overlapping active OCR track.
     missed_segments: list[dict] = []

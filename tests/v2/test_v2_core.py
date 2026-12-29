@@ -2854,6 +2854,65 @@ class TestWhisperAudioVerify(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_align_asr_reduces_card_punctuation_interjection_noise_and_tags_multi_peer_prop(self):
+        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks
+
+        # 1) Pure punctuation track with neighbor speech overlap -> silent & cleared asr_text
+        t_ellipsis = Track("t_0001", "dialogue", 7000, 7400, (0.4, 0.7, 0.6, 0.76), jp_text="…", ocr_conf=0.98)
+        # 2) Visual card overlapping matched dialogue >= 30% -> silent & cleared asr_text
+        t_card = Track("t_0002", "card", 1000, 2600, (0.2, 0.2, 0.8, 0.3), jp_text="能力：ゾンビ×吸血鬼", ocr_conf=0.99)
+        t_dlg_under_card = Track("t_0003", "dialogue", 1500, 2800, (0.2, 0.7, 0.8, 0.8), jp_text="ちょうど今起きた", ocr_conf=0.98)
+        # 3) Short high-conf kana interjection bleeding words from next matched track -> silent & cleared asr_text
+        t_interj = Track("t_0004", "dialogue", 4000, 4300, (0.3, 0.7, 0.5, 0.8), jp_text="え？", ocr_conf=0.97)
+        t_next = Track("t_0005", "dialogue", 4300, 5600, (0.2, 0.7, 0.8, 0.8), jp_text="でもさっきから", ocr_conf=0.98)
+        # 4) Short non-kana digit misread followed by matched track -> MUST remain mismatch!
+        t_digits = Track("t_0006", "dialogue", 6000, 6400, (0.4, 0.7, 0.6, 0.76), jp_text="88", ocr_conf=0.97)
+        t_after_digits = Track("t_0007", "dialogue", 6400, 7000, (0.2, 0.7, 0.8, 0.8), jp_text="待ってよ", ocr_conf=0.98)
+        # 5) Static prop covered >= 85% by UNION of 3 sequential short matched dialogues (each < 40%)
+        t_prop = Track("t_0008", "dialogue", 10000, 12500, (0.1, 0.3, 0.3, 0.4), jp_text="アイス", ocr_conf=0.95)
+        t_p1 = Track("t_0009", "dialogue", 10000, 10800, (0.2, 0.7, 0.8, 0.8), jp_text="温めなきゃ", ocr_conf=0.98)
+        t_p2 = Track("t_0010", "dialogue", 10800, 11600, (0.2, 0.7, 0.8, 0.8), jp_text="とにかく", ocr_conf=0.98)
+        t_p3 = Track("t_0011", "dialogue", 11600, 12500, (0.2, 0.7, 0.8, 0.8), jp_text="はやくして", ocr_conf=0.98)
+
+        words = [
+            AsrWord(7000, 7400, "おい待て", 0.90),
+            AsrWord(1500, 2800, "ちょうど今起きた", 0.96),
+            AsrWord(4050, 4450, "でもさっ", 0.92),
+            AsrWord(4450, 5600, "きから", 0.95),
+            AsrWord(6000, 6450, "待って", 0.94),
+            AsrWord(6450, 7000, "よ", 0.95),
+            AsrWord(10000, 10800, "温めなきゃ", 0.95),
+            AsrWord(10800, 11600, "とにかく", 0.95),
+            AsrWord(11600, 12500, "はやくして", 0.95),
+        ]
+        segments = [
+            AsrSegment(1500, 2800, "ちょうど今起きた", avg_logprob=-0.1, no_speech_prob=0.05),
+            AsrSegment(4050, 5600, "でもさっきから", avg_logprob=-0.1, no_speech_prob=0.05),
+            AsrSegment(6000, 7000, "待ってよ", avg_logprob=-0.1, no_speech_prob=0.05),
+            AsrSegment(10000, 12500, "温めなきゃとにかくはやくして", avg_logprob=-0.1, no_speech_prob=0.05),
+        ]
+        all_tracks = [
+            t_ellipsis, t_card, t_dlg_under_card,
+            t_interj, t_next,
+            t_digits, t_after_digits,
+            t_prop, t_p1, t_p2, t_p3,
+        ]
+        _, stats = align_asr_to_tracks(all_tracks, words, segments)
+        self.assertEqual(t_ellipsis.asr_status, "silent")
+        self.assertEqual(t_ellipsis.asr_text, "")
+        self.assertEqual(t_card.asr_status, "silent")
+        self.assertEqual(t_card.asr_text, "")
+        self.assertEqual(t_dlg_under_card.asr_status, "match")
+        self.assertEqual(t_interj.asr_status, "silent")
+        self.assertEqual(t_interj.asr_text, "")
+        self.assertEqual(t_next.asr_status, "match")
+        self.assertEqual(t_digits.asr_status, "mismatch")
+        self.assertEqual(t_prop.asr_status, "mismatch")
+        self.assertIn("[语音疑似画面道具字]", t_prop.note)
+        self.assertEqual(stats["matched"], 6)
+        self.assertEqual(stats["mismatched"], 2)
+        self.assertEqual(stats["silent"], 3)
+
 
 class TestLayoutAndHardCutFixes(unittest.TestCase):
     def test_horizontal_upper_stacked_notes_do_not_overlap_jp_or_each_other(self):
@@ -2926,6 +2985,95 @@ class TestLayoutAndHardCutFixes(unittest.TestCase):
             last_thumb=gray_a, last_halo=zero_halo, color=col,
         )
         self.assertFalse(_same_track_match(at, norm_box, "dialogue", gray_b, zero_halo, col, cfg))
+
+
+class TestEllipsisAndFadeTailFixes(unittest.TestCase):
+    def test_three_dot_ellipsis_detector_rescues_solid_dots_without_touching_hollow_digits(self):
+        from autosub.timing.det_track import (
+            _SUSPECT_ELLIPSIS_MISREAD_RE,
+            _is_three_dot_ellipsis_crop,
+        )
+
+        self.assertTrue(bool(_SUSPECT_ELLIPSIS_MISREAD_RE.match("88")))
+        self.assertTrue(bool(_SUSPECT_ELLIPSIS_MISREAD_RE.match("888")))
+        self.assertTrue(bool(_SUSPECT_ELLIPSIS_MISREAD_RE.match("000")))
+        self.assertFalse(bool(_SUSPECT_ELLIPSIS_MISREAD_RE.match("666")))
+        self.assertFalse(bool(_SUSPECT_ELLIPSIS_MISREAD_RE.match("100")))
+
+        # 1) 3 collinear evenly spaced solid pink circles with dark outline + white halo
+        pink_dots = np.full((68, 112, 3), (120, 125, 130), dtype=np.uint8)
+        for cx in (31, 57, 83):
+            cv2.circle(pink_dots, (cx, 33), 11, (250, 250, 250), -1)
+            cv2.circle(pink_dots, (cx, 33), 9, (15, 15, 15), -1)
+            cv2.circle(pink_dots, (cx, 33), 7, (140, 80, 235), -1)
+        self.assertTrue(_is_three_dot_ellipsis_crop(pink_dots))
+
+        # 2) 3 collinear evenly spaced solid white circles with dark outline on gray bg
+        white_dots = np.full((68, 112, 3), (110, 115, 120), dtype=np.uint8)
+        for cx in (31, 57, 83):
+            cv2.circle(white_dots, (cx, 33), 9, (15, 15, 15), -1)
+            cv2.circle(white_dots, (cx, 33), 7, (245, 245, 245), -1)
+        self.assertTrue(_is_three_dot_ellipsis_crop(white_dots))
+
+        # 3) Hollow digits '88', '888', '000' MUST return False
+        for txt, scale, x0 in (("88", 1.5, 20), ("888", 1.25, 12), ("000", 1.25, 12)):
+            img = np.full((68, 112, 3), (120, 125, 130), dtype=np.uint8)
+            cv2.putText(img, txt, (x0, 50), cv2.FONT_HERSHEY_SIMPLEX, scale, (15, 15, 15), 8)
+            cv2.putText(img, txt, (x0, 50), cv2.FONT_HERSHEY_SIMPLEX, scale, (245, 245, 245), 3)
+            self.assertFalse(_is_three_dot_ellipsis_crop(img), f"Digit {txt!r} misclassified as ellipsis!")
+
+    def test_fading_card_continuity_and_fade_tail_ghost_absorption(self):
+        from autosub.core.color import ColorResult
+        from autosub.timing.det_track import (
+            _ActiveTrack,
+            _same_track_match,
+            absorb_fade_tail_ghosts,
+        )
+
+        cfg = load_profile("parako", orientation="vertical")
+        norm_box = (0.34, 0.38, 0.65, 0.45)
+        card_img = np.full((64, 192, 3), (242, 242, 242), dtype=np.uint8)
+        cv2.putText(card_img, "KAGECHI", (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (56, 14, 226), 4)
+        faded_img = np.clip(card_img.astype(np.float32) * 0.65 + 40.0 * 0.35, 0, 255).astype(np.uint8)
+        diff_img = np.full((64, 192, 3), (242, 242, 242), dtype=np.uint8)
+        cv2.putText(diff_img, "OTHER", (28, 46), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (56, 14, 226), 4)
+
+        g_orig = cv2.resize(cv2.cvtColor(card_img, cv2.COLOR_BGR2GRAY), (48, 16))
+        g_fade = cv2.resize(cv2.cvtColor(faded_img, cv2.COLOR_BGR2GRAY), (48, 16))
+        g_diff = cv2.resize(cv2.cvtColor(diff_img, cv2.COLOR_BGR2GRAY), (48, 16))
+        h_orig = ((cv2.cvtColor(card_img, cv2.COLOR_BGR2GRAY) > 200).astype(np.uint8) * 255)
+        h_orig = cv2.resize(h_orig, (48, 16))
+        h_fade = np.zeros((16, 48), dtype=np.uint8)
+
+        col_orig = ColorResult("#E20E38", (226, 14, 56), "core_fill", "card_red", 0.0, 348.0, 0.96)
+        col_fade = ColorResult("#D5344A", (213, 52, 74), "core_fill", "card_red", 0.0, 352.0, 0.85)
+        at = _ActiveTrack(
+            track_id="t_7", kind="card", start_ms=6542, last_ms=8125,
+            start_fidx=157, last_fidx=195, last_norm_box=norm_box,
+            last_thumb=g_orig, last_halo=h_orig, color=col_orig, obs_count=10,
+        )
+        # Same card fading out & flipping kind card -> dialogue MUST continue the card track
+        self.assertTrue(_same_track_match(at, norm_box, "dialogue", g_fade, h_fade, col_fade, cfg))
+        # Different text flipping kind card -> dialogue MUST NOT match
+        self.assertFalse(_same_track_match(at, norm_box, "dialogue", g_diff, h_fade, col_fade, cfg))
+
+        # Fade-tail absorption: duplicate dialogue + garbled card tail absorbed into crisp card host
+        t_card = Track("t_0007", "card", 6542, 8333, (0.344, 0.380, 0.643, 0.445), jp_text="カゲチヨ", ocr_conf=0.98, color_hex="#E20E38", obs_count=12)
+        t_dup = Track("t_0011", "dialogue", 8167, 8542, (0.346, 0.382, 0.645, 0.448), jp_text="カゲチヨ", ocr_conf=0.97, color_hex="#D5344A", obs_count=3)
+        t_ghost = Track("t_0013", "card", 8375, 8750, (0.350, 0.384, 0.647, 0.450), jp_text="力ゲチ习", ocr_conf=0.84, color_hex="#CC7566", obs_count=3)
+        res = absorb_fade_tail_ghosts([t_card, t_dup, t_ghost])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].kind, "card")
+        self.assertEqual(res[0].jp_text, "カゲチヨ")
+        self.assertEqual(res[0].start_ms, 6542)
+        self.assertEqual(res[0].end_ms, 8750)
+        self.assertEqual(res[0].obs_count, 18)
+
+        # Two genuine long high-conf cards at the same bbox MUST both be kept
+        c1 = Track("t_0001", "card", 1000, 3000, norm_box, jp_text="第1問", ocr_conf=0.98, obs_count=12)
+        c2 = Track("t_0002", "card", 3100, 5000, norm_box, jp_text="第2問", ocr_conf=0.98, obs_count=12)
+        res2 = absorb_fade_tail_ghosts([c1, c2])
+        self.assertEqual(len(res2), 2)
 
 
 if __name__ == "__main__":
