@@ -443,13 +443,25 @@ def _same_track_match(
     if spatial_ok and h_iou >= 0.78 and w_ratio >= 0.85:
         a_flat = float((active.last_halo > 64).astype(np.float32).std()) < 1e-4
         b_flat = float((thumb_halo > 64).astype(np.float32).std()) < 1e-4
-        if a_flat or b_flat:
-            return True
-        ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
-        if ncc_sim >= 0.50:
-            return True
-        # Card/white-halo text clearly changed despite high white-area IoU -> force split!
-        return False
+        if not (a_flat or b_flat):
+            ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
+            if ncc_sim >= 0.50:
+                return True
+            # Card/white-halo text clearly changed despite high white-area IoU -> force split!
+            return False
+        # Flat zero-halo thumbs (no white outline) must pass stricter grayscale similarity
+        # checks so same-row swaps on dark/colored outlines never bleed together.
+        g_diff = float(np.mean(cv2.absdiff(active.last_thumb, thumb_gray)))
+        if g_diff > cfg.timing.pixel_split_diff * 0.55:
+            return False
+        af = active.last_thumb.astype(np.float32)
+        bf = thumb_gray.astype(np.float32)
+        if float(af.std()) > 1e-3 and float(bf.std()) > 1e-3:
+            g_pad = cv2.copyMakeBorder(bf, 4, 4, 4, 4, cv2.BORDER_REPLICATE)
+            g_ncc = float(np.max(cv2.matchTemplate(g_pad, af, cv2.TM_CCOEFF_NORMED)))
+            if np.isfinite(g_ncc) and g_ncc < 0.65:
+                return False
+        return True
 
     # Anti-shake match (Experiment 1: POS 0.674..0.891 vs NEG 28/28 max=0.618 -> thresh=0.64)
     if shake_geom_ok:
@@ -487,7 +499,15 @@ def _frame_crop_is_same(raw_win: RawFrameWindow, fidx: int, ref_crop: np.ndarray
     cand = raw_win.crop_norm(fidx, norm_box)
     if cand is None or cand.shape != ref_crop.shape:
         return False
-    # High-contrast edge/L1 check against exact detected frame crop
+    # Structural edge IoU rejects hard-cut swaps on non-white-halo subtitles even when
+    # bright backgrounds or low contrast fool bright-pixel IoU / mean L1 difference.
+    ref_e = cv2.Canny(ref_crop, 80, 180) > 0
+    cand_e = cv2.Canny(cand, 80, 180) > 0
+    edge_union = int((ref_e | cand_e).sum())
+    if edge_union >= 40:
+        edge_iou = int((ref_e & cand_e).sum()) / float(edge_union)
+        if edge_iou < 0.35:
+            return False
     # Use bright-pixel (white halo) IoU + soft L1 so background motion doesn't confuse start/end!
     ref_b = (ref_crop > 195).astype(np.uint8)
     cand_b = (cand > 195).astype(np.uint8)
@@ -1168,6 +1188,13 @@ def run_det_track(
                             )
                             chalo = _crop_thumb_halo(frame, bx)
                             if _halo_sim_score(at.last_halo, chalo) < 0.86:
+                                all_ok = False
+                                break
+                            # Guard against flat/no-white-halo subtitles where halo IoU stays 1.0 across swaps.
+                            cgray = _crop_thumb_gray(frame, bx)
+                            gdiff = float(np.mean(cv2.absdiff(at.last_thumb, cgray)))
+                            halo_sparse = int((at.last_halo > 64).sum()) < 10 and int((chalo > 64).sum()) < 10
+                            if (halo_sparse and gdiff >= 4.5) or gdiff > 10.0:
                                 all_ok = False
                                 break
                             if cfg.color_policy != "monochrome" and at.color.mode != "uncolored":

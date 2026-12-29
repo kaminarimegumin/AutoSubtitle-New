@@ -2855,5 +2855,78 @@ class TestWhisperAudioVerify(unittest.TestCase):
             srv.server_close()
 
 
+class TestLayoutAndHardCutFixes(unittest.TestCase):
+    def test_horizontal_upper_stacked_notes_do_not_overlap_jp_or_each_other(self):
+        cfg = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        meta = VideoMeta("sample.mp4", 1920, 1080, 24.0, 12000, 500000)
+        pw, ph = cfg.reference_resolution
+        t1 = Track(
+            "t_0211", "note", 400460, 487500, (0.237, 0.235, 0.463, 0.286),
+            jp_text="全員に1億円あげたら", cn_text="如果给大家1亿日元的话",
+        )
+        t2 = Track(
+            "t_0212", "note", 400460, 487500, (0.179, 0.311, 0.518, 0.358),
+            jp_text="みんなは何にお金を使いますか？", cn_text="大家都会用来买什么呢？",
+        )
+        t_dlg = Track(
+            "t_0234", "dialogue", 445750, 448580, (0.179, 0.887, 0.819, 0.991),
+            jp_text="大きな防音スタジオがついた家とか", cn_text="想要带超大隔音工作室的房子",
+        )
+        layout_tracks([t1, t2, t_dlg], meta, cfg)
+        note_h = int(round(cfg.style_note.font_size * 1.05))
+        def _vband(tr):
+            if tr.alignment in (7, 8, 9):
+                return (tr.pos_y, tr.pos_y + note_h)
+            return (tr.pos_y - note_h, tr.pos_y)
+        b1, b2 = _vband(t1), _vband(t2)
+        jp1 = (int(t1.bbox[1] * ph), int(t1.bbox[3] * ph))
+        jp2 = (int(t2.bbox[1] * ph), int(t2.bbox[3] * ph))
+        # Neither CN note may overlap either burned-in JP bbox, nor each other.
+        for bi, b in enumerate((b1, b2), 1):
+            for ji, j in enumerate((jp1, jp2), 1):
+                self.assertLessEqual(
+                    min(b[1], j[1]) - max(b[0], j[0]), 2,
+                    f"CN note {bi} band {b} overlapped JP {ji} band {j}",
+                )
+        self.assertLessEqual(min(b1[1], b2[1]) - max(b1[0], b2[0]), 2, f"CN notes overlapped: {b1} vs {b2}")
+
+    def test_no_white_halo_hard_cut_splits_and_refines_end_precisely(self):
+        from autosub.timing.det_track import _ActiveTrack, _frame_crop_is_same, _same_track_match
+        from autosub.core.video_io import RawFrameWindow
+        from autosub.core.color import ColorResult
+
+        cfg = load_profile("hunxue_wanshiwu", orientation="vertical")
+        h, w = 240, 360
+        # Two completely different red-text-black-outline subtitles WITHOUT any white halo
+        f_a = np.full((h, w, 3), (120, 120, 130), dtype=np.uint8)
+        cv2.putText(f_a, "BAD!", (40, 140), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (10, 10, 10), 12)
+        cv2.putText(f_a, "BAD!", (40, 140), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (30, 10, 225), 5)
+
+        f_b = np.full((h, w, 3), (120, 120, 130), dtype=np.uint8)
+        cv2.putText(f_b, "NEVERMIND", (10, 140), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (10, 10, 10), 10)
+        cv2.putText(f_b, "NEVERMIND", (10, 140), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (30, 10, 225), 4)
+
+        win = RawFrameWindow(capacity=10)
+        win.put_bgr(0, f_a)
+        win.put_bgr(1, f_a)
+        win.put_bgr(2, f_b)
+        norm_box = (0.02, 0.25, 0.98, 0.75)
+        ref_a = win.crop_norm(1, norm_box)
+        self.assertTrue(_frame_crop_is_same(win, 0, ref_a, norm_box))
+        self.assertFalse(_frame_crop_is_same(win, 2, ref_a, norm_box))
+
+        # Flat zero halo thumbs (no white outline) MUST NOT blindly match different lines!
+        zero_halo = np.zeros((16, 48), dtype=np.uint8)
+        gray_a = cv2.resize(cv2.cvtColor(f_a[60:180, 7:353], cv2.COLOR_BGR2GRAY), (48, 16))
+        gray_b = cv2.resize(cv2.cvtColor(f_b[60:180, 7:353], cv2.COLOR_BGR2GRAY), (48, 16))
+        col = ColorResult("#E10A1E", (225, 10, 30), "core_fill", "千夜#正文#1", 0.0, 355.0, 0.95)
+        at = _ActiveTrack(
+            track_id="t_1", kind="dialogue", start_ms=0, last_ms=200,
+            start_fidx=0, last_fidx=6, last_norm_box=norm_box,
+            last_thumb=gray_a, last_halo=zero_halo, color=col,
+        )
+        self.assertFalse(_same_track_match(at, norm_box, "dialogue", gray_b, zero_halo, col, cfg))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -103,6 +103,7 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
     # Group concurrent dialogue tracks for vertical grouped CN-above-JP stacking
     dlg_tracks = [t for t in tracks if t.kind == "dialogue"]
     card_tracks = [t for t in tracks if t.kind == "card"]
+    note_tracks = [t for t in tracks if t.kind == "note"]
 
     for tr in tracks:
         x1, y1, x2, y2 = tr.bbox
@@ -187,6 +188,73 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             tr.alignment = 2
             tr.pos_x = ax
             tr.pos_y = max(line_step, int(round(y1 * ph)) - gap_px)
+
+    # Horizontal notes: keep translated upper stacked note groups cleanly below the group's
+    # burned-in JP bboxes so CN translations never run across original Japanese text.
+    if (not cfg.is_vertical) and note_tracks:
+        note_step = int(round(cfg.style_note.font_size * 1.05))
+        safe_h_bottom = int(round(0.86 * ph))
+        translated_notes = [
+            t for t in note_tracks
+            if (t.cn_text or "").strip() and (t.cn_text or "").strip() != (t.jp_text or "").strip()
+        ]
+        visited_n: set[str] = set()
+        for t in translated_notes:
+            if t.id in visited_n:
+                continue
+            group = [t]
+            visited_n.add(t.id)
+            queue = [t]
+            while queue:
+                cur = queue.pop()
+                cxc = 0.5 * (cur.bbox[0] + cur.bbox[2])
+                for o in translated_notes:
+                    if o.id in visited_n:
+                        continue
+                    ov_ms = min(cur.end_ms, o.end_ms) - max(cur.start_ms, o.start_ms)
+                    min_dur = max(1, min(cur.end_ms - cur.start_ms, o.end_ms - o.start_ms))
+                    if ov_ms < max(120, int(0.40 * min_dur)):
+                        continue
+                    oxc = 0.5 * (o.bbox[0] + o.bbox[2])
+                    vgap = max(cur.bbox[1] - o.bbox[3], o.bbox[1] - cur.bbox[3])
+                    if abs(cxc - oxc) <= 0.14 and vgap <= 0.08:
+                        visited_n.add(o.id)
+                        group.append(o)
+                        queue.append(o)
+            group.sort(key=lambda o: (o.bbox[1], o.bbox[0]))
+            grp_x1 = min(o.bbox[0] for o in group)
+            grp_x2 = max(o.bbox[2] for o in group)
+            grp_y1 = min(o.bbox[1] for o in group)
+            grp_y2 = max(o.bbox[3] for o in group)
+            grp_cx = int(round(0.5 * (grp_x1 + grp_x2) * pw))
+            grp_cx = max(int(round(0.20 * pw)), min(int(round(0.80 * pw)), grp_cx))
+            total_h = sum(_rendered_line_count(o) * note_step for o in group)
+            if len(group) >= 2 and grp_y2 <= 0.62:
+                below_y = int(round(grp_y2 * ph)) + 10
+                if below_y + total_h <= safe_h_bottom:
+                    cursor = below_y
+                    for o in group:
+                        o.placement = "below_jp"
+                        o.alignment = 8
+                        o.pos_x = grp_cx
+                        o.pos_y = cursor
+                        cursor += _rendered_line_count(o) * note_step
+                else:
+                    cursor = max(total_h + 16, int(round(grp_y1 * ph)) - 10)
+                    for o in reversed(group):
+                        o.placement = "above_jp"
+                        o.alignment = 2
+                        o.pos_x = grp_cx
+                        o.pos_y = cursor
+                        cursor -= _rendered_line_count(o) * note_step
+            elif len(group) == 1 and grp_x1 < 0.35 and (0.5 * (grp_x1 + grp_x2)) < 0.42:
+                o = group[0]
+                below_y = int(round(grp_y2 * ph)) + 8
+                if below_y + total_h <= safe_h_bottom:
+                    o.placement = "below_jp"
+                    o.alignment = 8
+                    o.pos_x = grp_cx
+                    o.pos_y = below_y
 
     # Stabilize vertical Y anchors per original JP row (zero bounce on same row!)
     if cfg.is_vertical and dlg_tracks:
