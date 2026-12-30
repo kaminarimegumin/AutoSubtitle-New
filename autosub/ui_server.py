@@ -47,7 +47,7 @@ from autosub.timing.det_track import run_det_track
 from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
 from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
 from autosub.translate.api_translator import translate_tracks
-from autosub.translate.prompt_pack import export_web_prompt_pack
+from autosub.translate.prompt_pack import _translatable_tracks, export_web_prompt_pack
 
 _UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
@@ -634,6 +634,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
 
         burn_ass = jp_final
         burn_out = out_dir / f"{stem}_ocr_preview.mp4"
+        translation_gate: dict[str, Any] | None = None
         if tr_mode == "web_prompt":
             prompt_txt = out_dir / f"{stem}_prompt_pack.txt"
             export_web_prompt_pack(tracks, cfg, out_path=prompt_txt)
@@ -665,28 +666,55 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
                 time.sleep(2.0)
                 translate_tracks(missing, cfg, provider="gemini_free", env_path=env_path, api_key=effective_key)
             layout_tracks(tracks, meta, cfg)
-            cn_master = out_dir / f"{stem}.cn.master.ass"
-            cn_final = out_dir / f"{stem}.cn.final.ass"
+            translatable_ids = {t.id for t in _translatable_tracks(tracks)}
+            still_missing = [t for t in active if t.id in translatable_ids and not t.cn_text.strip()]
+            is_draft = len(still_missing) > 0
+            if is_draft:
+                cn_master = out_dir / f"{stem}.cn.draft.master.ass"
+                cn_final = out_dir / f"{stem}.cn.draft.ass"
+                burn_out = out_dir / f"{stem}_cn_draft_preview.mp4"
+            else:
+                cn_master = out_dir / f"{stem}.cn.master.ass"
+                cn_final = out_dir / f"{stem}.cn.final.ass"
+                burn_out = out_dir / f"{stem}_cn_preview.mp4"
             tr_txt = out_dir / f"{stem}_translated.txt"
             write_master_ass(tracks, meta, cfg, cn_master)
             embed_multiborder(cn_master, cfg, cn_final)
+            tr_header = (
+                f"# [DRAFT] 缺译 {len(still_missing)} 条：{', '.join(t.id for t in still_missing[:20])}\n"
+                if is_draft
+                else ""
+            )
             tr_txt.write_text(
-                "\n".join(
+                tr_header
+                + "\n".join(
                     f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text}  =>  {t.cn_text}"
                     for t in active
                 ) + "\n",
                 encoding="utf-8",
             )
             matched = sum(1 for t in active if t.cn_text.strip())
+            translation_gate = {
+                "status": "draft" if is_draft else "complete",
+                "missing_count": len(still_missing),
+                "missing_ids": [t.id for t in still_missing],
+            }
             outputs.extend([str(cn_final), str(tr_txt)])
             burn_ass = cn_final
-            burn_out = out_dir / f"{stem}_cn_preview.mp4"
-            _update_job(
-                job_id,
-                progress=0.86,
-                stage=f"翻译完成（{matched}/{len(active)}）",
-                log=f"[翻译] 免费 Gemini 完成：{matched}/{len(active)} ({tr_tel['elapsed_sec']}s)",
-            )
+            if is_draft:
+                _update_job(
+                    job_id,
+                    progress=0.86,
+                    stage=f"翻译草稿（缺译 {len(still_missing)} 条）",
+                    log=f"[翻译警告] 草稿模式：仍有 {len(still_missing)} 条缺译，已输出 {cn_final.name}（未覆盖 .cn.final.ass）",
+                )
+            else:
+                _update_job(
+                    job_id,
+                    progress=0.86,
+                    stage=f"翻译完成（{matched}/{len(active)}）",
+                    log=f"[翻译] 免费 Gemini 完成：{matched}/{len(active)} ({tr_tel['elapsed_sec']}s)",
+                )
 
         tracks_json = out_dir / f"{stem}.tracks.json"
         compact_av = (
@@ -715,6 +743,8 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             _update_job(job_id, log=f"[完成] 已生成预览：{burn_out.name}")
 
         summary: dict[str, Any] = {"tracks": len(active), "speed_x": tel["speed_x"], "elapsed_sec": round(dt, 2)}
+        if translation_gate is not None:
+            summary["translation_gate"] = translation_gate
         if audio_rep_dict is not None:
             summary["audio_verify"] = audio_rep_dict
         if op_match is not None:

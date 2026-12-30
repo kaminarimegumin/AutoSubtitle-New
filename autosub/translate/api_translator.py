@@ -271,8 +271,8 @@ def _collect_recurring_terms(tracks: list[Track], existing_glossary: dict[str, s
 
 
 def _detect_batch_shift(batch: list[Track], mapping: dict[str, tuple[str, str]]) -> bool:
-    """Detect off-by-one forward line shift inside a translated batch."""
-    if len(batch) < 6 or not mapping:
+    """Detect off-by-one forward line shift inside a translated batch (including short 3-5 line batches)."""
+    if len(batch) < 3 or not mapping:
         return False
     missing_tail = sum(1 for t in batch[-3:] if t.id not in mapping)
     missing_tot = sum(1 for t in batch if t.id not in mapping)
@@ -291,7 +291,7 @@ def _detect_batch_shift(batch: list[Track], mapping: dict[str, tuple[str, str]])
             bleed_pairs += 1
     if 1 <= missing_tot <= 3 and missing_tail >= 1 and bleed_pairs >= 1:
         return True
-    return bleed_pairs >= 2
+    return len(batch) >= 6 and bleed_pairs >= 2
 
 
 def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]]) -> list[Track]:
@@ -613,13 +613,24 @@ def translate_tracks(
     for t in tracks:
         if t.id in all_mapping:
             raw_cn, note = all_mapping[t.id]
-            t.cn_text = _polish_cn_text(raw_cn, t.kind)
+            polished = _polish_cn_text(raw_cn, t.kind)
+            if not polished:
+                continue
+            t.cn_text = polished
             if note:
                 t.note = note
             t.translation_source = all_sources.get(t.id, provider)
             matched += 1
 
-    missing_ids = [t.id for t in translatable if t.id not in all_mapping]
+    missing_ids = [t.id for t in translatable if not t.cn_text.strip()]
+    final_map = {t.id: (t.cn_text, t.note) for t in translatable if t.cn_text.strip()}
+    remaining_defects = [t.id for t in _find_quality_defects(translatable, final_map)]
+    quality_gate = {
+        "passed": (len(missing_ids) == 0 and len(remaining_defects) == 0),
+        "status": ("complete" if len(missing_ids) == 0 else "draft"),
+        "missing_count": len(missing_ids),
+        "defect_ids": remaining_defects,
+    }
     models_tried = list(dict.fromkeys(a["model"] for a in attempts if a.get("model") != "models.list"))
     telemetry = {
         "provider": provider,
@@ -630,6 +641,7 @@ def translate_tracks(
         "matched": matched,
         "total_translatable": len(translatable),
         "missing_ids": missing_ids,
+        "quality_gate": quality_gate,
         "elapsed_sec": round(time.perf_counter() - t_start, 2),
         "attempts": attempts,
     }

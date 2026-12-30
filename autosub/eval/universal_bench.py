@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from autosub.config.auto_profile import auto_generate_profile
 from autosub.config.profiles import load_profile
+from autosub.core.color import contrast_ratio, ensure_readable_outline, hex_to_rgb, relative_luminance
 from autosub.core.layout import layout_tracks
 from autosub.core.profiler import ResourceMonitor
 from autosub.core.video_io import probe_video
@@ -36,6 +37,10 @@ class VideoBenchResult:
     speaker_hexes: list[str]
     low_conf_count: int
     auto_profile_sec: float
+    color_mode_counts: dict[str, int] = field(default_factory=dict)
+    low_contrast_count: int = 0
+    render_collision_count: int = 0
+    colored_note_count: int = 0
 
 
 def benchmark_video_corpus(
@@ -106,6 +111,34 @@ def benchmark_video_corpus(
             (t.speaker_style, t.color_hex) for t in tracks if t.kind in ("dialogue", "card")
         )
         low_conf = sum(1 for t in tracks if t.kind == "dialogue" and t.ocr_conf < 0.80)
+        mode_cnt = dict(Counter(t.color_mode for t in tracks if t.kind in ("dialogue", "card", "note")))
+        colored_notes = sum(
+            1 for t in tracks
+            if t.kind == "note" and t.color_mode != "uncolored" and t.color_hex.upper() != "#FFFFFF"
+        )
+        low_contrast = 0
+        for t in tracks:
+            if t.kind not in ("dialogue", "card") or t.color_mode in ("white_core_ring", "black_core_ring"):
+                continue
+            out_h = ensure_readable_outline(t.color_hex, t.outline_hex or cfg.style_main.inner_color)
+            fl = relative_luminance(hex_to_rgb(t.color_hex))
+            ol = relative_luminance(hex_to_rgb(out_h))
+            cr = contrast_ratio(hex_to_rgb(t.color_hex), hex_to_rgb(out_h))
+            if ((fl < 0.08 and ol < 0.08) or (fl > 0.78 and ol > 0.78)) and cr < 2.2:
+                low_contrast += 1
+        render_cols = 0
+        pos_tracks = [t for t in tracks if t.kind != "decor" and t.pos_x is not None and t.pos_y is not None]
+        pw, _ph = cfg.reference_resolution
+        x_lim = int(round(0.42 * pw))
+        y_lim = max(24, int(round(cfg.style_main.font_size * 0.72)))
+        for idx_a in range(len(pos_tracks)):
+            ta = pos_tracks[idx_a]
+            for idx_b in range(idx_a + 1, len(pos_tracks)):
+                tb = pos_tracks[idx_b]
+                if min(ta.end_ms, tb.end_ms) - max(ta.start_ms, tb.start_ms) < 120:
+                    continue
+                if abs(int(ta.pos_x) - int(tb.pos_x)) < x_lim and abs(int(ta.pos_y) - int(tb.pos_y)) < y_lim:
+                    render_cols += 1
         results.append(
             VideoBenchResult(
                 video_name=vp.name,
@@ -124,6 +157,10 @@ def benchmark_video_corpus(
                 speaker_hexes=[hx for (_, hx), _ in sp_cnt.most_common()],
                 low_conf_count=low_conf,
                 auto_profile_sec=round(auto_sec, 2),
+                color_mode_counts=mode_cnt,
+                low_contrast_count=low_contrast,
+                render_collision_count=render_cols,
+                colored_note_count=colored_notes,
             )
         )
 

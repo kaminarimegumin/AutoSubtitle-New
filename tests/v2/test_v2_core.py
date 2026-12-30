@@ -3934,6 +3934,51 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
         missed_texts = [m["text"] for m in stats["missed_segments"]]
         self.assertEqual(missed_texts, ["ちゃんと説明してよ", "无人岛に持ってくなら", "チャンネル登録してね"])
 
+    def test_short_batch_shift_and_empty_after_polish_delivery_gate(self):
+        import httpx
+        from autosub.translate.api_translator import _detect_batch_shift, translate_tracks
+        short_batch = [
+            Track("t_1", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="すごい"),
+            Track("t_2", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="強力絆獲得"),
+            Track("t_3", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="最高だ"),
+        ]
+        self.assertTrue(_detect_batch_shift(short_batch, {"t_1": ("获得強力絆", ""), "t_2": ("最高啊", "")}))
+        self.assertFalse(_detect_batch_shift(short_batch, {"t_1": ("好厉害", ""), "t_2": ("获得強力絆", ""), "t_3": ("最高啊", "")}))
+
+        # Meta-note-only reply that polishes to "" MUST stay in missing_ids and trigger draft gate
+        cfg = load_profile("universal")
+        tracks = [
+            Track("t_0001", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="そういうことだよ"),
+            Track("t_0002", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="行こう"),
+        ]
+        def handler(req: httpx.Request) -> httpx.Response:
+            reply = '```json\n[{"id":"t_0001","cn":"（注：此条对应原片逻辑，修正asr误读）","note":""},{"id":"t_0002","cn":"走吧","note":""}]\n```'
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]})
+        cli = httpx.Client(transport=httpx.MockTransport(handler))
+        _, tel = translate_tracks(tracks, cfg, provider="gemini_free", api_key="TEST_KEY_8LVA", discover_models=False, http_client=cli)
+        self.assertEqual(tracks[0].cn_text, "")
+        self.assertEqual(tel["matched"], 1)
+        self.assertEqual(tel["missing_ids"], ["t_0001"])
+        self.assertEqual(tel["quality_gate"]["status"], "draft")
+        self.assertFalse(tel["quality_gate"]["passed"])
+
+    def test_universal_bench_result_includes_p0_quality_fields(self):
+        from dataclasses import asdict
+        from autosub.eval.universal_bench import VideoBenchResult
+        r = VideoBenchResult(
+            video_name="demo.mp4", genre="manga_horizontal", profile_used="hunxue_wanshiwu",
+            duration_sec=60.0, total_sec=20.0, speed_x=3.0, peak_ram_mb=512.0, peak_vram_mb=1024.0,
+            dialogue_count=10, title_count=1, card_count=0, note_count=2, speaker_clusters=3,
+            speaker_hexes=["#0918B7"], low_conf_count=0, auto_profile_sec=0.0,
+            color_mode_counts={"light_outline": 10}, low_contrast_count=0,
+            render_collision_count=0, colored_note_count=1,
+        )
+        d = asdict(r)
+        self.assertEqual(d["color_mode_counts"], {"light_outline": 10})
+        self.assertEqual(d["low_contrast_count"], 0)
+        self.assertEqual(d["render_collision_count"], 0)
+        self.assertEqual(d["colored_note_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

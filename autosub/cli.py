@@ -38,7 +38,7 @@ from autosub.timing.ocr_runtime import (
     probe_gpu_acceleration,
 )
 from autosub.translate.api_translator import translate_tracks
-from autosub.translate.prompt_pack import export_web_prompt_pack
+from autosub.translate.prompt_pack import _translatable_tracks, export_web_prompt_pack
 
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 
@@ -298,22 +298,42 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     required_key_suffix=args.key_suffix or None,
                 )
             layout_tracks(tracks, meta, cfg)
-            cn_master = out_dir / f"{stem}.cn.master.ass"
-            cn_final = out_dir / f"{stem}.cn.final.ass"
+            translatable_ids = {t.id for t in _translatable_tracks(tracks)}
+            still_missing = [t for t in active if t.id in translatable_ids and not t.cn_text.strip()]
+            is_draft = len(still_missing) > 0
+            if is_draft:
+                cn_master = out_dir / f"{stem}.cn.draft.master.ass"
+                cn_final = out_dir / f"{stem}.cn.draft.ass"
+                burn_out = out_dir / f"{stem}_cn_draft_preview.mp4"
+            else:
+                cn_master = out_dir / f"{stem}.cn.master.ass"
+                cn_final = out_dir / f"{stem}.cn.final.ass"
+                burn_out = out_dir / f"{stem}_cn_preview.mp4"
             tr_txt = out_dir / f"{stem}_translated.txt"
             write_master_ass(tracks, meta, cfg, cn_master)
             embed_multiborder(cn_master, cfg, cn_final)
+            tr_header = (
+                f"# [DRAFT] 缺译 {len(still_missing)} 条：{', '.join(t.id for t in still_missing[:20])}\n"
+                if is_draft
+                else ""
+            )
             tr_txt.write_text(
-                "\n".join(
+                tr_header
+                + "\n".join(
                     f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text}  =>  {t.cn_text}"
                     for t in active
                 ) + "\n",
                 encoding="utf-8",
             )
             matched = sum(1 for t in active if t.cn_text.strip())
-            print(f"  [翻译] 免费 Gemini 完成：{matched}/{len(active)} ({tr_tel['elapsed_sec']}s)", flush=True)
+            if is_draft:
+                print(
+                    f"  [翻译警告] 草稿模式：仍有 {len(still_missing)} 条缺译，已输出 {cn_final.name}（未覆盖 .cn.final.ass）",
+                    flush=True,
+                )
+            else:
+                print(f"  [翻译] 免费 Gemini 完成：{matched}/{len(active)} ({tr_tel['elapsed_sec']}s)", flush=True)
             burn_ass = cn_final
-            burn_out = out_dir / f"{stem}_cn_preview.mp4"
 
         tracks_json = out_dir / f"{stem}.tracks.json"
         export_tracks_json(tracks, meta, cfg, tracks_json, audio_verify=audio_rep_dict)
