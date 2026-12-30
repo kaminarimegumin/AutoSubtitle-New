@@ -3701,6 +3701,38 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
         self.assertEqual(fc.translation.glossary.get("レーちゃん"), "恋酱")
         self.assertIn("严禁把毁灭Flag反译成「前辈」", fc.translation.style_instructions)
 
+    def test_assign_direct_sample_colors_promotes_dark_wcr_cluster(self):
+        from autosub.core.color import assign_direct_sample_colors
+        t1 = Track("t_1", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="a", color_hex="#0918B7", color_mode="white_core_ring")
+        t2 = Track("t_2", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="b", color_hex="#0A19B8", color_mode="core_fill")
+        t3 = Track("t_3", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="c", color_hex="#0817B6", color_mode="core_fill")
+        # Bright cluster with one stray white_core_ring vote must NOT promote siblings
+        b1 = Track("t_4", "dialogue", 3000, 4000, (0, 0.7, 1, 0.8), jp_text="d", color_hex="#F28BB5", color_mode="white_core_ring")
+        b2 = Track("t_5", "dialogue", 4000, 5000, (0, 0.7, 1, 0.8), jp_text="e", color_hex="#F38CB6", color_mode="core_fill")
+        assign_direct_sample_colors([t1, t2, t3, b1, b2])
+        self.assertEqual(t1.color_mode, "white_core_ring")
+        self.assertEqual(t2.color_mode, "white_core_ring")
+        self.assertEqual(t3.color_mode, "white_core_ring")
+        self.assertEqual(b2.color_mode, "core_fill")
+
+    def test_polish_cn_text_strips_llm_meta_note(self):
+        from autosub.translate.api_translator import _polish_cn_text
+        raw = "这就是原话的意思！（注：此条对应原片逻辑，修正asr误读）"
+        self.assertEqual(_polish_cn_text(raw, "dialogue"), "这就是原话的意思！")
+        self.assertEqual(_polish_cn_text("（译注: 修正原文逻辑）你好。", "dialogue"), "你好")
+
+    def test_find_quality_defects_flags_meta_note_and_jp_only_kanji(self):
+        from autosub.translate.api_translator import _find_quality_defects
+        t1 = Track("t_1", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="そういうことだよ")
+        t2 = Track("t_2", "note", 1000, 2000, (0, 0.1, 1, 0.2), jp_text="好評配信中！")
+        t3 = Track("t_3", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="行くぞ")
+        mp = {
+            "t_1": ("就是这样（注：此条对应原片逻辑，修正asr误读）", ""),
+            "t_2": ("好評配信中！", ""),
+            "t_3": ("走吧", ""),
+        }
+        self.assertEqual([t.id for t in _find_quality_defects([t1, t2, t3], mp)], ["t_1", "t_2"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

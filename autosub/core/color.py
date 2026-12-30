@@ -545,6 +545,8 @@ def assign_direct_sample_colors(
     for cl in clusters:
         med_rgb = cl["median"]
         hex_exact = rgb_to_hex(med_rgb)
+        med_luma = 0.2126 * med_rgb[0] + 0.7152 * med_rgb[1] + 0.0722 * med_rgb[2]
+        promote_wcr = (med_luma < 55.0) and any(t.color_mode == "white_core_ring" for t in cl["tracks"])
         style: str | None = None
         if pal:
             ch_deg, _, _ = _rgb_to_hsv_deg(med_rgb)
@@ -571,6 +573,8 @@ def assign_direct_sample_colors(
         for t in cl["tracks"]:
             t.speaker_style = style
             t.color_hex = hex_exact
+            if promote_wcr:
+                t.color_mode = "white_core_ring"
 
     for t in tracks:
         if t.kind in ("dialogue", "card") and t.color_mode == "uncolored":

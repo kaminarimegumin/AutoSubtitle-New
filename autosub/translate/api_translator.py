@@ -165,6 +165,8 @@ def resolve_free_gemini_chain(
 
 def _polish_cn_text(cn: str, kind: str) -> str:
     txt = (cn or "").strip().replace("\r\n", "\n").replace("\n", "\\N")
+    # Strip leaked LLM meta-commentary notes (e.g. "（注：此条对应原片逻辑，修正asr误读）")
+    txt = _META_NOTE_RE.sub("", txt)
     # Clean accidental literal " / " separators echoed from prompts
     if " / " in txt:
         txt = txt.replace(" / ", "\\N")
@@ -237,6 +239,10 @@ _HIRA_RE = re.compile(r"[\u3040-\u309f\u30c3]")
 _KATA_TERM_RE = re.compile(r"[\u30a1-\u30f6\u30fc]{3,}")
 _BRACKET_TITLE_RE = re.compile(r"『([^』]{2,18})』")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_META_NOTE_RE = re.compile(
+    r"[（(]\s*(?:注|备注|说明|修正|译注)\s*[:：][^）)]*(?:asr|ASR|原片|误读|逻辑|校对|原文)[^）)]*[）)]"
+)
+_JP_ONLY_KANJI_RE = re.compile(r"(?:好評配信|配信中|絶賛発売|事前登録)")
 
 
 def _norm_cmp(s: str) -> str:
@@ -304,15 +310,20 @@ def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]
         jp_n = _norm_cmp(t.jp_text)
         has_hira_jp = bool(_HIRA_RE.search(t.jp_text or ""))
         kata_n = sum(1 for ch in (t.jp_text or "") if "\u30a1" <= ch <= "\u30f6")
-        is_verbatim = bool(jp_n and cn_n == jp_n and (has_hira_jp or kata_n >= 2))
+        is_verbatim = bool(
+            jp_n
+            and cn_n == jp_n
+            and (has_hira_jp or kata_n >= 2 or bool(_JP_ONLY_KANJI_RE.search(cn_raw)))
+        )
         has_residual_hira = bool(_HIRA_RE.search(cn_raw))
+        has_meta_note = bool(_META_NOTE_RE.search(cn_raw))
         is_adj_dup = bool(
             prev_cn_n
             and cn_n == prev_cn_n
             and len(cn_n) >= 4
             and jp_n != prev_jp_n
         )
-        if (is_verbatim or has_residual_hira or is_adj_dup) and t.id not in seen_ids:
+        if (is_verbatim or has_residual_hira or has_meta_note or is_adj_dup) and t.id not in seen_ids:
             defects.append(t)
             seen_ids.add(t.id)
         prev_jp_n = jp_n
@@ -549,8 +560,16 @@ def translate_tracks(
                             continue
                         new_cn = dmp[dt.id][0] or ""
                         old_cn = all_mapping.get(dt.id, ("", ""))[0] or ""
-                        old_bad = bool(_HIRA_RE.search(old_cn) or _norm_cmp(old_cn) == _norm_cmp(dt.jp_text))
-                        new_bad = bool(_HIRA_RE.search(new_cn) or _norm_cmp(new_cn) == _norm_cmp(dt.jp_text))
+                        old_bad = bool(
+                            _HIRA_RE.search(old_cn)
+                            or _META_NOTE_RE.search(old_cn)
+                            or _norm_cmp(old_cn) == _norm_cmp(dt.jp_text)
+                        )
+                        new_bad = bool(
+                            _HIRA_RE.search(new_cn)
+                            or _META_NOTE_RE.search(new_cn)
+                            or _norm_cmp(new_cn) == _norm_cmp(dt.jp_text)
+                        )
                         if (not new_bad) or (old_bad and new_cn != old_cn):
                             all_mapping[dt.id] = dmp[dt.id]
                             all_sources[dt.id] = dsm[dt.id]
