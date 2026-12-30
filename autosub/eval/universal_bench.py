@@ -38,9 +38,34 @@ class VideoBenchResult:
     low_conf_count: int
     auto_profile_sec: float
     color_mode_counts: dict[str, int] = field(default_factory=dict)
+    raw_low_contrast_count: int = 0
     low_contrast_count: int = 0
     render_collision_count: int = 0
     colored_note_count: int = 0
+
+
+def compute_contrast_counts(tracks: list, default_outline_hex: str) -> tuple[int, int]:
+    """Return (raw_low_contrast_before_guard, low_contrast_after_guard)."""
+    raw_bad = 0
+    after_bad = 0
+    for t in tracks:
+        if t.kind not in ("dialogue", "card") or t.color_mode in ("white_core_ring", "black_core_ring"):
+            continue
+        raw_out = t.outline_hex or default_outline_hex
+        f_rgb = hex_to_rgb(t.color_hex)
+        fl = relative_luminance(f_rgb)
+        r_rgb = hex_to_rgb(raw_out)
+        rl = relative_luminance(r_rgb)
+        rcr = contrast_ratio(f_rgb, r_rgb)
+        if ((fl < 0.08 and rl < 0.08) or (fl > 0.78 and rl > 0.78)) and rcr < 2.2:
+            raw_bad += 1
+        safe_out = ensure_readable_outline(t.color_hex, raw_out)
+        s_rgb = hex_to_rgb(safe_out)
+        sl = relative_luminance(s_rgb)
+        scr = contrast_ratio(f_rgb, s_rgb)
+        if ((fl < 0.08 and sl < 0.08) or (fl > 0.78 and sl > 0.78)) and scr < 2.2:
+            after_bad += 1
+    return raw_bad, after_bad
 
 
 def benchmark_video_corpus(
@@ -114,18 +139,12 @@ def benchmark_video_corpus(
         mode_cnt = dict(Counter(t.color_mode for t in tracks if t.kind in ("dialogue", "card", "note")))
         colored_notes = sum(
             1 for t in tracks
-            if t.kind == "note" and t.color_mode != "uncolored" and t.color_hex.upper() != "#FFFFFF"
+            if t.kind == "note"
+            and t.color_mode != "uncolored"
+            and t.color_hex.upper() != "#FFFFFF"
+            and (t.asr_status == "match" or t.color_conf >= 0.45)
         )
-        low_contrast = 0
-        for t in tracks:
-            if t.kind not in ("dialogue", "card") or t.color_mode in ("white_core_ring", "black_core_ring"):
-                continue
-            out_h = ensure_readable_outline(t.color_hex, t.outline_hex or cfg.style_main.inner_color)
-            fl = relative_luminance(hex_to_rgb(t.color_hex))
-            ol = relative_luminance(hex_to_rgb(out_h))
-            cr = contrast_ratio(hex_to_rgb(t.color_hex), hex_to_rgb(out_h))
-            if ((fl < 0.08 and ol < 0.08) or (fl > 0.78 and ol > 0.78)) and cr < 2.2:
-                low_contrast += 1
+        raw_low_contrast, low_contrast = compute_contrast_counts(tracks, cfg.style_main.inner_color)
         render_cols = 0
         pos_tracks = [t for t in tracks if t.kind != "decor" and t.pos_x is not None and t.pos_y is not None]
         pw, _ph = cfg.reference_resolution
@@ -158,6 +177,7 @@ def benchmark_video_corpus(
                 low_conf_count=low_conf,
                 auto_profile_sec=round(auto_sec, 2),
                 color_mode_counts=mode_cnt,
+                raw_low_contrast_count=raw_low_contrast,
                 low_contrast_count=low_contrast,
                 render_collision_count=render_cols,
                 colored_note_count=colored_notes,

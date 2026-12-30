@@ -544,7 +544,10 @@ def align_asr_to_tracks(
         if cjk_len < 3:
             continue
         cov_ms = _union_overlap_ms(seg.start_ms, seg.end_ms, spoken_cover_intervals)
-        is_covered = (cov_ms >= 450) or (cov_ms / float(seg_dur) >= 0.40)
+        if seg_dur >= 2500:
+            is_covered = (cov_ms / float(seg_dur)) >= 0.40
+        else:
+            is_covered = (cov_ms >= 450) or (cov_ms / float(seg_dur) >= 0.40)
         if not is_covered:
             missed_segments.append({
                 "start_ms": int(seg.start_ms),

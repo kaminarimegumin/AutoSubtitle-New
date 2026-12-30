@@ -37,8 +37,8 @@ from autosub.timing.ocr_runtime import (
     apply_hardware_preset,
     probe_gpu_acceleration,
 )
-from autosub.translate.api_translator import translate_tracks
-from autosub.translate.prompt_pack import _translatable_tracks, export_web_prompt_pack
+from autosub.translate.api_translator import evaluate_translation_gate, translate_tracks
+from autosub.translate.prompt_pack import export_web_prompt_pack
 
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 
@@ -298,9 +298,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     required_key_suffix=args.key_suffix or None,
                 )
             layout_tracks(tracks, meta, cfg)
-            translatable_ids = {t.id for t in _translatable_tracks(tracks)}
-            still_missing = [t for t in active if t.id in translatable_ids and not t.cn_text.strip()]
-            is_draft = len(still_missing) > 0
+            gate = evaluate_translation_gate(tracks)
+            is_draft = not gate["passed"]
             if is_draft:
                 cn_master = out_dir / f"{stem}.cn.draft.master.ass"
                 cn_final = out_dir / f"{stem}.cn.draft.ass"
@@ -313,7 +312,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             write_master_ass(tracks, meta, cfg, cn_master)
             embed_multiborder(cn_master, cfg, cn_final)
             tr_header = (
-                f"# [DRAFT] 缺译 {len(still_missing)} 条：{', '.join(t.id for t in still_missing[:20])}\n"
+                f"# [DRAFT] 缺译 {gate['missing_count']} 条：{', '.join(gate['missing_ids'][:15])} | "
+                f"缺陷 {len(gate['defect_ids'])} 条：{', '.join(gate['defect_ids'][:15])}\n"
                 if is_draft
                 else ""
             )
@@ -328,7 +328,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             matched = sum(1 for t in active if t.cn_text.strip())
             if is_draft:
                 print(
-                    f"  [翻译警告] 草稿模式：仍有 {len(still_missing)} 条缺译，已输出 {cn_final.name}（未覆盖 .cn.final.ass）",
+                    f"  [翻译警告] 草稿模式：缺译 {gate['missing_count']} / 缺陷 {len(gate['defect_ids'])}，已输出 {cn_final.name}（未覆盖 .cn.final.ass）",
                     flush=True,
                 )
             else:

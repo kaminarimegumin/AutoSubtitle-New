@@ -3979,6 +3979,63 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
         self.assertEqual(d["render_collision_count"], 0)
         self.assertEqual(d["colored_note_count"], 1)
 
+    def test_gate_consistency_short_shift_split_and_raw_contrast_metrics(self):
+        import httpx
+        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks
+        from autosub.eval.universal_bench import compute_contrast_counts
+        from autosub.translate.api_translator import evaluate_translation_gate, translate_tracks
+
+        # 1. evaluate_translation_gate MUST return status="draft" when residual defect exists (zero missing!)
+        t_ok = Track("t_1", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="こんにちは", cn_text="你好")
+        t_verb = Track("t_2", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="いやあ余裕かなって", cn_text="いやあ余裕かなって")
+        g = evaluate_translation_gate([t_ok, t_verb])
+        self.assertFalse(g["passed"])
+        self.assertEqual(g["status"], "draft")
+        self.assertEqual(g["missing_count"], 0)
+        self.assertEqual(g["defect_ids"], ["t_2"])
+
+        # 2. Short 4-track shifted batch splits down to 1-line requests
+        cfg = load_profile("universal")
+        cfg.translation.batch_size = 4
+        tracks = [
+            Track("t_0001", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="すごい"),
+            Track("t_0002", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="強力絆獲得"),
+            Track("t_0003", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="最高だ"),
+            Track("t_0004", "dialogue", 3000, 4000, (0, 0.7, 1, 0.8), jp_text="行こう"),
+        ]
+        batch_sizes: list[int] = []
+        def handler(req: httpx.Request) -> httpx.Response:
+            import json as _json
+            body = _json.loads(req.content.decode("utf-8"))
+            txt = body["contents"][0]["parts"][0]["text"]
+            arr = _json.loads(txt.split("待翻译字幕 JSON：\n```json\n", 1)[1].split("\n```", 1)[0])
+            batch_sizes.append(len(arr))
+            if len(arr) == 4:
+                reply = '```json\n[{"id":"t_0001","cn":"获得強力絆","note":""},{"id":"t_0002","cn":"最高啊","note":""},{"id":"t_0003","cn":"走吧","note":""}]\n```'
+            else:
+                one_id = arr[0]["id"]
+                reply = f'```json\n[{{"id":"{one_id}","cn":"已修复","note":""}}]\n```'
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]})
+        cli = httpx.Client(transport=httpx.MockTransport(handler))
+        translate_tracks(tracks, cfg, provider="gemini_free", api_key="TEST_KEY_8LVA", discover_models=False, http_client=cli)
+        self.assertIn(1, batch_sizes)
+
+        # 3. compute_contrast_counts distinguishes raw bad outlines from guarded output
+        t_bad = Track("c_1", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), color_hex="#0918B7", outline_hex="#34240F")
+        raw_bad, after_bad = compute_contrast_counts([t_bad], "#34240F")
+        self.assertEqual(raw_bad, 1)
+        self.assertEqual(after_bad, 0)
+
+        # 4. Long 5s speech segment with only 500ms dialogue overlap MUST remain flagged as missed
+        d_short = Track("d_s", "dialogue", 0, 500, (0, 0.7, 1, 0.8), jp_text="うん")
+        _, st = align_asr_to_tracks(
+            [d_short],
+            [AsrWord(0, 500, "うん", 0.95)],
+            [AsrSegment(0, 5000, "とても長い説明セリフだよ", avg_logprob=-0.15, no_speech_prob=0.05)],
+            duration_ms=20000,
+        )
+        self.assertEqual(len(st["missed_segments"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

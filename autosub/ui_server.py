@@ -46,8 +46,8 @@ from autosub.runtime_paths import default_det_model, get_app_root
 from autosub.timing.det_track import run_det_track
 from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
 from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
-from autosub.translate.api_translator import translate_tracks
-from autosub.translate.prompt_pack import _translatable_tracks, export_web_prompt_pack
+from autosub.translate.api_translator import evaluate_translation_gate, translate_tracks
+from autosub.translate.prompt_pack import export_web_prompt_pack
 
 _UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
@@ -666,9 +666,8 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
                 time.sleep(2.0)
                 translate_tracks(missing, cfg, provider="gemini_free", env_path=env_path, api_key=effective_key)
             layout_tracks(tracks, meta, cfg)
-            translatable_ids = {t.id for t in _translatable_tracks(tracks)}
-            still_missing = [t for t in active if t.id in translatable_ids and not t.cn_text.strip()]
-            is_draft = len(still_missing) > 0
+            translation_gate = evaluate_translation_gate(tracks)
+            is_draft = not translation_gate["passed"]
             if is_draft:
                 cn_master = out_dir / f"{stem}.cn.draft.master.ass"
                 cn_final = out_dir / f"{stem}.cn.draft.ass"
@@ -681,7 +680,8 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             write_master_ass(tracks, meta, cfg, cn_master)
             embed_multiborder(cn_master, cfg, cn_final)
             tr_header = (
-                f"# [DRAFT] 缺译 {len(still_missing)} 条：{', '.join(t.id for t in still_missing[:20])}\n"
+                f"# [DRAFT] 缺译 {translation_gate['missing_count']} 条：{', '.join(translation_gate['missing_ids'][:15])} | "
+                f"缺陷 {len(translation_gate['defect_ids'])} 条：{', '.join(translation_gate['defect_ids'][:15])}\n"
                 if is_draft
                 else ""
             )
@@ -694,19 +694,14 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
                 encoding="utf-8",
             )
             matched = sum(1 for t in active if t.cn_text.strip())
-            translation_gate = {
-                "status": "draft" if is_draft else "complete",
-                "missing_count": len(still_missing),
-                "missing_ids": [t.id for t in still_missing],
-            }
             outputs.extend([str(cn_final), str(tr_txt)])
             burn_ass = cn_final
             if is_draft:
                 _update_job(
                     job_id,
                     progress=0.86,
-                    stage=f"翻译草稿（缺译 {len(still_missing)} 条）",
-                    log=f"[翻译警告] 草稿模式：仍有 {len(still_missing)} 条缺译，已输出 {cn_final.name}（未覆盖 .cn.final.ass）",
+                    stage=f"翻译草稿（缺译 {translation_gate['missing_count']} / 缺陷 {len(translation_gate['defect_ids'])}）",
+                    log=f"[翻译警告] 草稿模式：缺译 {translation_gate['missing_count']} / 缺陷 {len(translation_gate['defect_ids'])}，已输出 {cn_final.name}（未覆盖 .cn.final.ass）",
                 )
             else:
                 _update_job(

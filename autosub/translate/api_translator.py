@@ -526,14 +526,23 @@ def translate_tracks(
                 mp, sm = _translate_batch_gemini_chain(
                     cli, gkey, chain, batch, cfg, timeout_sec, attempts, models_used, term_refs=refs,
                 )
-                # Off-by-one shift guard: discard shifted batch and re-translate in <=8-line chunks
+                # Off-by-one shift guard: discard shifted batch and split strictly smaller (down to 1-line chunks)
                 if _detect_batch_shift(batch, mp):
                     mp, sm = {}, {}
-                    for j in range(0, len(batch), 8):
-                        sub = batch[j:j + 8]
+                    chunk_sz = 1 if len(batch) <= 4 else (4 if len(batch) <= 8 else 8)
+                    for j in range(0, len(batch), chunk_sz):
+                        sub = batch[j:j + chunk_sz]
                         smp, ssm = _translate_batch_gemini_chain(
                             cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(sub),
                         )
+                        if len(sub) >= 3 and _detect_batch_shift(sub, smp):
+                            smp, ssm = {}, {}
+                            for one in sub:
+                                omp, osm = _translate_batch_gemini_chain(
+                                    cli, gkey, chain, [one], cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch([one]),
+                                )
+                                smp.update(omp)
+                                ssm.update(osm)
                         mp.update(smp)
                         sm.update(ssm)
                         _record_terms(sub, smp)
@@ -622,15 +631,8 @@ def translate_tracks(
             t.translation_source = all_sources.get(t.id, provider)
             matched += 1
 
-    missing_ids = [t.id for t in translatable if not t.cn_text.strip()]
-    final_map = {t.id: (t.cn_text, t.note) for t in translatable if t.cn_text.strip()}
-    remaining_defects = [t.id for t in _find_quality_defects(translatable, final_map)]
-    quality_gate = {
-        "passed": (len(missing_ids) == 0 and len(remaining_defects) == 0),
-        "status": ("complete" if len(missing_ids) == 0 else "draft"),
-        "missing_count": len(missing_ids),
-        "defect_ids": remaining_defects,
-    }
+    quality_gate = evaluate_translation_gate(tracks)
+    missing_ids = quality_gate["missing_ids"]
     models_tried = list(dict.fromkeys(a["model"] for a in attempts if a.get("model") != "models.list"))
     telemetry = {
         "provider": provider,
@@ -646,3 +648,19 @@ def translate_tracks(
         "attempts": attempts,
     }
     return tracks, telemetry
+
+
+def evaluate_translation_gate(tracks: list[Track]) -> dict:
+    """Single source of truth for final delivery gate (complete iff 0 missing AND 0 defects)."""
+    translatable = _translatable_tracks(tracks)
+    missing_ids = [t.id for t in translatable if not t.cn_text.strip()]
+    final_map = {t.id: (t.cn_text, t.note) for t in translatable if t.cn_text.strip()}
+    defect_ids = [t.id for t in _find_quality_defects(translatable, final_map)]
+    passed = (len(missing_ids) == 0 and len(defect_ids) == 0)
+    return {
+        "passed": passed,
+        "status": "complete" if passed else "draft",
+        "missing_count": len(missing_ids),
+        "missing_ids": missing_ids,
+        "defect_ids": defect_ids,
+    }
