@@ -397,6 +397,7 @@ def align_asr_to_tracks(
     words: list[AsrWord],
     segments: list[AsrSegment],
     skip_intervals_ms: list[tuple[int, int]] | None = None,
+    duration_ms: int | None = None,
 ) -> tuple[list[Track], dict]:
     """Align Whisper word/segment timestamps to OCR tracks without modifying `jp_text`."""
     active_tracks = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
@@ -515,26 +516,36 @@ def align_asr_to_tracks(
     mismatched = sum(1 for t in active_tracks if t.asr_status == "mismatch")
     silent = sum(1 for t in active_tracks if t.asr_status == "silent")
 
-    # Detect clear spoken segments with NO overlapping active OCR track.
+    # Detect clear spoken segments NOT covered by the union of spoken/matched tracks
+    # (silent visual cards/notes/titles must never suppress real missed speech!).
+    spoken_cover_intervals = [
+        (t.start_ms, t.end_ms)
+        for t in active_tracks
+        if t.kind == "dialogue" or t.asr_status == "match"
+    ]
+    _promo_hallucinations = tuple(h for h in _HALLUCINATION_SUBSTRINGS if h != "字幕作成")
     missed_segments: list[dict] = []
     for seg in segments:
         txt = (seg.text or "").strip()
         if not txt or seg.no_speech_prob >= 0.50 or seg.avg_logprob <= -0.80:
             continue
-        if (seg.end_ms - seg.start_ms) < 350:
+        seg_dur = max(1, seg.end_ms - seg.start_ms)
+        if seg_dur < 350:
             continue
         if _overlaps_skip(seg.start_ms, seg.end_ms, skip_intervals_ms):
             continue
-        if any(h in txt for h in _HALLUCINATION_SUBSTRINGS):
+        if "字幕作成" in txt:
             continue
+        if any(h in txt for h in _promo_hallucinations):
+            in_outro = bool(duration_ms and duration_ms > 0 and seg.start_ms >= int(duration_ms * 0.85))
+            if seg.no_speech_prob >= 0.25 or seg.avg_logprob < -0.55 or in_outro:
+                continue
         cjk_len = len(_CJK_OR_KANA_RE.findall(_strip_punct(txt)))
         if cjk_len < 3:
             continue
-        has_ocr = any(
-            min(seg.end_ms, tr.end_ms) - max(seg.start_ms, tr.start_ms) >= 120
-            for tr in active_tracks
-        )
-        if not has_ocr:
+        cov_ms = _union_overlap_ms(seg.start_ms, seg.end_ms, spoken_cover_intervals)
+        is_covered = (cov_ms >= 450) or (cov_ms / float(seg_dur) >= 0.40)
+        if not is_covered:
             missed_segments.append({
                 "start_ms": int(seg.start_ms),
                 "end_ms": int(seg.end_ms),
@@ -849,7 +860,14 @@ def verify_tracks_with_whisper(
     if on_progress:
         on_progress(0.85, "正在做日文读音对齐与漏轴检测…")
 
-    tracks, stats = align_asr_to_tracks(tracks, words, segments, skip_intervals_ms=skip_intervals_ms)
+    est_dur_ms = max([t.end_ms for t in tracks] + [s.end_ms for s in segments] + [0])
+    tracks, stats = align_asr_to_tracks(
+        tracks,
+        words,
+        segments,
+        skip_intervals_ms=skip_intervals_ms,
+        duration_ms=est_dur_ms or None,
+    )
     _recheck_mismatches_with_anime_whisper(
         Path(video_path), tracks, device=use_device, compute_type=compute_type, language=language,
     )

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from autosub.config.schema import ProjectConfig
-from autosub.core.color import ensure_readable_outline, rgb_to_ass_bgr
+from autosub.core.color import ensure_readable_outline, hex_to_rgb, relative_luminance, rgb_to_ass_bgr
 from autosub.core.models import Track, VideoMeta
 
 BORDER_MARKER = "; [AUTOSUB_MULTIBORDER_EMBEDDED]"
@@ -124,19 +124,25 @@ def _build_header(
             )
             emitted[p.style_name] = p.hex_rgb.upper()
     # Dynamic exact-sampled or auto-clustered speaker styles (raw subtitle hex + stroke!)
+    has_light_outer_ring = (sm.outer_bord > 0) and (relative_luminance(hex_to_rgb(sm.outer_color)) > 0.70)
     if tracks:
         for tr in tracks:
             if tr.kind not in ("dialogue", "card") or not tr.speaker_style or tr.speaker_style in emitted or tr.speaker_style in extra_by_name:
                 continue
             hx = tr.color_hex.upper()
             pe = pal_by_style.get(tr.speaker_style)
-            if tr.color_mode == "light_outline" and tr.outline_hex:
+            use_light_inner = (
+                tr.color_mode == "light_outline"
+                and bool(tr.outline_hex)
+                and ((not has_light_outer_ring) or relative_luminance(hex_to_rgb(hx)) < 0.08)
+            )
+            if use_light_inner:
                 t_inner_hex = tr.outline_hex.upper()
                 t_inner = rgb_to_ass_bgr(t_inner_hex)
             elif pe and (pe.outline_ass_bgr or pe.outline_hex):
                 t_inner_hex = (pe.outline_hex or sm.inner_color).upper()
                 t_inner = pe.outline_ass_bgr or rgb_to_ass_bgr(pe.outline_hex)
-            elif tr.outline_hex:
+            elif tr.outline_hex and not (tr.color_mode == "light_outline" and has_light_outer_ring):
                 t_inner_hex = tr.outline_hex.upper()
                 t_inner = rgb_to_ass_bgr(t_inner_hex)
             else:
@@ -204,6 +210,10 @@ def write_master_ass(
     """Write single-layer editable .master.ass (preserving JP text in Effect field for review/translation)."""
     lines, emitted_style_hex, emitted_style_outline = _build_header(cfg, tracks=tracks)
     pal_by_style = {p.style_name: p for p in cfg.palette}
+    has_light_outer_ring = (
+        cfg.style_main.outer_bord > 0
+        and relative_luminance(hex_to_rgb(cfg.style_main.outer_color)) > 0.70
+    )
     # Optional JackBlock opening date watermark
     if cfg.date_watermark:
         wm_txt = f"原视频发布于{cfg.date_watermark}"
@@ -237,11 +247,13 @@ def write_master_ass(
             elif tr.color_mode == "black_core_ring":
                 tags += f"\\1c&H00121212&\\3c{rgb_to_ass_bgr(tr.color_hex)}&"
             elif tr.color_mode == "light_outline":
-                safe_out = ensure_readable_outline(tr.color_hex, tr.outline_hex or "#E8F2FF")
+                use_light_inner = (not has_light_outer_ring) or relative_luminance(hex_to_rgb(tr.color_hex)) < 0.08
                 if style == "原文同色#正文#1" or tr.color_hex.upper() != emitted_style_hex.get(style, ""):
                     tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
-                if style == "原文同色#正文#1" or safe_out.upper() != emitted_style_outline.get(style, ""):
-                    tags += f"\\3c{rgb_to_ass_bgr(safe_out)}&"
+                if use_light_inner:
+                    safe_out = ensure_readable_outline(tr.color_hex, tr.outline_hex or "#E8F2FF")
+                    if style == "原文同色#正文#1" or safe_out.upper() != emitted_style_outline.get(style, ""):
+                        tags += f"\\3c{rgb_to_ass_bgr(safe_out)}&"
             else:
                 if style == "原文同色#正文#1" and tr.color_hex.upper() != "#FFFFFF":
                     tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"

@@ -3882,6 +3882,58 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
             self.assertEqual(loaded[0].halo_hex, "#FFFFFF")
             self.assertAlmostEqual(loaded[1].color_conf, 0.92, places=2)
 
+    def test_double_border_profile_keeps_dark_inner_border_for_bright_light_outline(self):
+        pk = load_profile("parako", orientation="vertical")
+        hx = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        meta = VideoMeta("x.mp4", 1080, 1920, 30.0, 900, 30000)
+        t_pk = Track(
+            "t_0001", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8),
+            speaker_style="紫色#正文#1", color_hex="#CA54F9", color_mode="light_outline",
+            outline_hex="#FFFFFF", jp_text="すごい", cn_text="好厉害",
+        )
+        t_delai = Track(
+            "t_0002", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8),
+            speaker_style="角色1#正文#1", color_hex="#0918B7", color_mode="light_outline",
+            outline_hex="#DBEDFF", jp_text="調べて", cn_text="我查一下",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            m_pk = write_master_ass([t_pk], meta, pk, Path(td) / "pk.master.ass").read_text(encoding="utf-8-sig")
+            # Double-border Parako keeps dark inner stroke (#58173A -> &H003A1758), NOT white
+            st_pk = next(l for l in m_pk.splitlines() if l.startswith("Style: 紫色#正文#1,"))
+            self.assertIn("&H003A1758", st_pk)
+            self.assertNotIn("\\3c&H00FFFFFF&", m_pk)
+            # Single-border Hunxue emits exact ice-white stroke (#DBEDFF -> &H00FFEDDB)
+            m_hx = write_master_ass([t_delai], meta, hx, Path(td) / "hx.master.ass").read_text(encoding="utf-8-sig")
+            st_hx = next(l for l in m_hx.splitlines() if l.startswith("Style: 角色1#正文#1,"))
+            self.assertIn("&H00FFEDDB", st_hx)
+
+    def test_missed_segments_use_spoken_union_and_contextual_promo_filter(self):
+        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks
+        silent_card = Track("c_1", "card", 0, 10000, (0.1, 0.1, 0.9, 0.3), jp_text="能力説明")
+        silent_note = Track("n_1", "note", 10000, 20000, (0.1, 0.1, 0.9, 0.2), jp_text="質問コーナー")
+        dlg_cov = Track("d_1", "dialogue", 25000, 26000, (0.2, 0.8, 0.8, 0.9), jp_text="本当だ")
+        words = [
+            AsrWord(25000, 26000, "本当だ", 0.95),
+            AsrWord(30000, 31500, "チャンネル登録してね", 0.95),
+        ]
+        segs = [
+            # Covered ONLY by silent card -> MUST still be reported as missed!
+            AsrSegment(3000, 4500, "ちゃんと説明してよ", avg_logprob=-0.15, no_speech_prob=0.05),
+            # Covered ONLY by silent note -> MUST still be reported as missed!
+            AsrSegment(12000, 13800, "无人岛に持ってくなら", avg_logprob=-0.15, no_speech_prob=0.05),
+            # Covered by dialogue (>=450ms and >=40%) -> suppressed
+            AsrSegment(25000, 26000, "本当だ", avg_logprob=-0.15, no_speech_prob=0.05),
+            # High-confidence mid-episode promo line -> MUST be kept!
+            AsrSegment(30000, 31500, "チャンネル登録してね", avg_logprob=-0.15, no_speech_prob=0.05),
+            # Outro promo line (start >= 85% of duration_ms) -> MUST be suppressed
+            AsrSegment(110000, 112000, "ご視聴ありがとうございました", avg_logprob=-0.15, no_speech_prob=0.05),
+            # Low-confidence promo line mid-episode -> MUST be suppressed
+            AsrSegment(50000, 52000, "ご視聴ありがとうございました", avg_logprob=-0.70, no_speech_prob=0.10),
+        ]
+        _, stats = align_asr_to_tracks([silent_card, silent_note, dlg_cov], words, segs, duration_ms=120000)
+        missed_texts = [m["text"] for m in stats["missed_segments"]]
+        self.assertEqual(missed_texts, ["ちゃんと説明してよ", "无人岛に持ってくなら", "チャンネル登録してね"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
