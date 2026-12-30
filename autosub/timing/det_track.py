@@ -810,10 +810,15 @@ def _aligned_glyph_edge_similarity(
         sx1 = int(s_i * ov_w / n_slices)
         sx2 = int((s_i + 1) * ov_w / n_slices)
         p1, p2 = sa_ov[:, sx1:sx2], sb_ov[:, sx1:sx2]
-        if float(p1.std()) > 5.0 and float(p2.std()) > 5.0:
+        s1_std = float(p1.std())
+        s2_std = float(p2.std())
+        if s1_std > 5.0 and s2_std > 5.0:
             v = float(np.corrcoef(p1.ravel(), p2.ravel())[0, 1])
             if np.isfinite(v):
                 min_gsl = min(min_gsl, v)
+        elif (s1_std > 5.0) != (s2_std > 5.0):
+            # One slice has clear glyph edges while the other is blank -> force split!
+            min_gsl = 0.0
     g_out = float(g_ncc) if np.isfinite(g_ncc) else 0.0
     s_out = float(grad_ncc) if np.isfinite(grad_ncc) else 0.0
     return g_out, s_out, min_gsl
@@ -1734,13 +1739,15 @@ def _stitch_adjacent_dialogue_shards(
             gap = cur.start_ms - prev.end_ms
             if gap > max_gap_ms:
                 break
-            if gap < 0:
-                continue
             norm_prev = _norm_text(prev.jp_text)
             if norm_prev != norm_cur:
-                # Never skip across an intervening different dialogue line (forbids A->B->A).
-                if prev.end_ms - 40 <= cur.start_ms <= prev.end_ms + max_gap_ms:
-                    break
+                # Check intervening different-text dialogue blocker BEFORE skipping negative gaps!
+                # Forbids A=[0,1000] -> B=[1000,1220] -> A=[1200,2000] overlap bypass.
+                if prev.start_ms < cur.end_ms and (prev.end_ms >= cur.start_ms - max_gap_ms):
+                    if _bbox_iou(prev.bbox, cur.bbox) >= 0.35 or (prev.end_ms - 40 <= cur.start_ms <= prev.end_ms + max_gap_ms):
+                        break
+                continue
+            if gap < 0:
                 continue
             if _bbox_iou(prev.bbox, cur.bbox) < min_iou:
                 continue

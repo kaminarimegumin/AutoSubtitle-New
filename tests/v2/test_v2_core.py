@@ -4138,6 +4138,14 @@ class TestDropSentenceV2AndBT709Color(unittest.TestCase):
         ]
         self.assertEqual(len(_stitch_adjacent_dialogue_shards(aba, {})), 3)
 
+        # GPT Important #1 counterexample: overlapping intervening B (gap=-20ms) MUST still block A->B->A!
+        aba_overlap = [
+            Track("o1", "dialogue", 0, 1000, (0.3, 0.89, 0.6, 0.99), jp_text="はい", ocr_conf=0.9),
+            Track("ob", "dialogue", 1000, 1220, (0.3, 0.89, 0.6, 0.99), jp_text="いいえ", ocr_conf=0.9),
+            Track("o2", "dialogue", 1200, 2000, (0.3, 0.89, 0.6, 0.99), jp_text="はい", ocr_conf=0.9),
+        ]
+        self.assertEqual(len(_stitch_adjacent_dialogue_shards(aba_overlap, {})), 3)
+
         xkind = [
             Track("k1", "dialogue", 0, 200, (0.3, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
             Track("k2", "card", 200, 400, (0.3, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
@@ -4189,6 +4197,15 @@ class TestDropSentenceV2AndBT709Color(unittest.TestCase):
         )
         self.assertTrue(_same_track_match(at, (0.35, 0.89, 0.65, 0.99), "dialogue", g2, flat_halo, col, cfg, crop_bgr=c_a2))
         self.assertFalse(_same_track_match(at, (0.35, 0.89, 0.65, 0.99), "dialogue", gb, flat_halo, col, cfg, crop_bgr=c_b))
+
+        # GPT Important #2 counterexample: blanking out one slice (text disappears on one side) MUST return min_gsl=0.0 & split!
+        from autosub.timing.det_track import _aligned_glyph_edge_similarity
+        c_blank_tail = c_a1.copy()
+        c_blank_tail[:, int(c_blank_tail.shape[1] * 0.45):] = 140  # erase last glyphs & shift bg so g_diff > 9.9
+        _, _, min_gsl_blank = _aligned_glyph_edge_similarity(c_a1, c_blank_tail, max_shift=4)
+        self.assertEqual(min_gsl_blank, 0.0)
+        g_blank = cv2.resize(cv2.cvtColor(c_blank_tail, cv2.COLOR_BGR2GRAY), (48, 16))
+        self.assertFalse(_same_track_match(at, (0.35, 0.89, 0.65, 0.99), "dialogue", g_blank, flat_halo, col, cfg, crop_bgr=c_blank_tail))
 
     def test_non_white_halo_splits_same_speaker_over_white_wall_bg(self):
         from autosub.timing.det_track import _ActiveTrack, _crop_thumb_halo, _halo_shift_sim, _same_track_match
