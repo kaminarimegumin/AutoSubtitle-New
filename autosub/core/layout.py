@@ -189,11 +189,12 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             tr.pos_x = ax
             tr.pos_y = max(line_step, int(round(y1 * ph)) - gap_px)
 
-    # Horizontal notes: keep translated upper stacked note groups cleanly below the group's
-    # burned-in JP bboxes so CN translations never run across original Japanese text.
+    # Horizontal notes: keep translated upper stacked note groups cleanly below or above
+    # burned-in JP bboxes while clamping lower intrusion so Q&A cards never crush mid-screen faces.
     if (not cfg.is_vertical) and note_tracks:
         note_step = int(round(cfg.style_note.font_size * 1.05))
         safe_h_bottom = int(round(0.86 * ph))
+        safe_upper_bottom = int(round(0.56 * ph))
         translated_notes = [
             t for t in note_tracks
             if (t.cn_text or "").strip() and (t.cn_text or "").strip() != (t.jp_text or "").strip()
@@ -235,7 +236,7 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
             if len(group) >= 2 and grp_y2 <= 0.62:
                 below_y = int(round(grp_y2 * ph)) + 10
                 above_top = int(round(grp_y1 * ph)) - 10 - total_h
-                if below_y + total_h <= safe_h_bottom:
+                if below_y + total_h <= safe_upper_bottom:
                     cursor = below_y
                     for o in group:
                         o.placement = "below_jp"
@@ -252,7 +253,7 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                         o.pos_y = cursor
                         cursor -= _rendered_line_count(o) * note_step
                 else:
-                    cursor = max(16, min(below_y, ph - total_h - 16))
+                    cursor = max(16, min(below_y, safe_upper_bottom - total_h))
                     for o in group:
                         o.placement = "below_jp"
                         o.alignment = 8
@@ -424,6 +425,76 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                                 mover.pos_y = f0
                             else:
                                 mover.pos_y = min(safe_bottom_px, f1 + m_h)
+                    moved = True
+            if not moved:
+                break
+
+    # Horizontal pairwise residual collision resolver across ALL non-decor tracks
+    if not cfg.is_vertical:
+        safe_bottom_h = ph - 16
+        x_collide_h = int(round(0.45 * pw))
+
+        def _h_step(tr: Track) -> int:
+            if tr.kind == "note":
+                return int(round(cfg.style_note.font_size * 1.05))
+            if tr.kind == "title":
+                return int(round(cfg.style_title.font_size * 1.10))
+            return line_step
+
+        def _h_is_top(tr: Track) -> bool:
+            return (tr.placement in ("below_jp", "below_banner", "top_avoid")) or (tr.alignment in (7, 8, 9))
+
+        def _h_vband(tr: Track) -> tuple[int, int]:
+            h_px = _rendered_line_count(tr) * _h_step(tr)
+            if _h_is_top(tr):
+                return (tr.pos_y, tr.pos_y + h_px)
+            return (tr.pos_y - h_px, tr.pos_y)
+
+        for _ in range(5):
+            moved = False
+            h_items = sorted(
+                [t for t in tracks if t.kind != "decor" and t.pos_y is not None],
+                key=lambda t: (t.start_ms, t.bbox[1], t.id),
+            )
+            for i in range(len(h_items)):
+                a = h_items[i]
+                for j in range(i + 1, len(h_items)):
+                    b = h_items[j]
+                    ov_ms = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+                    if ov_ms < 120:
+                        continue
+                    ax = a.pos_x if a.pos_x is not None else center_x
+                    bx = b.pos_x if b.pos_x is not None else center_x
+                    if abs(ax - bx) >= x_collide_h:
+                        continue
+                    a0, a1 = _h_vband(a)
+                    b0, b1 = _h_vband(b)
+                    if min(a1, b1) - max(a0, b0) <= 4:
+                        continue
+                    top_a, top_b = _h_is_top(a), _h_is_top(b)
+                    in_upper = min(a0, b0) < int(round(0.45 * ph))
+                    if (top_a and top_b) or (top_a != top_b and in_upper):
+                        if (a.bbox[1] < b.bbox[1] - 0.005) or (abs(a.bbox[1] - b.bbox[1]) <= 0.005 and a.start_ms <= b.start_ms):
+                            fixed, mover = a, b
+                        else:
+                            fixed, mover = b, a
+                        f0, f1 = _h_vband(fixed)
+                        m_h = _rendered_line_count(mover) * _h_step(mover)
+                        if _h_is_top(mover):
+                            mover.pos_y = min(safe_bottom_h - m_h, f1 + 6) if f1 + 6 + m_h <= safe_bottom_h else max(24, f0 - m_h - 6)
+                        else:
+                            mover.pos_y = min(safe_bottom_h, f1 + 6 + m_h)
+                    else:
+                        if (a.bbox[1] < b.bbox[1] - 0.005) or (abs(a.bbox[1] - b.bbox[1]) <= 0.005 and a.start_ms > b.start_ms):
+                            mover, fixed = a, b
+                        else:
+                            mover, fixed = b, a
+                        f0, f1 = _h_vband(fixed)
+                        m_h = _rendered_line_count(mover) * _h_step(mover)
+                        if _h_is_top(mover):
+                            mover.pos_y = max(24, f0 - m_h - 6) if f0 - m_h - 6 >= 24 else min(safe_bottom_h - m_h, f1 + 6)
+                        else:
+                            mover.pos_y = max(24 + m_h, f0 - 6) if f0 - m_h - 6 >= 24 else min(safe_bottom_h, f1 + 6 + m_h)
                     moved = True
             if not moved:
                 break

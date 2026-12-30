@@ -3585,5 +3585,36 @@ class TestBlind30M2Fixes(unittest.TestCase):
         self.assertFalse({"ps", "pn", "po"} & ids)
 
 
+class TestBlind30M3LayoutFixes(unittest.TestCase):
+    def test_horizontal_pairwise_collision_and_upper_note_clamp(self):
+        cfg_h = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 2400, 100000)
+
+        # Two concurrent bottom dialogues must not collide vertically
+        d1 = Track("d1", "dialogue", 1000, 4000, (0.20, 0.78, 0.80, 0.86), jp_text="上の行", cn_text="上面台词")
+        d2 = Track("d2", "dialogue", 1000, 4000, (0.20, 0.84, 0.80, 0.92), jp_text="下の行", cn_text="下面台词")
+        layout_tracks([d1, d2], meta_h, cfg_h)
+        step = int(round(cfg_h.style_main.font_size * 1.18))
+        self.assertLessEqual(d1.pos_y, d2.pos_y - step)
+
+        # Top banner note and bottom lyric dialogue stay cleanly separated
+        bn = Track("bn", "note", 5000, 20000, (0.30, 0.04, 0.95, 0.11), jp_text="配信中", cn_text="各大平台上线中")
+        ly = Track("ly", "dialogue", 6000, 8000, (0.20, 0.76, 0.80, 0.96), jp_text="歌うよ", cn_text="一起唱吧")
+        layout_tracks([bn, ly], meta_h, cfg_h)
+        self.assertLess(bn.pos_y, 200)
+        self.assertGreater(ly.pos_y, 650)
+
+        # Upper stacked Q&A note group must stay clamped above mid-screen faces (<= 56% height)
+        n1 = Track("n1", "note", 30000, 40000, (0.25, 0.22, 0.75, 0.30), jp_text="質問1", cn_text="第一个问题\n第二行")
+        n2 = Track("n2", "note", 30000, 40000, (0.25, 0.32, 0.75, 0.44), jp_text="質問2", cn_text="第二个问题\n第四行")
+        layout_tracks([n1, n2], meta_h, cfg_h)
+        n_step = int(round(cfg_h.style_note.font_size * 1.05))
+        max_bot = max(
+            (t.pos_y + (t.cn_text.count("\n") + 1) * n_step) if t.alignment in (7, 8, 9) else t.pos_y
+            for t in (n1, n2)
+        )
+        self.assertLessEqual(max_bot, int(round(0.56 * 1080)) + 10)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
