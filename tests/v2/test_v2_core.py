@@ -60,7 +60,7 @@ def _make_outlined_glyph_crop(fill_rgb, inner_rgb, outer_rgb, bg_rgb=(180, 40, 4
 
 class TestConfigAndProfiles(unittest.TestCase):
     def test_version_and_no_business_env_vars(self):
-        self.assertEqual(autosub.__version__, "2.0.0")
+        self.assertEqual(autosub.__version__, "2.1.0")
         autosub_dir = REPO_ROOT / "autosub"
         hits = []
         for p in autosub_dir.rglob("*.py"):
