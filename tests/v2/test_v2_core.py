@@ -3714,6 +3714,65 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
         self.assertEqual(t2.color_mode, "white_core_ring")
         self.assertEqual(t3.color_mode, "white_core_ring")
         self.assertEqual(b2.color_mode, "core_fill")
+        # Single stray white_core_ring outlier in a 10-track dark cluster must NOT promote siblings
+        outlier_dark = [
+            Track(f"d_{i}", "dialogue", i * 1000, (i + 1) * 1000, (0, 0.7, 1, 0.8), jp_text="x",
+                  color_hex="#0918B7", color_mode=("white_core_ring" if i == 0 else "core_fill"))
+            for i in range(10)
+        ]
+        assign_direct_sample_colors(outlier_dark)
+        self.assertEqual(outlier_dark[1].color_mode, "core_fill")
+
+    def test_white_card_hollow_glyphs_stay_core_fill(self):
+        import cv2
+        import numpy as np
+        from autosub.core.color import _extract_interior_pixels
+        # Pure white card with 3 hollow dark-blue squares (simulating 口口口 / OOO counter-holes)
+        img = np.full((48, 160, 3), 255, dtype=np.uint8)
+        for x0 in (18, 66, 114):
+            cv2.rectangle(img, (x0, 10), (x0 + 28, 38), (183, 24, 9), 5)  # BGR #0918B7
+        ext = _extract_interior_pixels(img)
+        self.assertIsNotNone(ext)
+        self.assertFalse(ext[2])
+
+    def test_dedup_scrolling_feed_ignores_wide_dialogue_peer(self):
+        from autosub.timing.det_track import dedup_scrolling_feed_tracks
+        long_note = Track("n_1", "note", 0, 6000, (0.05, 0.30, 0.35, 0.35), jp_text="注釈ラベル")
+        wide_dlg = Track("d_1", "dialogue", 2500, 4500, (0.05, 0.32, 0.90, 0.39), jp_text="長いセリフだよ")
+        dedup_scrolling_feed_tracks([long_note, wide_dlg])
+        self.assertEqual(long_note.end_ms, 6000)
+
+    def test_record_terms_skips_meta_note_poisoning(self):
+        import httpx
+        from autosub.translate.api_translator import translate_tracks
+        cfg = load_profile("universal")
+        cfg.translation.batch_size = 2
+        tracks = [
+            Track("t_0001", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="ミユウが来たよ"),
+            Track("t_0002", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="行こう"),
+            Track("t_0003", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="ミユウすごい"),
+            Track("t_0004", "dialogue", 3000, 4000, (0, 0.7, 1, 0.8), jp_text="やったね"),
+        ]
+        seen_prompts: list[str] = []
+        call_n = {"n": 0}
+        def handler(req: httpx.Request) -> httpx.Response:
+            import json as _json
+            body = _json.loads(req.content.decode("utf-8"))
+            txt = body["contents"][0]["parts"][0]["text"]
+            seen_prompts.append(txt)
+            call_n["n"] += 1
+            if "t_0003" in txt:
+                reply = '```json\n[{"id":"t_0003","cn":"美羽好厉害","note":""},{"id":"t_0004","cn":"太好了","note":""}]\n```'
+            else:
+                # Batch 1 + quality defect retry both return meta-note leak for t_0001
+                reply = '```json\n[{"id":"t_0001","cn":"（注：此条对应原片逻辑，修正asr误读）","note":""},{"id":"t_0002","cn":"走吧","note":""}]\n```'
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]})
+        cli = httpx.Client(transport=httpx.MockTransport(handler))
+        translate_tracks(tracks, cfg, provider="gemini_free", api_key="TEST_KEY_8LVA", discover_models=False, http_client=cli)
+        # Batch 2 prompt must NOT contain poisoned meta-note as term reference
+        b2_prompts = [p for p in seen_prompts if "t_0003" in p]
+        self.assertTrue(b2_prompts)
+        self.assertNotIn("修正asr误读", b2_prompts[0])
 
     def test_polish_cn_text_strips_llm_meta_note(self):
         from autosub.translate.api_translator import _polish_cn_text

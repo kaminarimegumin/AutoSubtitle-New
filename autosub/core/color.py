@@ -374,8 +374,13 @@ def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
         if float((chroma_u8[y0:y1, x0:x1][bndry] > 0).mean()) >= 0.50:
             enclosed_white_n += area
 
+    border_white_frac = float(
+        np.concatenate([white_mask[0, :], white_mask[-1, :], white_mask[:, 0], white_mask[:, -1]]).mean()
+    )
+    is_white_card_bg = border_white_frac >= 0.70
     is_white_core = (
-        enclosed_white_n >= max(16, int(ch * cw * 0.015))
+        not is_white_card_bg
+        and enclosed_white_n >= max(16, int(ch * cw * 0.015))
         and ring_white >= 0.28
         and int(white_touch_chroma.sum()) > max(10, int(dark_touch_chroma.sum()) * 3)
     )
@@ -546,7 +551,8 @@ def assign_direct_sample_colors(
         med_rgb = cl["median"]
         hex_exact = rgb_to_hex(med_rgb)
         med_luma = 0.2126 * med_rgb[0] + 0.7152 * med_rgb[1] + 0.0722 * med_rgb[2]
-        promote_wcr = (med_luma < 55.0) and any(t.color_mode == "white_core_ring" for t in cl["tracks"])
+        wcr_n = sum(1 for t in cl["tracks"] if t.color_mode == "white_core_ring")
+        promote_wcr = (med_luma < 55.0) and (wcr_n >= 2 or wcr_n / len(cl["tracks"]) >= 0.15)
         style: str | None = None
         if pal:
             ch_deg, _, _ = _rgb_to_hsv_deg(med_rgb)

@@ -504,8 +504,15 @@ def translate_tracks(
                 for t in b:
                     if t.id not in mp:
                         continue
-                    cn_val = (mp[t.id][0] or "").strip()
-                    if not cn_val or _HIRA_RE.search(cn_val):
+                    raw_val = (mp[t.id][0] or "").strip()
+                    if _META_NOTE_RE.search(raw_val):
+                        continue
+                    cn_val = _polish_cn_text(raw_val, t.kind)
+                    if (
+                        not cn_val
+                        or _HIRA_RE.search(cn_val)
+                        or _norm_cmp(cn_val) == _norm_cmp(t.jp_text)
+                    ):
                         continue
                     for term in recurring_terms:
                         if term in term_examples:

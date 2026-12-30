@@ -483,7 +483,7 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                         if _h_is_top(mover):
                             mover.pos_y = min(safe_bottom_h - m_h, f1 + 6) if f1 + 6 + m_h <= safe_bottom_h else max(24, f0 - m_h - 6)
                         else:
-                            mover.pos_y = min(safe_bottom_h, f1 + 6 + m_h)
+                            mover.pos_y = min(safe_bottom_h, f1 + 6 + m_h) if f1 + 6 + m_h <= safe_bottom_h else max(24 + m_h, f0 - 6)
                     else:
                         if (a.bbox[1] < b.bbox[1] - 0.005) or (abs(a.bbox[1] - b.bbox[1]) <= 0.005 and a.start_ms > b.start_ms):
                             mover, fixed = a, b
@@ -494,7 +494,12 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                         if _h_is_top(mover):
                             mover.pos_y = max(24, f0 - m_h - 6) if f0 - m_h - 6 >= 24 else min(safe_bottom_h - m_h, f1 + 6)
                         else:
-                            mover.pos_y = max(24 + m_h, f0 - 6) if f0 - m_h - 6 >= 24 else min(safe_bottom_h, f1 + 6 + m_h)
+                            if f0 - m_h - 6 >= 24:
+                                mover.pos_y = max(24 + m_h, f0 - 6)
+                            elif f1 + 6 + m_h <= safe_bottom_h:
+                                mover.pos_y = min(safe_bottom_h, f1 + 6 + m_h)
+                            else:
+                                mover.pos_y = safe_bottom_h if (safe_bottom_h - f1) >= (f0 - 24) else (24 + m_h)
                     moved = True
             if not moved:
                 break

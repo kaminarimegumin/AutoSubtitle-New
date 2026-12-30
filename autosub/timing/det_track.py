@@ -575,9 +575,12 @@ def dedup_scrolling_feed_tracks(tracks: list[Track], max_gap_ms: int = 5500) -> 
         if hn > 0.068 or wn > 0.50:
             continue
         for o in kept:
-            if o is tr or o.start_ms <= tr.start_ms + 1800 or o.start_ms >= tr.end_ms:
+            if o is tr or o.kind not in ("dialogue", "note") or o.start_ms <= tr.start_ms + 1800 or o.start_ms >= tr.end_ms:
                 continue
             ow = max(1e-4, o.bbox[2] - o.bbox[0])
+            oh = o.bbox[3] - o.bbox[1]
+            if oh > 0.068 or ow > 0.50:
+                continue
             if (min(tr.bbox[2], o.bbox[2]) - max(tr.bbox[0], o.bbox[0])) >= 0.55 * min(wn, ow):
                 if abs(o.bbox[1] - tr.bbox[1]) <= 0.08:
                     tr.end_ms = min(tr.end_ms, o.start_ms + 80)
