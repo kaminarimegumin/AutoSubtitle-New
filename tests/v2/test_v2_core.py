@@ -3792,6 +3792,96 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
         }
         self.assertEqual([t.id for t in _find_quality_defects([t1, t2, t3], mp)], ["t_1", "t_2"])
 
+    def test_light_outline_extraction_and_black_core_ring(self):
+        import cv2
+        import numpy as np
+        from autosub.core.color import extract_track_color_multiframe
+        # Dark-blue fill enclosed by ice-white outline on sky background (Delai pattern)
+        img = np.full((64, 220, 3), (225, 195, 145), dtype=np.uint8)  # light sky BGR
+        cv2.putText(img, "DELAI", (18, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 237, 219), 11, cv2.LINE_AA)
+        cv2.putText(img, "DELAI", (18, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (183, 24, 9), 5, cv2.LINE_AA)
+        res = extract_track_color_multiframe([img, img], [])
+        self.assertIsNotNone(res)
+        self.assertEqual(res.mode, "light_outline")
+        self.assertTrue(res.outline_hex.startswith("#"))
+        self.assertGreater(int(res.outline_hex[1:3], 16), 200)
+
+        # Pure dark-outlined vivid yellow fill on bright sky (must stay core_fill with dark outline)
+        img_d = np.full((64, 220, 3), (200, 180, 150), dtype=np.uint8)
+        cv2.putText(img_d, "FLAG", (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (10, 10, 10), 12, cv2.LINE_AA)
+        cv2.putText(img_d, "FLAG", (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (40, 235, 250), 5, cv2.LINE_AA)
+        res_d = extract_track_color_multiframe([img_d, img_d], [])
+        self.assertIsNotNone(res_d)
+        self.assertEqual(res_d.mode, "core_fill")
+        self.assertLess(int(res_d.outline_hex[1:3], 16), 90)
+
+        # Black-core + vivid red ring on neutral gray background
+        img_b = np.full((64, 180, 3), (150, 150, 150), dtype=np.uint8)
+        for x0 in (20, 74, 128):
+            cv2.rectangle(img_b, (x0, 14), (x0 + 34, 50), (30, 30, 230), 6)  # red ring BGR
+            cv2.rectangle(img_b, (x0 + 4, 18), (x0 + 30, 46), (15, 15, 15), -1)  # black core
+        res_b = extract_track_color_multiframe([img_b], [])
+        self.assertIsNotNone(res_b)
+        self.assertEqual(res_b.mode, "black_core_ring")
+
+    def test_ensure_readable_outline_and_cluster_parity(self):
+        from autosub.core.color import cluster_speaker_colors, ensure_readable_outline
+        self.assertEqual(ensure_readable_outline("#0918B7", "#34240F"), "#E8F2FF")
+        self.assertEqual(ensure_readable_outline("#FFFFFF", "#F8F8F8"), "#1A1A1A")
+        self.assertEqual(ensure_readable_outline("#0918B7", "#DBEDFF"), "#DBEDFF")
+
+        # cluster_speaker_colors must mirror light_outline + outline_hex stabilization + colored note sync
+        tracks = [
+            Track("t_1", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="a", color_hex="#0918B7", color_mode="light_outline", outline_hex="#DBEDFF"),
+            Track("t_2", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="b", color_hex="#0A19B6", color_mode="core_fill"),
+            Track("t_3", "note", 2000, 3000, (0, 0.3, 1, 0.4), jp_text="c", color_hex="#0918B7", color_mode="core_fill", asr_status="match"),
+        ]
+        cluster_speaker_colors(tracks)
+        self.assertEqual(tracks[1].color_mode, "light_outline")
+        self.assertEqual(tracks[1].outline_hex, "#DBEDFF")
+        self.assertEqual(tracks[2].kind, "note")
+        self.assertEqual(tracks[2].color_mode, "light_outline")
+        self.assertEqual(tracks[2].outline_hex, "#DBEDFF")
+
+    def test_ass_note_preserves_speaker_color_and_tracks_json_roundtrip(self):
+        from autosub.bridge.player_api import export_tracks_json, load_tracks_json
+        cfg = load_profile("hunxue_wanshiwu")
+        meta = VideoMeta("x.mp4", 1080, 1920, 30.0, 900, 30000)
+        t_dlg = Track(
+            "t_0001", "dialogue", 0, 1000, (0.2, 0.7, 0.8, 0.8),
+            speaker_style="角色1#正文#1", color_hex="#0918B7", color_mode="core_fill",
+            outline_hex="#34240F", jp_text="テスト", cn_text="测试",
+        )
+        t_note_spk = Track(
+            "t_0002", "note", 1000, 2000, (0.1, 0.3, 0.6, 0.4),
+            speaker_style="原文同色#正文#1", color_hex="#EB0118", color_mode="core_fill",
+            outline_hex="#330000", jp_text="もしかして", cn_text="难道说", asr_status="match", color_conf=0.92,
+        )
+        t_note_white = Track(
+            "t_0003", "note", 2000, 3000, (0.1, 0.1, 0.6, 0.2),
+            speaker_style="原文同色#正文#1", color_hex="#FFFFFF", color_mode="uncolored",
+            jp_text="質問", cn_text="提问",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            m_ass = write_master_ass([t_dlg, t_note_spk, t_note_white], meta, cfg, Path(td) / "out.master.ass")
+            txt = m_ass.read_text(encoding="utf-8-sig")
+            # Dark-blue fill with dark-brown outline must be rescued by readability guard!
+            self.assertIn("Style: 角色1#正文#1,", txt)
+            self.assertIn("&H00FFF2E8", txt)  # #E8F2FF in ASS BGR
+            # Spoken colored note must retain red inline fill + dark outline
+            self.assertIn("\\1c&H001801EB&\\3c&H00000033&", txt)
+            # Plain white note must NOT get colored override
+            note_lines = [l for l in txt.splitlines() if "t_0003|note" in l]
+            self.assertEqual(len(note_lines), 1)
+            self.assertNotIn("\\1c", note_lines[0])
+            # tracks.json roundtrip preserves outline_hex / halo_hex / color_conf
+            t_dlg.halo_hex = "#FFFFFF"
+            jp = export_tracks_json([t_dlg, t_note_spk], meta, cfg, Path(td) / "t.tracks.json")
+            _, _, loaded = load_tracks_json(jp)
+            self.assertEqual(loaded[0].outline_hex, "#34240F")
+            self.assertEqual(loaded[0].halo_hex, "#FFFFFF")
+            self.assertAlmostEqual(loaded[1].color_conf, 0.92, places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

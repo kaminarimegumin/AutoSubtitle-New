@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from autosub.config.schema import ProjectConfig
-from autosub.core.color import rgb_to_ass_bgr
+from autosub.core.color import ensure_readable_outline, rgb_to_ass_bgr
 from autosub.core.models import Track, VideoMeta
 
 BORDER_MARKER = "; [AUTOSUB_MULTIBORDER_EMBEDDED]"
@@ -51,7 +51,10 @@ def _fmt_style_line(
     )
 
 
-def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tuple[list[str], dict[str, str]]:
+def _build_header(
+    cfg: ProjectConfig,
+    tracks: list[Track] | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
     pw, ph = cfg.reference_resolution
     sm, sn, st = cfg.style_main, cfg.style_note, cfg.style_title
     lines = [
@@ -76,6 +79,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
     pal_by_style = {p.style_name: p for p in cfg.palette}
     extra_by_name = {es.name: es for es in cfg.extra_styles}
     emitted: dict[str, str] = {}
+    emitted_outline: dict[str, str] = {}
     lines.append(
         _fmt_style_line(
             sm.name, sm.font_name, sm.font_size, primary_ass, inner_ass, sm.back_color,
@@ -84,6 +88,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
         )
     )
     emitted[sm.name] = sm.primary_color.upper()
+    emitted_outline[sm.name] = sm.inner_color.upper()
     if "原文同色#正文#1" not in emitted and tracks and any(t.speaker_style == "原文同色#正文#1" for t in tracks):
         lines.append(
             _fmt_style_line(
@@ -93,6 +98,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
             )
         )
         emitted["原文同色#正文#1"] = "#FFFFFF"
+        emitted_outline["原文同色#正文#1"] = sm.inner_color.upper()
     if sm.outer_bord > 0:
         lines.append(
             _fmt_style_line(
@@ -117,14 +123,31 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
                 )
             )
             emitted[p.style_name] = p.hex_rgb.upper()
-    # Dynamic exact-sampled or auto-clustered speaker styles (raw subtitle hex!)
+    # Dynamic exact-sampled or auto-clustered speaker styles (raw subtitle hex + stroke!)
     if tracks:
         for tr in tracks:
             if tr.kind not in ("dialogue", "card") or not tr.speaker_style or tr.speaker_style in emitted or tr.speaker_style in extra_by_name:
                 continue
             hx = tr.color_hex.upper()
             pe = pal_by_style.get(tr.speaker_style)
-            t_inner = (pe.outline_ass_bgr or (rgb_to_ass_bgr(pe.outline_hex) if pe.outline_hex else inner_ass)) if pe else inner_ass
+            if tr.color_mode == "light_outline" and tr.outline_hex:
+                t_inner_hex = tr.outline_hex.upper()
+                t_inner = rgb_to_ass_bgr(t_inner_hex)
+            elif pe and (pe.outline_ass_bgr or pe.outline_hex):
+                t_inner_hex = (pe.outline_hex or sm.inner_color).upper()
+                t_inner = pe.outline_ass_bgr or rgb_to_ass_bgr(pe.outline_hex)
+            elif tr.outline_hex:
+                t_inner_hex = tr.outline_hex.upper()
+                t_inner = rgb_to_ass_bgr(t_inner_hex)
+            else:
+                t_inner_hex = sm.inner_color.upper()
+                t_inner = inner_ass
+            # Readability guard: never emit dark-on-dark or bright-on-bright unreadable styles
+            if tr.color_mode not in ("white_core_ring", "black_core_ring"):
+                safe_hex = ensure_readable_outline(hx, t_inner_hex)
+                if safe_hex.upper() != t_inner_hex:
+                    t_inner_hex = safe_hex.upper()
+                    t_inner = rgb_to_ass_bgr(t_inner_hex)
             t_back = (pe.back_color or sm.back_color) if pe else sm.back_color
             lines.append(
                 _fmt_style_line(
@@ -134,6 +157,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
                 )
             )
             emitted[tr.speaker_style] = hx
+            emitted_outline[tr.speaker_style] = t_inner_hex
     # Note & title styles
     lines.append(
         _fmt_style_line(
@@ -168,7 +192,7 @@ def _build_header(cfg: ProjectConfig, tracks: list[Track] | None = None) -> tupl
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    return lines, emitted
+    return lines, emitted, emitted_outline
 
 
 def write_master_ass(
@@ -178,7 +202,8 @@ def write_master_ass(
     out_path: str | Path,
 ) -> Path:
     """Write single-layer editable .master.ass (preserving JP text in Effect field for review/translation)."""
-    lines, emitted_style_hex = _build_header(cfg, tracks=tracks)
+    lines, emitted_style_hex, emitted_style_outline = _build_header(cfg, tracks=tracks)
+    pal_by_style = {p.style_name: p for p in cfg.palette}
     # Optional JackBlock opening date watermark
     if cfg.date_watermark:
         wm_txt = f"原视频发布于{cfg.date_watermark}"
@@ -203,14 +228,43 @@ def write_master_ass(
             tags += f"\\an{tr.alignment}"
         if tr.pos_x is not None and tr.pos_y is not None:
             tags += f"\\pos({tr.pos_x},{tr.pos_y})"
-        # Inline color override when speaker fell back to 原文同色 or white-core ring
+        # Inline color & stroke polarity overrides (with readability contrast guard)
         if tr.kind in ("dialogue", "card"):
+            pe = pal_by_style.get(style)
+            pe_has_outline = bool(pe and (pe.outline_hex or pe.outline_ass_bgr))
             if cfg.style_main.white_core_mode or tr.color_mode == "white_core_ring":
                 tags += f"\\1c&H00FFFFFF&\\3c{rgb_to_ass_bgr(tr.color_hex)}&"
-            elif style == "原文同色#正文#1" and tr.color_hex.upper() != "#FFFFFF":
-                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
-            elif cfg.color_policy == "direct_sample" and tr.color_hex.upper() != emitted_style_hex.get(style, ""):
-                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
+            elif tr.color_mode == "black_core_ring":
+                tags += f"\\1c&H00121212&\\3c{rgb_to_ass_bgr(tr.color_hex)}&"
+            elif tr.color_mode == "light_outline":
+                safe_out = ensure_readable_outline(tr.color_hex, tr.outline_hex or "#E8F2FF")
+                if style == "原文同色#正文#1" or tr.color_hex.upper() != emitted_style_hex.get(style, ""):
+                    tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
+                if style == "原文同色#正文#1" or safe_out.upper() != emitted_style_outline.get(style, ""):
+                    tags += f"\\3c{rgb_to_ass_bgr(safe_out)}&"
+            else:
+                if style == "原文同色#正文#1" and tr.color_hex.upper() != "#FFFFFF":
+                    tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
+                elif cfg.color_policy in ("direct_sample", "auto_cluster") and tr.color_hex.upper() != emitted_style_hex.get(style, ""):
+                    tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
+                if tr.outline_hex and cfg.color_policy in ("direct_sample", "auto_cluster") and not pe_has_outline:
+                    safe_out = ensure_readable_outline(tr.color_hex, tr.outline_hex)
+                    if style == "原文同色#正文#1" or safe_out.upper() != emitted_style_outline.get(style, ""):
+                        tags += f"\\3c{rgb_to_ass_bgr(safe_out)}&"
+        elif (
+            tr.kind == "note"
+            and tr.color_mode != "uncolored"
+            and tr.color_hex.upper() != "#FFFFFF"
+            and (tr.asr_status == "match" or tr.color_conf >= 0.45)
+        ):
+            # Preserve speaker color polarity even when layout classifies a spoken line as `note`
+            if tr.color_mode == "white_core_ring":
+                tags += f"\\1c&H00FFFFFF&\\3c{rgb_to_ass_bgr(tr.color_hex)}&"
+            elif tr.color_mode == "black_core_ring":
+                tags += f"\\1c&H00121212&\\3c{rgb_to_ass_bgr(tr.color_hex)}&"
+            else:
+                safe_out = ensure_readable_outline(tr.color_hex, tr.outline_hex or cfg.style_note.inner_color)
+                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&\\3c{rgb_to_ass_bgr(safe_out)}&"
         prefix = f"{{{tags}}}" if tags else ""
         # On horizontal native bilingual, emit CN above JP
         if (

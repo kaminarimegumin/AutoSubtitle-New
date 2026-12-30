@@ -1103,6 +1103,9 @@ def _finalize_track(at: _ActiveTrack, fps: float, step_ms: int) -> Track:
         speaker_style=best_c.matched_style,
         color_hex=best_c.hex_rgb,
         color_mode=best_c.mode,
+        outline_hex=best_c.outline_hex,
+        halo_hex=best_c.halo_hex,
+        color_conf=round(float(best_c.confidence), 3),
         rep_frame_idx=at.best_frame_idx,
         obs_count=at.obs_count,
         is_static_card=(at.kind == "card" and at.obs_count >= 3),
@@ -1934,6 +1937,9 @@ def run_det_track(
                 tr.speaker_style = mf_res.matched_style
                 tr.color_hex = mf_res.hex_rgb
                 tr.color_mode = mf_res.mode
+                tr.outline_hex = mf_res.outline_hex
+                tr.halo_hex = mf_res.halo_hex
+                tr.color_conf = round(float(mf_res.confidence), 3)
         kept_ats.append((tr, at))
 
     # Lazy batched Rec (with cache lookup) + low-confidence multi-crop recheck voting

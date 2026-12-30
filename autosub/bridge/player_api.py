@@ -32,6 +32,12 @@ def _serialize_track(t: Track) -> dict:
         "pos_y": t.pos_y,
         "alignment": t.alignment,
     }
+    if t.outline_hex:
+        item["outline_hex"] = t.outline_hex
+    if t.halo_hex:
+        item["halo_hex"] = t.halo_hex
+    if t.color_conf > 0.0:
+        item["color_conf"] = round(float(t.color_conf), 3)
     if t.asr_status != "unchecked":
         item["asr_text"] = t.asr_text
         item["asr_status"] = t.asr_status
@@ -95,6 +101,9 @@ def load_tracks_json(path: str | Path) -> tuple[VideoMeta, dict, list[Track]]:
             speaker_style=t.get("speaker_style", "原文同色#正文#1"),
             color_hex=t.get("color_hex", "#FFFFFF"),
             color_mode=t.get("color_mode", "core_fill"),
+            outline_hex=t.get("outline_hex", ""),
+            halo_hex=t.get("halo_hex", ""),
+            color_conf=float(t.get("color_conf", 0.0)),
             jp_text=t.get("jp_text", ""),
             cn_text=t.get("cn_text", ""),
             ocr_conf=float(t.get("ocr_conf", 0.0)),

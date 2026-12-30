@@ -7,7 +7,7 @@ from typing import Literal
 
 TrackKind = Literal["dialogue", "title", "card", "note", "decor"]
 PlacementTag = Literal["above_jp", "below_jp", "top_avoid", "bilingual_bottom", "in_place", "below_banner"]
-ColorMode = Literal["core_fill", "white_core_ring", "uncolored"]
+ColorMode = Literal["core_fill", "light_outline", "white_core_ring", "black_core_ring", "uncolored"]
 AsrStatus = Literal["unchecked", "match", "mismatch", "silent"]
 
 
@@ -65,6 +65,9 @@ class Track:
     speaker_style: str = "原文同色#正文#1"
     color_hex: str = "#FFFFFF"
     color_mode: ColorMode = "core_fill"
+    outline_hex: str = ""
+    halo_hex: str = ""
+    color_conf: float = 0.0
     jp_text: str = ""
     cn_text: str = ""
     ocr_conf: float = 0.0
