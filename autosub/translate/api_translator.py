@@ -11,8 +11,10 @@ Security guarantees:
 from __future__ import annotations
 
 import os
+import re
 import time
 import urllib.parse
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -231,6 +233,93 @@ def _call_gemini_once(
     return True, 200, text, ""
 
 
+_HIRA_RE = re.compile(r"[\u3040-\u309f\u30c3]")
+_KATA_TERM_RE = re.compile(r"[\u30a1-\u30f6\u30fc]{3,}")
+_BRACKET_TITLE_RE = re.compile(r"『([^』]{2,18})』")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _norm_cmp(s: str) -> str:
+    return "".join(ch for ch in (s or "") if ch.isalnum())
+
+
+def _cjk_chars(s: str) -> set[str]:
+    return set(_CJK_RE.findall(s or ""))
+
+
+def _collect_recurring_terms(tracks: list[Track], existing_glossary: dict[str, str] | None = None) -> list[str]:
+    """Find katakana names and bracketed titles appearing >=2 times across the video not in glossary."""
+    known = set((existing_glossary or {}).keys())
+    cnt: Counter[str] = Counter()
+    for t in tracks:
+        txt = t.jp_text or ""
+        for m in _BRACKET_TITLE_RE.finditer(txt):
+            term = f"『{m.group(1)}』"
+            if term not in known and m.group(1) not in known:
+                cnt[term] += 1
+        for m in _KATA_TERM_RE.finditer(txt):
+            term = m.group(0).strip("ー")
+            if len(term) >= 3 and term not in known:
+                cnt[term] += 1
+    return [term for term, c in cnt.most_common(40) if c >= 2]
+
+
+def _detect_batch_shift(batch: list[Track], mapping: dict[str, tuple[str, str]]) -> bool:
+    """Detect off-by-one forward line shift inside a translated batch."""
+    if len(batch) < 6 or not mapping:
+        return False
+    missing_tail = sum(1 for t in batch[-3:] if t.id not in mapping)
+    missing_tot = sum(1 for t in batch if t.id not in mapping)
+    bleed_pairs = 0
+    for i in range(len(batch) - 1):
+        t_cur, t_nxt = batch[i], batch[i + 1]
+        if t_cur.id not in mapping:
+            continue
+        cn_cur = mapping[t_cur.id][0]
+        jp_cur_cjk = _cjk_chars(t_cur.jp_text)
+        jp_nxt_cjk = _cjk_chars(t_nxt.jp_text)
+        cn_cur_cjk = _cjk_chars(cn_cur)
+        # Forward bleed: >=2 kanji from jp[i+1] appear in cn[i] without appearing in jp[i]
+        bleed = (jp_nxt_cjk & cn_cur_cjk) - jp_cur_cjk
+        if len(bleed) >= 2:
+            bleed_pairs += 1
+    if 1 <= missing_tot <= 3 and missing_tail >= 1 and bleed_pairs >= 1:
+        return True
+    return bleed_pairs >= 2
+
+
+def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]]) -> list[Track]:
+    """Return tracks whose translation is verbatim JP, retains hiragana, or duplicates its neighbor."""
+    defects: list[Track] = []
+    seen_ids: set[str] = set()
+    prev_jp_n = ""
+    prev_cn_n = ""
+    for t in batch:
+        if t.id not in mapping:
+            prev_jp_n = _norm_cmp(t.jp_text)
+            prev_cn_n = ""
+            continue
+        cn_raw = mapping[t.id][0] or ""
+        cn_n = _norm_cmp(cn_raw)
+        jp_n = _norm_cmp(t.jp_text)
+        has_hira_jp = bool(_HIRA_RE.search(t.jp_text or ""))
+        kata_n = sum(1 for ch in (t.jp_text or "") if "\u30a1" <= ch <= "\u30f6")
+        is_verbatim = bool(jp_n and cn_n == jp_n and (has_hira_jp or kata_n >= 2))
+        has_residual_hira = bool(_HIRA_RE.search(cn_raw))
+        is_adj_dup = bool(
+            prev_cn_n
+            and cn_n == prev_cn_n
+            and len(cn_n) >= 4
+            and jp_n != prev_jp_n
+        )
+        if (is_verbatim or has_residual_hira or is_adj_dup) and t.id not in seen_ids:
+            defects.append(t)
+            seen_ids.add(t.id)
+        prev_jp_n = jp_n
+        prev_cn_n = cn_n
+    return defects
+
+
 def _translate_batch_gemini_chain(
     cli: httpx.Client,
     api_key: str,
@@ -240,12 +329,13 @@ def _translate_batch_gemini_chain(
     timeout_sec: float,
     attempts: list[dict],
     models_used: list[str],
+    term_refs: list[tuple[str, str, str]] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
     """Run one batch with immediate 429/error rollover across `chain`.
 
     Returns (mapping: {id: (cn, note)}, source_by_id: {id: 'gemini_free:<model>'}).
     """
-    prompt = export_web_prompt_pack(batch, cfg)
+    prompt = export_web_prompt_pack(batch, cfg, term_refs=term_refs)
     for model_id in chain:
         t0 = time.perf_counter()
         ok, status, text, reason = _call_gemini_once(cli, api_key, model_id, prompt, timeout_sec)
@@ -384,11 +474,51 @@ def translate_tracks(
                 raise RuntimeError("No allowed free-tier Gemini/Gemma models matched the requested chain.")
 
             bsize = max(1, int(cfg.translation.batch_size or 25))
+            recurring_terms = _collect_recurring_terms(translatable, cfg.translation.glossary)
+            term_examples: dict[str, tuple[str, str]] = {}
+
+            def _refs_for_batch(b: list[Track]) -> list[tuple[str, str, str]]:
+                refs: list[tuple[str, str, str]] = []
+                for term in recurring_terms:
+                    if term not in term_examples:
+                        continue
+                    if any(term in (t.jp_text or "") for t in b):
+                        jp_s, cn_s = term_examples[term]
+                        refs.append((term, jp_s, cn_s))
+                    if len(refs) >= 12:
+                        break
+                return refs
+
+            def _record_terms(b: list[Track], mp: dict[str, tuple[str, str]]) -> None:
+                for t in b:
+                    if t.id not in mp:
+                        continue
+                    cn_val = (mp[t.id][0] or "").strip()
+                    if not cn_val or _HIRA_RE.search(cn_val):
+                        continue
+                    for term in recurring_terms:
+                        if term in term_examples:
+                            continue
+                        if term in (t.jp_text or ""):
+                            term_examples[term] = (t.jp_text.replace("\\N", " ").strip(), cn_val.replace("\\N", " ").strip())
+
             for i in range(0, len(translatable), bsize):
                 batch = translatable[i:i + bsize]
+                refs = _refs_for_batch(batch)
                 mp, sm = _translate_batch_gemini_chain(
-                    cli, gkey, chain, batch, cfg, timeout_sec, attempts, models_used,
+                    cli, gkey, chain, batch, cfg, timeout_sec, attempts, models_used, term_refs=refs,
                 )
+                # Off-by-one shift guard: discard shifted batch and re-translate in <=8-line chunks
+                if _detect_batch_shift(batch, mp):
+                    mp, sm = {}, {}
+                    for j in range(0, len(batch), 8):
+                        sub = batch[j:j + 8]
+                        smp, ssm = _translate_batch_gemini_chain(
+                            cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(sub),
+                        )
+                        mp.update(smp)
+                        sm.update(ssm)
+                        _record_terms(sub, smp)
                 all_mapping.update(mp)
                 all_sources.update(sm)
                 # Targeted repair: if whole batch failed, split in half once; else retry only missing IDs
@@ -398,16 +528,33 @@ def translate_tracks(
                         mid = len(batch) // 2
                         for sub in (batch[:mid], batch[mid:]):
                             rmp, rsm = _translate_batch_gemini_chain(
-                                cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used,
+                                cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(sub),
                             )
                             all_mapping.update(rmp)
                             all_sources.update(rsm)
                     elif len(missing_batch) < len(batch):
                         rmp, rsm = _translate_batch_gemini_chain(
-                            cli, gkey, chain, missing_batch, cfg, timeout_sec, attempts, models_used,
+                            cli, gkey, chain, missing_batch, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(missing_batch),
                         )
                         all_mapping.update(rmp)
                         all_sources.update(rsm)
+                # Quality defect repair (1 pass): verbatim JP, residual hiragana, or adjacent exact duplicates
+                defects = _find_quality_defects(batch, all_mapping)
+                if defects:
+                    dmp, dsm = _translate_batch_gemini_chain(
+                        cli, gkey, chain, defects, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(defects),
+                    )
+                    for dt in defects:
+                        if dt.id not in dmp:
+                            continue
+                        new_cn = dmp[dt.id][0] or ""
+                        old_cn = all_mapping.get(dt.id, ("", ""))[0] or ""
+                        old_bad = bool(_HIRA_RE.search(old_cn) or _norm_cmp(old_cn) == _norm_cmp(dt.jp_text))
+                        new_bad = bool(_HIRA_RE.search(new_cn) or _norm_cmp(new_cn) == _norm_cmp(dt.jp_text))
+                        if (not new_bad) or (old_bad and new_cn != old_cn):
+                            all_mapping[dt.id] = dmp[dt.id]
+                            all_sources[dt.id] = dsm[dt.id]
+                _record_terms(batch, all_mapping)
 
         # Optional free fallbacks ONLY when provider == "auto" (NEVER in strict "gemini_free" mode)
         if provider == "auto":

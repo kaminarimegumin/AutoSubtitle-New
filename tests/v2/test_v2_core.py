@@ -3616,5 +3616,91 @@ class TestBlind30M3LayoutFixes(unittest.TestCase):
         self.assertLessEqual(max_bot, int(round(0.56 * 1080)) + 10)
 
 
+class TestBlind30M4TranslateFixes(unittest.TestCase):
+    def test_detect_batch_shift_catches_5tlcn_pattern(self):
+        from autosub.translate.api_translator import _detect_batch_shift
+        batch = [
+            Track("t_0288", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="え？"),
+            Track("t_0289", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="どういうこと？"),
+            Track("t_0290", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="あなたたちは"),
+            Track("t_0291", "dialogue", 3000, 4000, (0, 0.7, 1, 0.8), jp_text="この大食いトーナメントを通じて"),
+            Track("t_0292", "dialogue", 4000, 5000, (0, 0.7, 1, 0.8), jp_text="さらに固く、何者にも引き裂けない"),
+            Track("t_0293", "dialogue", 5000, 6000, (0, 0.7, 1, 0.8), jp_text="強い絆を手に入れました!"),
+        ]
+        shifted_map = {
+            "t_0288": ("诶？", ""),
+            "t_0289": ("这是什么意思？", ""),
+            "t_0290": ("你们通过这场大胃王锦标赛", ""),
+            "t_0291": ("获得了更加坚固的", ""),
+            "t_0292": ("强力羁绊！", ""),
+        }
+        self.assertTrue(_detect_batch_shift(batch, shifted_map))
+        clean_map = {
+            "t_0288": ("诶？", ""),
+            "t_0289": ("这是什么意思？", ""),
+            "t_0290": ("你们", ""),
+            "t_0291": ("通过这场大胃王锦标赛", ""),
+            "t_0292": ("更加坚固、谁也无法拆散", ""),
+            "t_0293": ("获得了强力羁绊！", ""),
+        }
+        self.assertFalse(_detect_batch_shift(batch, clean_map))
+
+    def test_find_quality_defects_and_cross_batch_term_lock(self):
+        import httpx
+        from autosub.translate.api_translator import _collect_recurring_terms, _find_quality_defects, translate_tracks
+        t1 = Track("t_0001", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="いやあ余裕かなって")
+        t2 = Track("t_0002", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="困らせるのに？")
+        t3 = Track("t_0003", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="食べられるって")
+        t4 = Track("t_0004", "dialogue", 3000, 4000, (0, 0.7, 1, 0.8), jp_text="ママが前言ってた！")
+        bad_mp = {
+            "t_0001": ("いやあ余裕かなって", ""),
+            "t_0002": ("让人困扰のに？", ""),
+            "t_0003": ("妈妈以前是这么说的", ""),
+            "t_0004": ("妈妈以前是这么说的", ""),
+        }
+        defects = [t.id for t in _find_quality_defects([t1, t2, t3, t4], bad_mp)]
+        self.assertEqual(defects, ["t_0001", "t_0002", "t_0004"])
+
+        # Cross-batch term lock extracts recurring katakana/titles and injects term_refs in batch 2
+        cfg = load_profile("universal")
+        cfg.translation.batch_size = 2
+        tracks = [
+            Track("t_0001", "dialogue", 0, 1000, (0, 0.7, 1, 0.8), jp_text="ミユウが来たよ"),
+            Track("t_0002", "dialogue", 1000, 2000, (0, 0.7, 1, 0.8), jp_text="『テイペンサバイバー』やろう"),
+            Track("t_0003", "dialogue", 2000, 3000, (0, 0.7, 1, 0.8), jp_text="ミユウも『テイペンサバイバー』好き"),
+            Track("t_0004", "dialogue", 3000, 4000, (0, 0.7, 1, 0.8), jp_text="よし行こう"),
+        ]
+        terms = _collect_recurring_terms(tracks, cfg.translation.glossary)
+        self.assertIn("ミユウ", terms)
+        self.assertIn("『テイペンサバイバー』", terms)
+
+        seen_prompts: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            import json as _json
+            body = _json.loads(req.content.decode("utf-8"))
+            txt = body["contents"][0]["parts"][0]["text"]
+            seen_prompts.append(txt)
+            if "t_0003" in txt:
+                reply = '```json\n[{"id":"t_0003","cn":"美羽也喜欢《企鹅幸存者》","note":""},{"id":"t_0004","cn":"好出发吧","note":""}]\n```'
+            else:
+                reply = '```json\n[{"id":"t_0001","cn":"美羽来了哦","note":""},{"id":"t_0002","cn":"来玩《企鹅幸存者》吧","note":""}]\n```'
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]})
+
+        cli = httpx.Client(transport=httpx.MockTransport(handler))
+        translate_tracks(tracks, cfg, provider="gemini_free", api_key="TEST_KEY_8LVA", discover_models=False, http_client=cli)
+        self.assertGreaterEqual(len(seen_prompts), 2)
+        self.assertIn("本片前文已出现的专名/人名译法参考", seen_prompts[1])
+        self.assertIn("ミユウ", seen_prompts[1])
+        self.assertIn("『テイペンサバイバー』", seen_prompts[1])
+
+    def test_flag_chan_glossary_disambiguates_hametsu(self):
+        fc = load_profile("flag_chan")
+        self.assertEqual(fc.translation.glossary.get("破滅くん"), "破灭君")
+        self.assertEqual(fc.translation.glossary.get("はめっちゃん"), "破灭酱")
+        self.assertEqual(fc.translation.glossary.get("レーちゃん"), "恋酱")
+        self.assertIn("严禁把毁灭Flag反译成「前辈」", fc.translation.style_instructions)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

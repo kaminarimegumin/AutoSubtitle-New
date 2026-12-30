@@ -32,18 +32,22 @@ def export_web_prompt_pack(
     tracks: list[Track],
     cfg: ProjectConfig,
     out_path: str | Path | None = None,
+    term_refs: list[tuple[str, str, str]] | None = None,
 ) -> str:
     """Build a ready-to-paste translation prompt for ANY free web chat AI."""
     items = []
     for t in _translatable_tracks(tracks):
-        item = {
+        jp_clean = t.jp_text.replace("\\N", "\n").strip()
+        item: dict = {
             "id": t.id,
             "kind": t.kind,
             "speaker": t.speaker_style.split("#")[0] if t.speaker_style else "",
-            "jp": t.jp_text.replace("\\N", "\n").strip(),
+            "jp": jp_clean,
         }
         asr_hint = (t.asr_text or "").strip()
         is_prop_tag = "[语音疑似画面道具字]" in (t.note or "")
+        if is_prop_tag and len(jp_clean) <= 4 and not any("\u3040" <= ch <= "\u9fff" for ch in jp_clean):
+            item["screen_text"] = True
         if asr_hint and (not is_prop_tag) and (t.asr_status == "mismatch" or t.ocr_conf < 0.90):
             item["asr"] = asr_hint
         items.append(item)
@@ -58,6 +62,13 @@ def export_web_prompt_pack(
     if cfg.translation.glossary:
         pairs = "、".join(f"「{k}」→「{v}」" for k, v in cfg.translation.glossary.items())
         extra_lines.append(f"{next_idx}. 专有名词与人名对照表：{pairs}。\n")
+        next_idx += 1
+    if term_refs:
+        ref_pairs = "；".join(
+            f"「{term}」见「{jp_s[:18]}」→「{cn_s[:18]}」"
+            for term, jp_s, cn_s in term_refs[:12]
+        )
+        extra_lines.append(f"{next_idx}. 本片前文已出现的专名/人名译法参考（后续务必保持完全一致）：{ref_pairs}。\n")
         next_idx += 1
     persona_items = [
         f"{p.style_name.split('#')[0]}（{p.persona.strip()}）"
@@ -75,10 +86,10 @@ def export_web_prompt_pack(
     rules = (
         f"你是{series_label}的资深中文字幕组翻译。\n"
         "请把下面 JSON 里的外文字幕翻译成符合以下要求的中文：\n"
-        "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行或改变顺序。\n"
+        "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行、把 `id+1` 的内容提前挪到 `id` 或改变顺序；短碎片只翻自身对应分句。\n"
         f"2. 翻译风格：{style_hint}\n"
-        "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留人名/标题/标签格式。\n"
-        "4. 禁止输出字面 ` / ` 分隔符；换行适中（5 个汉字以内的短句不插 `\\N` 切碎，长句也不要硬撑一整行，在语义停顿处用 `\\N` 换行）；严格保留原文中的占位符数量（如两个「○○」不可省略为一个）以及反问、转折、感叹语气（如「のに？」「ってば」等）。\n"
+        "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留人名/标题/标签格式；带 `\"screen_text\": true` 的画面短字按字面保留，不要脑补成无关台词。\n"
+        "4. 禁止原样照抄日文或残留日文假名/助词（如「のに」「っ」「予定」等），禁止输出字面 ` / `；第一人称「ボク/俺/私」一律译作「我」，严禁脑补成「博主」等无关词；换行适中（5 个汉字以内短句不插 `\\N`），保留原文占位符数量（如两个「○○」不可省略为一个）及反问、转折、感叹语气。\n"
         "5. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
         f"{glossary_block}"
         "```json\n"
