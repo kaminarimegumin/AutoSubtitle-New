@@ -41,14 +41,15 @@ from autosub.timing.track_classifier import (
     filter_tracks_by_fingerprint,
 )
 
-_PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+]+$")
+_PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+:：/%]+$")
+_PURE_DEBRIS_PUNCT_RE = re.compile(r"^(?:[\.,\-_'\"`~^:;•●・·#]|[,\-_'\"`~^:;•●・·#]+|\.{1,2})$")
 _RHYTHM_SYM_RE = re.compile(r"^[0-9Oo〇○●•・·×✕△▽□■!！+＋\-−－=＝÷*/／<>＜＞]+$")
 _SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
 _SHORT_ASCII_ALPHA_RE = re.compile(r"^[A-Za-z]{2,4}$")
 _LANDOLT_RING_RE = re.compile(r"^[COo0c〇○●◎]+$")
 _PURE_LATIN_GIB_RE = re.compile(r"^[A-Za-z0-9\s\.\-_,:;!?'\"`~]+$")
 _SUSPECT_ELLIPSIS_MISREAD_RE = re.compile(r"^[08oO°。〇○●・･\.]{2,4}$")
-_TINY_ZERO_PROP_RE = re.compile(r"^[0oO〇○●]{2,4}$")
+_TINY_ZERO_PROP_RE = re.compile(r"^[08oO°。〇○●\.]{2,5}$")
 
 
 def _is_landolt_ring_prop(txt: str) -> bool:
@@ -85,14 +86,18 @@ def _is_tiny_concurrent_digit_glitch(tr: Track, peers: list[Track]) -> bool:
 
 
 def _is_tiny_concurrent_zero_prop(tr: Track, peers: list[Track]) -> bool:
-    """Drop tiny round-prop hallucinations ('000'/'00', e.g. pushpins) concurrent with a wide JP dialogue."""
+    """Drop tiny round/dot-digit prop hallucinations ('000'/'00'/'.88.'/'..8.') concurrent with wide JP dialogue."""
     if tr.kind != "dialogue":
         return False
-    if not _TINY_ZERO_PROP_RE.match(tr.jp_text.strip()):
+    s = tr.jp_text.strip()
+    if not _TINY_ZERO_PROP_RE.match(s) or not any(ch in "08oO〇○●" for ch in s):
         return False
     wn = tr.bbox[2] - tr.bbox[0]
     hn = tr.bbox[3] - tr.bbox[1]
-    if wn > 0.10 or hn > 0.055:
+    is_dot_digit = ("." in s) or ("8" in s)
+    max_w = 0.16 if is_dot_digit else 0.10
+    max_h = 0.048 if is_dot_digit else 0.055
+    if wn > max_w or hn > max_h:
         return False
     dur_ms = max(1, tr.end_ms - tr.start_ms)
     return any(
@@ -475,7 +480,7 @@ def dedup_contained_tracks(tracks: list[Track]) -> list[Track]:
         area_tr = tr_w * tr_h
         drop = False
         for k in kept:
-            if k.kind != tr.kind:
+            if k.kind != tr.kind and {k.kind, tr.kind} != {"dialogue", "card"}:
                 continue
             t_ov = min(tr.end_ms, k.end_ms) - max(tr.start_ms, k.start_ms)
             min_dur = max(1, min(tr.end_ms - tr.start_ms, k.end_ms - k.start_ms))
@@ -493,6 +498,11 @@ def dedup_contained_tracks(tracks: list[Track]) -> list[Track]:
             k_w = max(1e-6, k.bbox[2] - k.bbox[0])
             k_h = max(1e-6, k.bbox[3] - k.bbox[1])
             y_ov = ih / max(1e-6, min(tr_h, k_h))
+            if k.kind != tr.kind:
+                if _text_similar(k.jp_text, tr.jp_text) and _bbox_iou(k.bbox, tr.bbox) >= 0.35:
+                    drop = True
+                    break
+                continue
             if (inter / area_tr) >= 0.65:
                 drop = True
                 break
@@ -502,6 +512,140 @@ def dedup_contained_tracks(tracks: list[Track]) -> list[Track]:
         if not drop:
             kept.append(tr)
     return kept
+
+
+def dedup_scrolling_feed_tracks(tracks: list[Track], max_gap_ms: int = 5500) -> list[Track]:
+    """Deduplicate upward-scrolling narrow chat/feed bubbles while preserving the first appearance."""
+    if len(tracks) <= 1:
+        return tracks
+    ordered = sorted(tracks, key=lambda t: (t.start_ms, -t.bbox[1], t.bbox[0]))
+    hosts: list[dict] = []  # {"track": Track, "last_end_ms": int, "last_y1": float, "norm": str}
+    dropped: set[int] = set()
+    for idx, tr in enumerate(ordered):
+        if tr.kind not in ("dialogue", "note", "card"):
+            continue
+        wn = tr.bbox[2] - tr.bbox[0]
+        hn = tr.bbox[3] - tr.bbox[1]
+        if hn > 0.068 or wn > 0.50:
+            continue
+        ntr = _norm_text(tr.jp_text)
+        if len(ntr) < 3:
+            continue
+        matched_h: dict | None = None
+        for h in reversed(hosts):
+            ht: Track = h["track"]
+            if tr.start_ms > h["last_end_ms"] + max_gap_ms:
+                continue
+            # Require strict upward scroll drift from last seen position
+            if tr.bbox[1] >= h["last_y1"] - 0.015:
+                continue
+            hw = max(1e-4, ht.bbox[2] - ht.bbox[0])
+            x_ov = min(tr.bbox[2], ht.bbox[2]) - max(tr.bbox[0], ht.bbox[0])
+            if x_ov < 0.55 * min(wn, hw):
+                continue
+            hn_txt = h["norm"]
+            sim_ok = (ntr == hn_txt) or (
+                min(len(ntr), len(hn_txt)) >= 4
+                and difflib.SequenceMatcher(None, ntr, hn_txt).ratio() >= 0.80
+            )
+            if sim_ok:
+                matched_h = h
+                break
+        if matched_h is not None:
+            matched_h["last_end_ms"] = max(matched_h["last_end_ms"], tr.end_ms)
+            matched_h["last_y1"] = min(matched_h["last_y1"], tr.bbox[1])
+            ht = matched_h["track"]
+            if tr.ocr_conf > ht.ocr_conf + 0.05 and len(tr.jp_text.strip()) >= len(ht.jp_text.strip()):
+                ht.jp_text = tr.jp_text
+                ht.ocr_conf = tr.ocr_conf
+            # Prefer dialogue over note for first-appearance chat bubble if it ever stayed on screen
+            if ht.kind == "note" and tr.kind == "dialogue":
+                ht.kind = "dialogue"
+            dropped.add(idx)
+        else:
+            hosts.append({"track": tr, "last_end_ms": tr.end_ms, "last_y1": tr.bbox[1], "norm": ntr})
+
+    kept = [t for i, t in enumerate(ordered) if i not in dropped]
+    # Also cap lingering scroll hosts (> 4500ms) when newer bubbles appear in the same horizontal column
+    for tr in kept:
+        if tr.kind not in ("dialogue", "note") or (tr.end_ms - tr.start_ms) <= 4500:
+            continue
+        wn = tr.bbox[2] - tr.bbox[0]
+        hn = tr.bbox[3] - tr.bbox[1]
+        if hn > 0.068 or wn > 0.50:
+            continue
+        for o in kept:
+            if o is tr or o.start_ms <= tr.start_ms + 1800 or o.start_ms >= tr.end_ms:
+                continue
+            ow = max(1e-4, o.bbox[2] - o.bbox[0])
+            if (min(tr.bbox[2], o.bbox[2]) - max(tr.bbox[0], o.bbox[0])) >= 0.55 * min(wn, ow):
+                if abs(o.bbox[1] - tr.bbox[1]) <= 0.08:
+                    tr.end_ms = min(tr.end_ms, o.start_ms + 80)
+                    break
+    return kept
+
+
+def absorb_occluded_board_fragments(tracks: list[Track]) -> list[Track]:
+    """Drop short partial-text remnants emitted when an upper static board gets occluded by concurrent bubbles."""
+    if len(tracks) <= 1:
+        return tracks
+    dropped: set[int] = set()
+    for i, b in enumerate(tracks):
+        if b.kind not in ("dialogue", "note", "card"):
+            continue
+        nb = _norm_text(b.jp_text)
+        if not nb or len(nb) > 4:
+            continue
+        bh = max(1e-4, b.bbox[3] - b.bbox[1])
+        is_remnant = False
+        for j, a in enumerate(tracks):
+            if j == i or a.kind not in ("dialogue", "note", "card"):
+                continue
+            na = _norm_text(a.jp_text)
+            if len(na) < len(nb) + 1 or nb == na or nb not in na:
+                continue
+            if (a.end_ms - a.start_ms) < 500:
+                continue
+            if not (-220 <= (b.start_ms - a.end_ms) <= 260):
+                continue
+            ah = max(1e-4, a.bbox[3] - a.bbox[1])
+            iy = max(0.0, min(b.bbox[3], a.bbox[3]) - max(b.bbox[1], a.bbox[1]))
+            uy = max(1e-4, max(b.bbox[3], a.bbox[3]) - min(b.bbox[1], a.bbox[1]))
+            ix = max(0.0, min(b.bbox[2], a.bbox[2]) - max(b.bbox[0], a.bbox[0]))
+            if (iy / uy) >= 0.45 and ix > 0.0:
+                is_remnant = True
+                break
+        if not is_remnant:
+            continue
+        has_concurrent = any(
+            k is not b and k.kind in ("dialogue", "note", "card")
+            and k.start_ms < b.end_ms - 80 and b.start_ms < k.end_ms - 80
+            and abs(0.5 * (k.bbox[1] + k.bbox[3]) - 0.5 * (b.bbox[1] + b.bbox[3])) > 0.08
+            for k in tracks
+        )
+        if has_concurrent:
+            dropped.add(i)
+    return [t for i, t in enumerate(tracks) if i not in dropped]
+
+
+def promote_horizontal_static_top_banners(tracks: list[Track], is_vertical: bool) -> list[Track]:
+    """Reclassify long static top-band horizontal overlays overlapping >=2 lower dialogues as `note`."""
+    if is_vertical:
+        return tracks
+    lower_dlgs = [t for t in tracks if t.kind == "dialogue" and 0.5 * (t.bbox[1] + t.bbox[3]) >= 0.55]
+    for tr in tracks:
+        if tr.kind != "dialogue":
+            continue
+        yc = 0.5 * (tr.bbox[1] + tr.bbox[3])
+        if yc >= 0.22 or (tr.end_ms - tr.start_ms) < 4500:
+            continue
+        ov_cnt = sum(
+            1 for d in lower_dlgs
+            if d is not tr and (min(tr.end_ms, d.end_ms) - max(tr.start_ms, d.start_ms)) >= 200
+        )
+        if ov_cnt >= 2:
+            tr.kind = "note"
+    return tracks
 
 
 def absorb_fade_tail_ghosts(tracks: list[Track]) -> list[Track]:
@@ -632,7 +776,17 @@ def _same_track_match(
     h_ratio = min(ah, nh) / max(ah, nh)
 
     if active.kind != kind:
-        # Allow fade-out continuity only when an active card/title dims and flips kind to dialogue.
+        # Allow fade-out continuity AND dialogue<->card kind flicker on the same box.
+        if (
+            {active.kind, kind} == {"dialogue", "card"}
+            and iou >= 0.55
+            and w_ratio >= 0.80
+            and h_ratio >= 0.72
+        ):
+            if active.color.mode != "uncolored" and color.mode != "uncolored":
+                if hue_diff_deg(active.color.hue_deg, color.hue_deg) > cfg.timing.color_split_hue_deg:
+                    return False
+            return _gray_shift_ncc(active.last_thumb, thumb_gray, max_shift=3) >= 0.68
         if (
             active.kind in ("card", "title")
             and kind == "dialogue"
@@ -952,17 +1106,23 @@ def _finalize_track(at: _ActiveTrack, fps: float, step_ms: int) -> Track:
     )
 
 
-def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> list[Track]:
+def merge_split_same_text_tracks(
+    tracks: list[Track],
+    max_gap_ms: int = 300,
+    card_keywords: list[str] | tuple[str, ...] = (),
+) -> list[Track]:
     """Stitch fragmented consecutive tracks on the same row with identical normalized OCR text."""
     if len(tracks) <= 1:
         return tracks
-    tracks_s = sorted(tracks, key=lambda t: (t.kind, t.start_ms, t.bbox[1]))
+    tracks_s = sorted(tracks, key=lambda t: (t.start_ms, t.bbox[1], t.kind))
     merged: list[Track] = []
     for tr in tracks_s:
         hit: Track | None = None
         hit_contained = False
         for prev in reversed(merged):
-            if prev.kind != tr.kind:
+            same_kind = prev.kind == tr.kind
+            dc_pair = {prev.kind, tr.kind} == {"dialogue", "card"}
+            if not (same_kind or dc_pair):
                 continue
             gap = tr.start_ms - prev.end_ms
             if gap > max_gap_ms:
@@ -974,6 +1134,10 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
             if abs(py - ty) > 0.65 * ph:
                 continue
             if _text_similar(prev.jp_text, tr.jp_text):
+                if dc_pair:
+                    ix = max(0.0, min(prev.bbox[2], tr.bbox[2]) - max(prev.bbox[0], tr.bbox[0]))
+                    if ix <= 0.0:
+                        continue
                 is_contained_same_box = (
                     tr.start_ms >= prev.start_ms - 120
                     and tr.end_ms <= prev.end_ms + 120
@@ -983,6 +1147,7 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
                 # and titles/cards that can fade/shift color at their tail).
                 if (
                     not is_contained_same_box
+                    and not dc_pair
                     and prev.kind not in ("title", "card")
                     and prev.color_mode != "uncolored"
                     and tr.color_mode != "uncolored"
@@ -997,6 +1162,9 @@ def merge_split_same_text_tracks(tracks: list[Track], max_gap_ms: int = 300) -> 
             hit.start_ms = min(hit.start_ms, tr.start_ms)
             hit.end_ms = max(hit.end_ms, tr.end_ms)
             hit.obs_count += tr.obs_count
+            if {hit.kind, tr.kind} == {"dialogue", "card"}:
+                has_kw = any(kw in hit.jp_text or kw in tr.jp_text for kw in card_keywords)
+                hit.kind = "card" if has_kw else "dialogue"
             should_replace = (
                 (not hit_contained and tr.ocr_conf > hit.ocr_conf)
                 or (hit_contained and tr.obs_count > prev_obs and tr.ocr_conf > hit.ocr_conf)
@@ -1967,7 +2135,7 @@ def run_det_track(
     filtered: list[Track] = []
     for tr in prelim:
         txt = tr.jp_text.strip()
-        if tr.kind in ("dialogue", "title", "note") and _is_landolt_ring_prop(txt):
+        if tr.kind in ("dialogue", "title", "note") and (_PURE_DEBRIS_PUNCT_RE.match(txt) or _is_landolt_ring_prop(txt)):
             decor_box_count += 1
             continue
         if tr.kind == "dialogue" and _pure_ui_op_re.match(txt) and (tr.color_mode == "uncolored" or len(txt) == 1):
@@ -2052,9 +2220,12 @@ def run_det_track(
             t.kind = "card"
 
     # Timing polish pipeline + series-configurable color consistency / exact direct sampling
-    polished = filtered if cfg.timing.skip_rec else merge_split_same_text_tracks(filtered, max_gap_ms=300)
+    polished = filtered if cfg.timing.skip_rec else merge_split_same_text_tracks(filtered, max_gap_ms=300, card_keywords=card_kws)
     polished = dedup_contained_tracks(polished)
     polished = absorb_fade_tail_ghosts(polished)
+    polished = absorb_occluded_board_fragments(polished)
+    polished = dedup_scrolling_feed_tracks(polished)
+    polished = promote_horizontal_static_top_banners(polished, is_vertical=cfg.is_vertical)
     shake_absorbed = 0
     if not cfg.timing.skip_rec:
         polished, shake_absorbed = consolidate_shaking_fragments(polished)

@@ -410,7 +410,14 @@ def build_video_style_fingerprint(tracks: list[Track]) -> VideoStyleFingerprint:
             is_centered_style=True,
             total_dialogue=0,
         )
-    ycs = sorted(0.5 * (t.bbox[1] + t.bbox[3]) for t in dlg)
+    cjk_dlg = [
+        t for t in dlg
+        if any("\u3040" <= ch <= "\u9fff" for ch in (t.jp_text or ""))
+        and (t.bbox[2] - t.bbox[0]) >= 0.14
+        and (t.bbox[3] - t.bbox[1]) >= 0.035
+    ]
+    y_source = cjk_dlg if len(cjk_dlg) >= 3 else dlg
+    ycs = sorted(0.5 * (t.bbox[1] + t.bbox[3]) for t in y_source)
     clusters: list[list[float]] = []
     for y in ycs:
         hit = next((c for c in clusters if abs(y - float(np.median(c))) <= 0.06), None)
@@ -507,6 +514,61 @@ def filter_tracks_by_fingerprint(
         edge_d = min(x1, 1.0 - x2, y1, 1.0 - y2)
         f_edge = max(0.0, min(1.0, edge_d / 0.05))
         f_ocr = 0.85 if skip_rec else max(0.0, min(1.0, float(tr.ocr_conf)))
+
+        # Universal prop guards: drop tiny/narrow/off-band non-dialogue props overlapping real CJK dialogue.
+        if not skip_rec:
+            txt_s = (tr.jp_text or "").strip()
+            has_cjk = any("\u3040" <= ch <= "\u9fff" for ch in txt_s)
+            wn = max(0.005, x2 - x1)
+            need_ov = max(120, int(0.50 * max(1, dur_ms)))
+
+            def _union_ov_ms(peers: list[Track]) -> int:
+                ivs = sorted(
+                    (max(tr.start_ms, o.start_ms), min(tr.end_ms, o.end_ms))
+                    for o in peers
+                    if min(tr.end_ms, o.end_ms) > max(tr.start_ms, o.start_ms)
+                )
+                if not ivs:
+                    return 0
+                cur_s, cur_e = ivs[0]
+                tot = 0
+                for s, e in ivs[1:]:
+                    if s <= cur_e:
+                        cur_e = max(cur_e, e)
+                    else:
+                        tot += cur_e - cur_s
+                        cur_s, cur_e = s, e
+                return tot + (cur_e - cur_s)
+
+            wide_peers = [
+                o for o in dlg
+                if o is not tr
+                and any("\u3040" <= ch <= "\u9fff" for ch in (o.jp_text or ""))
+                and (o.bbox[2] - o.bbox[0]) >= 0.22
+                and ((o.bbox[3] - o.bbox[1]) / max(1, (o.jp_text or "").count("\\N") + 1)) >= 0.70 * fp.median_hn
+            ]
+            peak_peers = [
+                o for o in dlg
+                if o is not tr
+                and any("\u3040" <= ch <= "\u9fff" for ch in (o.jp_text or ""))
+                and min(abs(0.5 * (o.bbox[1] + o.bbox[3]) - p) for p in fp.y_peaks) <= 0.06
+            ]
+            ov_wide_cjk = _union_ov_ms(wide_peers) >= need_ov
+            ov_peak_cjk = _union_ov_ms(peak_peers) >= need_ov
+            if per_line_hn < 0.50 * fp.median_hn and hn < 0.044 and ov_wide_cjk:
+                dropped += 1
+                continue
+            if wn < 0.055 and abs(xc - fp.center_x_mean) > 0.14 and (dur_ms >= 1200 or ov_wide_cjk):
+                dropped += 1
+                continue
+            if (
+                dist_y > 0.08
+                and (per_line_hn < 0.72 * fp.median_hn or (not has_cjk and len(txt_s) <= 3 and abs(xc - fp.center_x_mean) > 0.14))
+                and ov_peak_cjk
+                and (not has_cjk or (len(txt_s) <= 4 and any(ch.isdigit() or ch.isascii() for ch in txt_s)))
+            ):
+                dropped += 1
+                continue
 
         score = score_box_subtitle(
             BoxFeatures(

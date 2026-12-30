@@ -3516,5 +3516,74 @@ class TestBlind30M1Fixes(unittest.TestCase):
         self.assertFalse(_should_keep_asr_segment(0.10, -1.20))
 
 
+class TestBlind30M2Fixes(unittest.TestCase):
+    def test_pure_num_timer_and_debris_punct_regex(self):
+        from autosub.timing.det_track import _PURE_NUM_RE, _PURE_DEBRIS_PUNCT_RE
+        for s in ("04:23", "4:22", "01:10", "04:23 5879", "100%"):
+            self.assertTrue(_PURE_NUM_RE.match(s), s)
+        for s in (".", "..", "#", "-"):
+            self.assertTrue(_PURE_DEBRIS_PUNCT_RE.match(s), s)
+        for keep in ("…", "...", "！？", "?", "！"):
+            self.assertFalse(_PURE_DEBRIS_PUNCT_RE.match(keep), keep)
+
+    def test_dot_digit_prop_filter(self):
+        from autosub.timing.det_track import _is_tiny_concurrent_zero_prop
+        host = Track("h", "dialogue", 7800, 9000, (0.10, 0.70, 0.90, 0.79), jp_text="ちゃんと食べなさい!")
+        p1 = Track("p1", "dialogue", 7917, 8125, (0.354, 0.612, 0.488, 0.647), jp_text=".88.")
+        p2 = Track("p2", "dialogue", 7958, 8667, (0.366, 0.610, 0.489, 0.644), jp_text="..8.")
+        self.assertTrue(_is_tiny_concurrent_zero_prop(p1, [host, p1, p2]))
+        self.assertTrue(_is_tiny_concurrent_zero_prop(p2, [host, p1, p2]))
+
+    def test_scrolling_feed_dedup_collapses_chain(self):
+        from autosub.timing.det_track import dedup_scrolling_feed_tracks
+        chain = [
+            Track("c1", "dialogue", 256500, 259000, (0.333, 0.807, 0.578, 0.844), jp_text="出口を探しながら、見つけたことが"),
+            Track("c2", "dialogue", 259067, 261400, (0.333, 0.721, 0.579, 0.763), jp_text="出口を探しながら、見つけたことが"),
+            Track("c3", "note", 265633, 267200, (0.333, 0.389, 0.578, 0.427), jp_text="出口を探しながら、見つけたことが"),
+            Track("c4", "note", 267300, 269767, (0.332, 0.219, 0.579, 0.263), jp_text="出口を探しながら、見つけたことが"),
+            Track("c5", "dialogue", 269833, 271733, (0.333, 0.120, 0.579, 0.177), jp_text="出口を探しながら、見つけたことが"),
+        ]
+        out = dedup_scrolling_feed_tracks(chain)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].id, "c1")
+
+    def test_card_dialogue_flicker_merge_and_occluded_fragment_absorb(self):
+        from autosub.timing.det_track import absorb_occluded_board_fragments, merge_split_same_text_tracks
+        t1 = Track("t1", "dialogue", 21958, 22292, (0.181, 0.624, 0.810, 0.695), jp_text="チーズバーガー2つ", ocr_conf=1.0)
+        t2 = Track("t2", "card", 22125, 23958, (0.180, 0.616, 0.834, 0.704), jp_text="チーズバーガー2つ", ocr_conf=0.99)
+        t3 = Track("t3", "dialogue", 23792, 24167, (0.189, 0.626, 0.808, 0.690), jp_text="チーズバーガー2つ", ocr_conf=1.0)
+        merged = merge_split_same_text_tracks([t1, t2, t3])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].kind, "dialogue")
+
+        board = Track("b", "dialogue", 9750, 11290, (0.30, 0.16, 0.70, 0.22), jp_text="鍋に具は？")
+        remnant = Track("r", "dialogue", 11290, 13200, (0.45, 0.16, 0.55, 0.22), jp_text="具")
+        bubble = Track("u", "dialogue", 11290, 12250, (0.20, 0.60, 0.80, 0.68), jp_text="「肉！」")
+        kept = absorb_occluded_board_fragments([board, remnant, bubble])
+        self.assertEqual([t.id for t in kept], ["b", "u"])
+
+    def test_promote_horizontal_static_top_banner_and_fingerprint_prop_guards(self):
+        from autosub.timing.det_track import promote_horizontal_static_top_banners
+        from autosub.timing.track_classifier import filter_tracks_by_fingerprint
+        banner = Track("bn", "dialogue", 209917, 226375, (0.306, 0.034, 0.984, 0.109), jp_text="新曲配信中")
+        d1 = Track("d1", "dialogue", 210667, 211417, (0.40, 0.75, 0.93, 0.98), jp_text="くらくらくら")
+        d2 = Track("d2", "dialogue", 214292, 215542, (0.12, 0.71, 0.86, 0.98), jp_text="歌にしちゃお")
+        promote_horizontal_static_top_banners([banner, d1, d2], is_vertical=False)
+        self.assertEqual(banner.kind, "note")
+
+        cfg = load_profile("hunxue_wanshiwu", orientation="vertical")
+        base_dlgs = [
+            Track(f"m{i}", "dialogue", i * 1000, i * 1000 + 900, (0.20, 0.65, 0.80, 0.73), jp_text=f"正常なセリフ{i}", ocr_conf=0.98)
+            for i in range(6)
+        ]
+        prop_small = Track("ps", "dialogue", 1000, 1900, (0.535, 0.483, 0.605, 0.506), jp_text="にんじん", ocr_conf=0.91)
+        prop_narrow = Track("pn", "dialogue", 2000, 5000, (0.288, 0.667, 0.319, 0.728), jp_text="心S", ocr_conf=0.87)
+        prop_offband = Track("po", "dialogue", 3000, 3900, (0.371, 0.517, 0.661, 0.572), jp_text="SoftCreen", ocr_conf=0.93)
+        kept, dropped = filter_tracks_by_fingerprint(base_dlgs + [prop_small, prop_narrow, prop_offband], cfg)
+        ids = {t.id for t in kept}
+        self.assertEqual(dropped, 3)
+        self.assertFalse({"ps", "pn", "po"} & ids)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
