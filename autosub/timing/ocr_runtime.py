@@ -236,6 +236,7 @@ def apply_hardware_preset(
             new_cfg.timing.device = backend
             new_cfg.timing.det_limit_side_len = 960
             new_cfg.timing.sample_fps = 5.0
+            new_cfg.timing.enable_keyframe_skip = False
             new_cfg.timing.rec_model = default_rec_model(prefer_small=False)
             new_cfg.timing.rec_recheck_conf = 0.92
             new_cfg.timing.secondary_rec_conf = 0.84
@@ -254,6 +255,8 @@ def apply_hardware_preset(
         fallback_to_cpu = True
 
     new_cfg.timing.device = "cpu"
+    new_cfg.timing.enable_keyframe_skip = True
+    new_cfg.timing.keyframe_heartbeat = min(max(1, int(new_cfg.timing.keyframe_heartbeat)), 1)
     if cpu_high_accuracy:
         new_cfg.timing.det_limit_side_len = 768
         new_cfg.timing.sample_fps = 4.0

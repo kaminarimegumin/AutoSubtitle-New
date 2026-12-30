@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import re
 import time
@@ -27,7 +28,13 @@ from autosub.core.color import (
     stabilize_video_speaker_colors,
 )
 from autosub.core.models import DetBox, Track, TrackKind
-from autosub.core.video_io import FrameRingBuffer, RawFrameWindow, iter_video_frames, probe_video
+from autosub.core.video_io import (
+    FrameRingBuffer,
+    RawFrameWindow,
+    decode_frame_ffmpeg_exact,
+    iter_video_frames,
+    probe_video,
+)
 from autosub.timing.ocr_runtime import (
     OcrCache,
     OnnxDetector,
@@ -754,6 +761,64 @@ def _gray_shift_ncc(a: np.ndarray, b: np.ndarray, max_shift: int = 3) -> float:
     return val if np.isfinite(val) else 0.0
 
 
+def _aligned_glyph_edge_similarity(
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    max_shift: int = 4,
+) -> tuple[float, float, float]:
+    """Shift-aligned (g_ncc, sobel_grad_ncc, min_slice_grad_ncc) for flat/zero-halo subtitles.
+
+    Uses un-dilated Sobel gradient correlation + grayscale NCC + 4-slice minimum correlation
+    so moving backgrounds keep matching while dense Japanese text swaps and 1-char edits split cleanly.
+    """
+    if crop_a is None or crop_b is None or crop_a.size == 0 or crop_b.size == 0:
+        return 0.0, 0.0, 0.0
+    ha, wa = crop_a.shape[:2]
+    hb, wb = crop_b.shape[:2]
+    if ha < 8 or wa < 8 or hb < 8 or wb < 8:
+        return 0.0, 0.0, 0.0
+    th = min(48, max(24, min(ha, hb)))
+    tw = min(220, max(24, int(round(min(wa / max(1, ha), wb / max(1, hb)) * th))))
+    a = cv2.resize(crop_a, (tw, th), interpolation=cv2.INTER_AREA)
+    b = cv2.resize(crop_b, (tw, th), interpolation=cv2.INTER_AREA)
+    ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if float(ga.std()) < 1e-3 or float(gb.std()) < 1e-3:
+        return 0.0, 0.0, 0.0
+    pad_gb = cv2.copyMakeBorder(gb, max_shift, max_shift, max_shift, max_shift, cv2.BORDER_REPLICATE)
+    _, g_ncc, _, loc = cv2.minMaxLoc(cv2.matchTemplate(pad_gb, ga, cv2.TM_CCOEFF_NORMED))
+    dx = loc[0] - max_shift
+    dy = loc[1] - max_shift
+    sobel_a = np.hypot(cv2.Sobel(ga, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(ga, cv2.CV_32F, 0, 1, ksize=3))
+    sobel_b = np.hypot(cv2.Sobel(gb, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gb, cv2.CV_32F, 0, 1, ksize=3))
+    if float(sobel_a.std()) < 1e-3 or float(sobel_b.std()) < 1e-3:
+        return float(g_ncc) if np.isfinite(g_ncc) else 0.0, 0.0, 0.0
+    pad_sb = cv2.copyMakeBorder(sobel_b, max_shift, max_shift, max_shift, max_shift, cv2.BORDER_CONSTANT, value=0.0)
+    _, grad_ncc, _, _ = cv2.minMaxLoc(cv2.matchTemplate(pad_sb, sobel_a, cv2.TM_CCOEFF_NORMED))
+    ax1, ay1 = max(0, -dx), max(0, -dy)
+    ax2, ay2 = min(tw, tw - dx), min(th, th - dy)
+    bx1, by1 = max(0, dx), max(0, dy)
+    bx2, by2 = min(tw, tw + dx), min(th, th + dy)
+    if ax2 - ax1 < 12 or ay2 - ay1 < 10:
+        return 0.0, 0.0, 0.0
+    sa_ov = sobel_a[ay1:ay2, ax1:ax2]
+    sb_ov = sobel_b[by1:by2, bx1:bx2]
+    ov_w = ax2 - ax1
+    n_slices = 4 if ov_w >= 48 else (2 if ov_w >= 24 else 1)
+    min_gsl = 1.0
+    for s_i in range(n_slices):
+        sx1 = int(s_i * ov_w / n_slices)
+        sx2 = int((s_i + 1) * ov_w / n_slices)
+        p1, p2 = sa_ov[:, sx1:sx2], sb_ov[:, sx1:sx2]
+        if float(p1.std()) > 5.0 and float(p2.std()) > 5.0:
+            v = float(np.corrcoef(p1.ravel(), p2.ravel())[0, 1])
+            if np.isfinite(v):
+                min_gsl = min(min_gsl, v)
+    g_out = float(g_ncc) if np.isfinite(g_ncc) else 0.0
+    s_out = float(grad_ncc) if np.isfinite(grad_ncc) else 0.0
+    return g_out, s_out, min_gsl
+
+
 def _same_track_match(
     active: "_ActiveTrack",
     norm_box: tuple[float, float, float, float],
@@ -763,6 +828,7 @@ def _same_track_match(
     color: ColorResult,
     cfg: ProjectConfig,
     shake_ncc_thresh: float = 0.64,
+    crop_bgr: np.ndarray | None = None,
 ) -> bool:
     iou = _bbox_iou(active.last_norm_box, norm_box)
     axc = 0.5 * (active.last_norm_box[0] + active.last_norm_box[2])
@@ -839,13 +905,34 @@ def _same_track_match(
         if not (a_flat or b_flat):
             ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
             if ncc_sim >= 0.50:
-                return True
+                if cfg.classifier.require_white_halo:
+                    return True
+                # Guard non-white-halo profiles against static bright white walls fooling halo IoU/NCC.
+                if active.last_crop is not None and crop_bgr is not None:
+                    g_ncc, grad_ncc, min_gsl = _aligned_glyph_edge_similarity(active.last_crop, crop_bgr, max_shift=4)
+                    if g_ncc >= 0.65 and grad_ncc >= 0.55 and min_gsl >= 0.42:
+                        return True
+                    return False
+                if _gray_shift_ncc(active.last_thumb, thumb_gray, max_shift=4) >= 0.68:
+                    return True
+                return False
             # Card/white-halo text clearly changed despite high white-area IoU -> force split!
             return False
         # Flat zero-halo thumbs (no white outline) must pass stricter grayscale similarity
         # checks so same-row swaps on dark/colored outlines never bleed together.
+        # Under moving backgrounds, allow continuation ONLY when shift-aligned glyph edges
+        # and every horizontal slice match tightly (rejects global swaps and local 1-char edits).
         g_diff = float(np.mean(cv2.absdiff(active.last_thumb, thumb_gray)))
         if g_diff > cfg.timing.pixel_split_diff * 0.55:
+            if (
+                w_ratio >= 0.90
+                and h_ratio >= 0.85
+                and active.last_crop is not None
+                and crop_bgr is not None
+            ):
+                g_ncc, grad_ncc, min_gsl = _aligned_glyph_edge_similarity(active.last_crop, crop_bgr, max_shift=4)
+                if g_ncc >= 0.65 and grad_ncc >= 0.55 and min_gsl >= 0.42:
+                    return True
             return False
         af = active.last_thumb.astype(np.float32)
         bf = thumb_gray.astype(np.float32)
@@ -857,11 +944,19 @@ def _same_track_match(
         return True
 
     # Anti-shake match (Experiment 1: POS 0.674..0.891 vs NEG 28/28 max=0.618 -> thresh=0.64)
+    # Guard non-white-halo profiles against static bright white backgrounds fooling _halo_shift_sim.
     if shake_geom_ok:
         if ncc_sim < 0.0:
             ncc_sim = _halo_shift_sim(active.last_halo, thumb_halo, max_shift=4)
         if ncc_sim >= shake_ncc_thresh:
-            return True
+            if cfg.classifier.require_white_halo:
+                return True
+            if active.last_crop is not None and crop_bgr is not None:
+                g_ncc, grad_ncc, min_gsl = _aligned_glyph_edge_similarity(active.last_crop, crop_bgr, max_shift=4)
+                if g_ncc >= 0.65 and grad_ncc >= 0.55 and min_gsl >= 0.42:
+                    return True
+            elif _gray_shift_ncc(active.last_thumb, thumb_gray, max_shift=4) >= 0.68:
+                return True
 
     # Zoom-in onset match (uncolored white card/title popping from smaller to full size, e.g. ギリシャ 66.54->66.75)
     if (
@@ -972,6 +1067,7 @@ class _ActiveTrack:
     boxes_accum: list[tuple[float, float, float, float]] = field(default_factory=list)
     refined_start_fidx: int | None = None
     refined_end_fidx: int | None = None
+    last_crop: np.ndarray | None = None
 
     def add_sharp_crop(self, sharp: float, crop: np.ndarray, max_keep: int = 5) -> None:
         self.top_crops.append((sharp, crop))
@@ -1599,6 +1695,218 @@ def _zone_halo_mask(bgr: np.ndarray, y_lo: float, y_hi: float) -> np.ndarray:
     return ((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 205)).astype(np.uint8)
 
 
+def _zone_gray_thumb(bgr: np.ndarray, y_lo: float, y_hi: float) -> np.ndarray:
+    """Fast grayscale thumb over dialogue band (dual-channel skip guard for non-white-halo subtitles)."""
+    h, w = bgr.shape[:2]
+    ry1 = max(0, int(h * y_lo))
+    ry2 = min(h, int(h * y_hi))
+    if ry2 - ry1 < 8:
+        return np.zeros((32, 64), dtype=np.uint8)
+    roi = bgr[ry1:ry2, int(w * 0.03):int(w * 0.97)]
+    small = cv2.resize(roi, (240, 120), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+
+def _stitch_adjacent_dialogue_shards(
+    tracks: list[Track],
+    at_by_id: dict[str, _ActiveTrack],
+    max_gap_ms: int = 200,
+    min_iou: float = 0.75,
+) -> list[Track]:
+    """Narrow pre-fingerprint stitcher for strictly adjacent identical-text dialogue shards.
+
+    Prevents obs=1 jitter fragments from being prematurely dropped by fingerprint duration scoring
+    while refusing cross-kind merges, A->B->A skips, 1-char edits, or spatially shifted repeats.
+    """
+    if len(tracks) <= 1:
+        return tracks
+    ordered = sorted(tracks, key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
+    merged: list[Track] = []
+    for cur in ordered:
+        norm_cur = _norm_text(cur.jp_text)
+        if cur.kind != "dialogue" or not norm_cur:
+            merged.append(cur)
+            continue
+        hit: Track | None = None
+        for prev in reversed(merged):
+            if prev.kind != "dialogue":
+                continue
+            gap = cur.start_ms - prev.end_ms
+            if gap > max_gap_ms:
+                break
+            if gap < 0:
+                continue
+            norm_prev = _norm_text(prev.jp_text)
+            if norm_prev != norm_cur:
+                # Never skip across an intervening different dialogue line (forbids A->B->A).
+                if prev.end_ms - 40 <= cur.start_ms <= prev.end_ms + max_gap_ms:
+                    break
+                continue
+            if _bbox_iou(prev.bbox, cur.bbox) < min_iou:
+                continue
+            if prev.color_mode != "uncolored" and cur.color_mode != "uncolored":
+                if cie_delta_e(hex_to_rgb(prev.color_hex), hex_to_rgb(cur.color_hex)) > 22.0:
+                    continue
+            hit = prev
+            break
+        if hit is not None:
+            prev_at = at_by_id.get(hit.id)
+            cur_at = at_by_id.get(cur.id)
+            prev_sharp = prev_at.best_sharpness if prev_at is not None else -1.0
+            cur_sharp = cur_at.best_sharpness if cur_at is not None else -1.0
+            hit.start_ms = min(hit.start_ms, cur.start_ms)
+            hit.end_ms = max(hit.end_ms, cur.end_ms)
+            hit.obs_count += cur.obs_count
+            if (cur.ocr_conf, cur_sharp) > (hit.ocr_conf, prev_sharp):
+                hit.jp_text = cur.jp_text
+                hit.ocr_conf = cur.ocr_conf
+                hit.rep_frame_idx = cur.rep_frame_idx
+                hit.bbox = cur.bbox
+                hit.color_hex = cur.color_hex
+                hit.color_mode = cur.color_mode
+                hit.outline_hex = cur.outline_hex
+                hit.halo_hex = cur.halo_hex
+                hit.color_conf = cur.color_conf
+                hit.speaker_style = cur.speaker_style
+                if cur_at is not None:
+                    at_by_id[hit.id] = cur_at
+        else:
+            merged.append(cur)
+    return merged
+
+
+def _refine_cluster_colors_ffmpeg(
+    tracks: list[Track],
+    video_path: Path,
+    meta,
+    cfg: ProjectConfig,
+    at_by_id: dict[str, _ActiveTrack],
+) -> tuple[int, float]:
+    """Refine final speaker cluster colors using exact ffmpeg BT.709 decoded representative frames.
+
+    Eliminates residual OpenCV 255-clipping on ultra-bright neon greens/cyans while guarding
+    against ±1-frame cut-boundary seek drift.
+    """
+    t0 = time.perf_counter()
+    if (
+        meta.color_matrix != "bt709"
+        or cfg.color_policy == "monochrome"
+        or not video_path.exists()
+        or meta.width <= 0
+        or meta.height <= 0
+        or meta.fps <= 0
+    ):
+        return 0, 0.0
+
+    by_style: dict[str, list[Track]] = {}
+    for tr in tracks:
+        if (
+            tr.kind in ("dialogue", "card")
+            and tr.color_mode != "uncolored"
+            and tr.speaker_style
+            and tr.speaker_style != "原文同色#正文#1"
+        ):
+            by_style.setdefault(tr.speaker_style, []).append(tr)
+    if not by_style:
+        return 0, round(time.perf_counter() - t0, 3)
+
+    cluster_reps: dict[str, list[Track]] = {}
+    needed_fidxs: set[int] = set()
+    for style, grp in by_style.items():
+        cands = [t for t in grp if t.rep_frame_idx >= 0]
+        if not cands:
+            continue
+        cands.sort(key=lambda t: (t.color_conf, t.obs_count), reverse=True)
+        chosen = cands[:3]
+        cluster_reps[style] = chosen
+        for t in chosen:
+            needed_fidxs.add(int(t.rep_frame_idx))
+
+    if not needed_fidxs:
+        return 0, round(time.perf_counter() - t0, 3)
+
+    def _decode(fi: int) -> tuple[int, np.ndarray | None]:
+        return fi, decode_frame_ffmpeg_exact(
+            video_path, fi, meta.width, meta.height, meta.fps, timeout=15
+        )
+
+    decoded: dict[int, np.ndarray] = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for fi, frame in ex.map(_decode, sorted(needed_fidxs)):
+            if frame is not None and frame.shape[:2] == (meta.height, meta.width):
+                decoded[fi] = frame
+
+    if not decoded:
+        return 0, round(time.perf_counter() - t0, 3)
+
+    refined_count = 0
+    pal = cfg.palette if cfg.color_policy == "palette" else []
+    rescues = cfg.hue_rescues if cfg.color_policy == "palette" else []
+    color_remaps: dict[str, tuple[str, str, str]] = {}  # old_hex -> (new_hex, new_outline, new_mode)
+
+    for style, reps in cluster_reps.items():
+        ff_crops: list[np.ndarray] = []
+        for tr in reps:
+            frame = decoded.get(int(tr.rep_frame_idx))
+            if frame is None:
+                continue
+            bx = DetBox(
+                x1=tr.bbox[0] * meta.width,
+                y1=tr.bbox[1] * meta.height,
+                x2=tr.bbox[2] * meta.width,
+                y2=tr.bbox[3] * meta.height,
+            )
+            ff_crop = _crop_box(frame, bx, pad=3)
+            if ff_crop is None or ff_crop.size == 0 or ff_crop.shape[0] < 8 or ff_crop.shape[1] < 8:
+                continue
+            at = at_by_id.get(tr.id)
+            if at is not None and at.best_crop is not None and at.best_crop.size > 0:
+                cv_h, cv_w = at.best_crop.shape[:2]
+                ff_h, ff_w = ff_crop.shape[:2]
+                if abs(ff_h - cv_h) > 6 or abs(ff_w - cv_w) > 6:
+                    continue
+                mean_cv = float(cv2.cvtColor(at.best_crop, cv2.COLOR_BGR2GRAY).mean())
+                mean_ff = float(cv2.cvtColor(ff_crop, cv2.COLOR_BGR2GRAY).mean())
+                if abs(mean_ff - mean_cv) > 30.0:
+                    continue
+            ff_crops.append(ff_crop)
+        if not ff_crops:
+            continue
+        ff_res = extract_track_color_multiframe(
+            ff_crops, pal, max_delta_e=cfg.max_color_delta_e, hue_rescues=rescues
+        )
+        if ff_res is None or ff_res.confidence < 0.40 or ff_res.mode == "uncolored":
+            continue
+        grp = by_style[style]
+        old_hex = grp[0].color_hex.upper()
+        if cie_delta_e(hex_to_rgb(ff_res.hex_rgb), hex_to_rgb(old_hex)) > 28.0:
+            continue
+        changed = False
+        if ff_res.hex_rgb.upper() != old_hex:
+            changed = True
+        for t in grp:
+            t.color_hex = ff_res.hex_rgb
+            if ff_res.outline_hex and ff_res.mode == t.color_mode:
+                if ff_res.outline_hex.upper() != (t.outline_hex or "").upper():
+                    changed = True
+                t.outline_hex = ff_res.outline_hex
+        color_remaps[old_hex] = (ff_res.hex_rgb, ff_res.outline_hex or "", ff_res.mode)
+        if changed:
+            refined_count += 1
+
+    # Keep colored note tracks synchronized with their matched speaker cluster hex
+    if color_remaps:
+        for tr in tracks:
+            if tr.kind == "note" and tr.color_mode != "uncolored":
+                rem = color_remaps.get(tr.color_hex.upper())
+                if rem is not None:
+                    tr.color_hex = rem[0]
+                    if rem[1] and rem[2] == tr.color_mode:
+                        tr.outline_hex = rem[1]
+
+    return refined_count, round(time.perf_counter() - t0, 3)
+
+
 def _in_skip_interval(ts_ms: int, skip_intervals_ms: list[tuple[int, int]] | None) -> tuple[int, int] | None:
     if not skip_intervals_ms:
         return None
@@ -1688,6 +1996,7 @@ def run_det_track(
     det_frames_run = 0
     det_frames_skipped = 0
     prev_det_zone_halo: np.ndarray | None = None
+    prev_det_zone_gray: np.ndarray | None = None
     frames_since_det = 0
     last_det_fidx = -1
     y_lo_z, y_hi_z = cfg.dialogue_y_range
@@ -1718,6 +2027,7 @@ def run_det_track(
                     finished.append(at)
                 active = []
             prev_det_zone_halo = None
+            prev_det_zone_gray = None
             frames_since_det = 0
             continue
         if flash != "none":
@@ -1729,26 +2039,30 @@ def run_det_track(
                     at.last_fidx = fidx
             continue
 
-        # --- Safe Halo-Diff Keyframe Skip Gating (cuts CPU Det calls by 35–55% with zero missed switches!) ---
+        # --- Dual-Channel Keyframe Skip Gating (CPU only; GPU runs full sampled Det) ---
         cur_zone_halo: np.ndarray | None = None
+        cur_zone_gray: np.ndarray | None = None
         if cfg.timing.enable_keyframe_skip:
             cur_zone_halo = _zone_halo_mask(frame, y_lo_z, y_hi_z)
+            cur_zone_gray = _zone_gray_thumb(frame, y_lo_z, y_hi_z)
             can_skip_det = False
             has_probation_track = any(at.last_fidx < last_det_fidx for at in active)
             if (
                 prev_det_zone_halo is not None
+                and prev_det_zone_gray is not None
                 and sec > 3.5
                 and not has_probation_track
                 and frames_since_det < max(1, cfg.timing.keyframe_heartbeat)
             ):
                 zone_diff = float(np.mean(cv2.absdiff(cur_zone_halo, prev_det_zone_halo) > 0))
+                gray_diff_ratio = float(np.mean(cv2.absdiff(cur_zone_gray, prev_det_zone_gray) >= 18))
                 cur_white_px = int(cur_zone_halo.sum())
                 prev_white_px = int(prev_det_zone_halo.sum())
                 if not active:
-                    if zone_diff < 0.0025 and cur_white_px < prev_white_px + 12:
+                    if zone_diff < 0.0025 and cur_white_px < prev_white_px + 12 and gray_diff_ratio < 0.008:
                         can_skip_det = True
                 else:
-                    if zone_diff < 0.008:
+                    if zone_diff < 0.008 and gray_diff_ratio < 0.015:
                         fh_cur, fw_cur = frame.shape[:2]
                         all_ok = True
                         for at in active:
@@ -1782,10 +2096,22 @@ def run_det_track(
             if can_skip_det:
                 det_frames_skipped += 1
                 frames_since_det += 1
+                fh_cur, fw_cur = frame.shape[:2]
                 for at in active:
                     at.last_ms = ts_ms
                     at.last_fidx = fidx
-                    at.obs_count += 1
+                    # Do NOT inflate obs_count on skipped Det frames; DO refresh mid-life crop candidates.
+                    bx = DetBox(
+                        x1=at.last_norm_box[0] * fw_cur,
+                        y1=at.last_norm_box[1] * fh_cur,
+                        x2=at.last_norm_box[2] * fw_cur,
+                        y2=at.last_norm_box[3] * fh_cur,
+                    )
+                    crop_s = _crop_box(frame, bx)
+                    if crop_s is not None and crop_s.size > 0:
+                        sharp_s = _crop_sharpness(frame, bx)
+                        at.add_obs_crop(fidx, sharp_s, float(bx.bw * bx.bh), crop_s)
+                        at.add_diverse_crop(crop_s, len(at.obs_crops))
                 if on_progress and meta.duration_ms > 0 and sampled_frames % 12 == 0:
                     on_progress(min(0.85, ts_ms / float(meta.duration_ms) * 0.85), f"Det-Track {sec:.1f}s")
                 continue
@@ -1796,6 +2122,7 @@ def run_det_track(
         det_frames_run += 1
         last_det_fidx = fidx
         prev_det_zone_halo = cur_zone_halo
+        prev_det_zone_gray = cur_zone_gray
         frames_since_det = 0
 
         classified: list[tuple[DetBox, TrackKind]] = []
@@ -1809,7 +2136,7 @@ def run_det_track(
 
         # Precompute features for best-score bipartite active-track association
         # (prevents tightly stacked double lines from greedily stealing each other's track).
-        det_items: list[tuple[DetBox, TrackKind, tuple[float, float, float, float], np.ndarray, np.ndarray, ColorResult, float]] = []
+        det_items: list[tuple[DetBox, TrackKind, tuple[float, float, float, float], np.ndarray, np.ndarray, ColorResult, float, np.ndarray]] = []
         for b, kind in classified:
             nbox = b.normalized(frame.shape[1], frame.shape[0])
             tgray = _crop_thumb_gray(frame, b)
@@ -1825,12 +2152,13 @@ def run_det_track(
                     hue_rescues=cfg.hue_rescues if cfg.color_policy == "palette" else [],
                 )
             sharp = _crop_sharpness(frame, b)
-            det_items.append((b, kind, nbox, tgray, thalo, color, sharp))
+            crop = _crop_box(frame, b)
+            det_items.append((b, kind, nbox, tgray, thalo, color, sharp, crop))
 
         cand_pairs: list[tuple[float, int, int]] = []
-        for di, (b, kind, nbox, tgray, thalo, color, sharp) in enumerate(det_items):
+        for di, (b, kind, nbox, tgray, thalo, color, sharp, crop) in enumerate(det_items):
             for ai, at in enumerate(active):
-                if _same_track_match(at, nbox, kind, tgray, thalo, color, cfg):
+                if _same_track_match(at, nbox, kind, tgray, thalo, color, cfg, crop_bgr=crop):
                     sc = _pair_match_score(at, nbox, thalo)
                     cand_pairs.append((sc, di, ai))
         cand_pairs.sort(key=lambda x: x[0], reverse=True)
@@ -1844,7 +2172,7 @@ def run_det_track(
             det_to_active[di] = at
             matched_active_ids.add(at.track_id)
 
-        for di, (b, kind, nbox, tgray, thalo, color, sharp) in enumerate(det_items):
+        for di, (b, kind, nbox, tgray, thalo, color, sharp, crop) in enumerate(det_items):
             match_at = det_to_active.get(di)
             if match_at is not None:
                 match_at.last_ms = ts_ms
@@ -1852,11 +2180,11 @@ def run_det_track(
                 match_at.last_norm_box = nbox
                 match_at.last_thumb = tgray
                 match_at.last_halo = thalo
+                match_at.last_crop = crop
                 match_at.obs_count += 1
                 match_at.last_flash_gap = 0
                 match_at.color_votes.append(color)
                 match_at.boxes_accum.append(nbox)
-                crop = _crop_box(frame, b)
                 match_at.add_sharp_crop(sharp, crop)
                 match_at.add_diverse_crop(crop, match_at.obs_count)
                 match_at.add_obs_crop(fidx, sharp, b.bw * b.bh, crop)
@@ -1867,7 +2195,6 @@ def run_det_track(
             else:
                 tid = f"t_{next_id:04d}"
                 next_id += 1
-                crop = _crop_box(frame, b)
                 new_at = _ActiveTrack(
                     track_id=tid,
                     kind=kind,
@@ -1888,6 +2215,7 @@ def run_det_track(
                     diverse_crops=[crop],
                     obs_crops=[(fidx, sharp, float(b.bw * b.bh), crop)],
                     boxes_accum=[nbox],
+                    last_crop=crop,
                 )
                 # Refine exact 1-frame START boundary right now while prev frames are in RawFrameWindow!
                 new_at.refined_start_fidx = _refine_start_frame(raw_win, fidx, step, nbox)
@@ -2177,8 +2505,12 @@ def run_det_track(
         filtered.append(tr)
 
     # P1: Whole-video style fingerprint + 8-feature soft-scorer debris removal (before card promotion / merge)
-    halo_scores: dict[str, float] = {}
+    # Run narrow same-text dialogue shard stitch FIRST so obs=1 jitter fragments aren't dropped prematurely.
     at_by_id = {tr.id: at for tr, at in kept_ats}
+    orig_dlg_count = sum(1 for t in filtered if t.kind == "dialogue")
+    if not cfg.timing.skip_rec:
+        filtered = _stitch_adjacent_dialogue_shards(filtered, at_by_id, max_gap_ms=200, min_iou=0.75)
+    halo_scores: dict[str, float] = {}
     for tr in filtered:
         at = at_by_id.get(tr.id)
         if at is not None and at.best_crop is not None and at.best_crop.size > 0:
@@ -2194,6 +2526,7 @@ def run_det_track(
         halo_scores=halo_scores,
         min_track_score=0.72,
         skip_rec=cfg.timing.skip_rec,
+        min_dialogue_count=orig_dlg_count,
     )
     decor_box_count += fp_dropped
 
@@ -2261,6 +2594,9 @@ def run_det_track(
     elif cfg.color_policy == "auto_cluster":
         polished = cluster_speaker_colors(polished, delta_e_thresh=cfg.color_cluster_delta_e)
 
+    # Zero-clipping representative-frame exact BT.709 color refinement via ffmpeg (before ID renumbering).
+    ff_color_refined, ff_color_sec = _refine_cluster_colors_ffmpeg(polished, vpath, meta, cfg, at_by_id)
+
     polished.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
     for i, tr in enumerate(polished, 1):
         tr.id = f"t_{i:04d}"
@@ -2280,6 +2616,8 @@ def run_det_track(
         "gibberish_dropped": gibberish_dropped,
         "fingerprint_dropped": fp_dropped,
         "shake_fragments_absorbed": shake_absorbed,
+        "ffmpeg_color_clusters_refined": ff_color_refined,
+        "ffmpeg_color_sec": ff_color_sec,
         "det_provider": getattr(detector, "provider", "custom"),
         "rec_provider": getattr(recognizer, "provider", "none" if cfg.timing.skip_rec else "custom"),
         "det_sec": round(det_time, 2),

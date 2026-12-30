@@ -14,13 +14,17 @@ import numpy as np
 from autosub.core.models import VideoMeta
 from autosub.runtime_paths import resolve_binary
 
-# Standard display-domain RGB conversion correction matrix (BT.601 limited -> BT.709 display approximation)
-# Applied strictly when source stream metadata reports bt601/smpte170m/bt470bg.
-_M_601_TO_709 = np.array([
-    [1.0440, -0.0440, 0.0000],
-    [-0.0720, 1.0720, 0.0000],
-    [0.0110, -0.0110, 1.0000],
+# Exact linear correction matrix (BGR channel order):
+# OpenCV's VideoCapture decodes BT.709 YCbCr streams using BT.601 equations.
+# M_fix = M_yuv2rgb(BT.709) @ M_rgb2yuv(BT.601), converted to BGR order for cv2.transform.
+_M_601_DECODED_TO_709_BGR = np.array([
+    [1.041800, -0.027694, -0.014106],
+    [0.058402, 0.845052, 0.096546],
+    [-0.014051, -0.072349, 1.086400],
 ], dtype=np.float32)
+
+# Process-level auto-probe cache: True when OpenCV decodes BT.709 streams with BT.601 equations.
+_OPENCV_BT709_MISMATCH_CACHE: bool | None = None
 
 
 def _parse_fps(rate_str: str | None) -> float:
@@ -82,6 +86,9 @@ def probe_video(path: str | Path) -> VideoMeta:
     if total_frames == 0 and duration_ms > 0 and fps > 0:
         total_frames = int(round(duration_ms * fps / 1000.0))
 
+    if color_matrix == "bt709" and width > 0 and height > 0 and _OPENCV_BT709_MISMATCH_CACHE is None:
+        detect_opencv_bt709_mismatch(p, width, height, fps, color_matrix, total_frames=total_frames)
+
     return VideoMeta(
         path=str(p),
         width=width,
@@ -110,12 +117,128 @@ def is_flash_frame(
     return "none"
 
 
-def calibrate_bt601_to_bt709(bgr: np.ndarray, matrix: str) -> np.ndarray:
-    if matrix != "bt601":
+def decode_frame_ffmpeg_exact(
+    path: str | Path,
+    frame_idx: int,
+    width: int,
+    height: int,
+    fps: float,
+    timeout: int = 15,
+) -> np.ndarray | None:
+    """Decode one exact frame to uint8 BGR24 via ffmpeg (correct BT.709 colors, zero clipping)."""
+    if width <= 0 or height <= 0 or fps <= 0 or frame_idx < 0:
+        return None
+    sec = max(0.0, float(frame_idx) / float(fps))
+    pre = max(0.0, sec - 2.0)
+    post = sec - pre
+    cmd = [
+        resolve_binary("ffmpeg"), "-v", "error",
+        "-ss", f"{pre:.3f}",
+        "-i", str(path),
+        "-ss", f"{post:.4f}",
+        "-frames:v", "1",
+        "-f", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-",
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        need = int(width) * int(height) * 3
+        if len(r.stdout) < need:
+            return None
+        return np.frombuffer(r.stdout[:need], dtype=np.uint8).reshape((height, width, 3)).copy()
+    except Exception:
+        return None
+
+
+def detect_opencv_bt709_mismatch(
+    path: str | Path,
+    width: int,
+    height: int,
+    fps: float,
+    color_matrix: str,
+    total_frames: int = 0,
+) -> bool:
+    """Probe once per process whether OpenCV decodes BT.709 streams with BT.601 equations."""
+    global _OPENCV_BT709_MISMATCH_CACHE
+    if color_matrix != "bt709":
+        return False
+    if _OPENCV_BT709_MISMATCH_CACHE is not None:
+        return _OPENCV_BT709_MISMATCH_CACHE
+    if width <= 0 or height <= 0 or fps <= 0:
+        return True
+    p = Path(path)
+    if not p.exists():
+        return True
+
+    cap = cv2.VideoCapture(str(p))
+    if not cap.isOpened():
+        return True
+    try:
+        tf = total_frames or int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cand_idxs: list[int] = []
+        if tf > 4:
+            cand_idxs.append(min(int(round(fps * 10.0)), max(1, tf // 4)))
+            cand_idxs.append(max(1, tf // 2))
+        else:
+            cand_idxs.append(0)
+        seen: set[int] = set()
+        for fidx in cand_idxs:
+            if fidx in seen or fidx < 0:
+                continue
+            seen.add(fidx)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(fidx))
+            ok, f_cv = cap.read()
+            if not ok or f_cv is None or f_cv.shape[:2] != (height, width):
+                continue
+            f_ff = decode_frame_ffmpeg_exact(p, int(fidx), width, height, fps, timeout=10)
+            if f_ff is None or f_ff.shape[:2] != (height, width):
+                return True
+            hsv_ff = cv2.cvtColor(f_ff, cv2.COLOR_BGR2HSV)
+            sat = (hsv_ff[:, :, 1] > 100) & (hsv_ff[:, :, 2] > 100)
+            sat_cnt = int(sat.sum())
+            f_fix = cv2.transform(f_cv, _M_601_DECODED_TO_709_BGR)
+            if sat_cnt >= 500:
+                mae_raw = float(np.mean(np.abs(f_cv[sat].astype(np.float32) - f_ff[sat].astype(np.float32))))
+                mae_fix = float(np.mean(np.abs(f_fix[sat].astype(np.float32) - f_ff[sat].astype(np.float32))))
+                if mae_fix < mae_raw * 0.65 and mae_raw >= 1.0:
+                    _OPENCV_BT709_MISMATCH_CACHE = True
+                    return True
+                if mae_raw <= 1.0:
+                    _OPENCV_BT709_MISMATCH_CACHE = False
+                    return False
+            else:
+                mae_raw = float(np.mean(np.abs(f_cv.astype(np.float32) - f_ff.astype(np.float32))))
+                mae_fix = float(np.mean(np.abs(f_fix.astype(np.float32) - f_ff.astype(np.float32))))
+                if mae_fix < mae_raw * 0.65 and mae_raw >= 1.0:
+                    _OPENCV_BT709_MISMATCH_CACHE = True
+                    return True
+    except Exception:
+        return True
+    finally:
+        cap.release()
+    return True
+
+
+def calibrate_bt601_to_bt709(
+    bgr: np.ndarray,
+    matrix: str,
+    *,
+    force: bool | None = None,
+) -> np.ndarray:
+    """Correct OpenCV's BT.601-decoded frames back to true BT.709 RGB when matrix=='bt709'."""
+    if matrix != "bt709":
         return bgr
-    rgb = bgr[:, :, ::-1].astype(np.float32)
-    corrected = np.tensordot(rgb, _M_601_TO_709.T, axes=([2], [0]))
-    return np.clip(corrected[:, :, ::-1], 0, 255).astype(np.uint8)
+    should_fix = (
+        force
+        if force is not None
+        else (_OPENCV_BT709_MISMATCH_CACHE if _OPENCV_BT709_MISMATCH_CACHE is not None else True)
+    )
+    if not should_fix:
+        return bgr
+    return cv2.transform(bgr, _M_601_DECODED_TO_709_BGR)
 
 
 class FrameRingBuffer:
@@ -200,6 +323,13 @@ def iter_video_frames(
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
         if fps <= 0:
             fps = 24.0
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        needs_bt709_fix = (
+            color_matrix == "bt709"
+            and detect_opencv_bt709_mismatch(path, width, height, fps, color_matrix, total_frames=total_frames)
+        )
         step = max(1, int(round(fps / max(0.25, target_fps))))
         fidx = 0
         while True:
@@ -209,8 +339,8 @@ def iter_video_frames(
             if raw_window is not None:
                 raw_window.put_bgr(fidx, frame)
             if fidx % step == 0:
-                if color_matrix == "bt601":
-                    frame = calibrate_bt601_to_bt709(frame, color_matrix)
+                if needs_bt709_fix:
+                    frame = calibrate_bt601_to_bt709(frame, "bt709", force=True)
                 if ring_buffer is not None:
                     ring_buffer.put(fidx, frame)
                 flash = is_flash_frame(frame, white_mean, black_mean, max_std)

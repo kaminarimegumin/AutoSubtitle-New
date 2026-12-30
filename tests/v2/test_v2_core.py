@@ -115,8 +115,19 @@ class TestVideoIO(unittest.TestCase):
         self.assertIsNotNone(rb.get(5))
 
     def test_bt709_noop(self):
+        # bt601, unknown, and force=False bt709 must stay untouched
         img = np.full((10, 10, 3), (40, 120, 200), dtype=np.uint8)
-        self.assertIs(calibrate_bt601_to_bt709(img, "bt709"), img)
+        self.assertIs(calibrate_bt601_to_bt709(img, "bt601"), img)
+        self.assertIs(calibrate_bt601_to_bt709(img, "unknown"), img)
+        self.assertIs(calibrate_bt601_to_bt709(img, "bt709", force=False), img)
+
+        # OpenCV-mangled BT.709 red (#EA1E3A -> BGR 58, 30, 234) restores to vivid #FC3136/#FD3237
+        mangled = np.full((4, 4, 3), (58, 30, 234), dtype=np.uint8)
+        fixed = calibrate_bt601_to_bt709(mangled, "bt709", force=True)
+        b, g, r = [int(x) for x in fixed[0, 0]]
+        self.assertTrue(250 <= r <= 255, f"expected R in [250,255], got {r}")
+        self.assertTrue(47 <= g <= 54, f"expected G in [47,54], got {g}")
+        self.assertTrue(52 <= b <= 59, f"expected B in [52,59], got {b}")
 
 
 class TestColorExtractor(unittest.TestCase):
@@ -2030,6 +2041,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertEqual(c_cuda.timing.device, "cuda")
         self.assertEqual(c_cuda.timing.det_limit_side_len, 960)
         self.assertEqual(c_cuda.timing.sample_fps, 5.0)
+        self.assertFalse(c_cuda.timing.enable_keyframe_skip)
         self.assertFalse(hw_cuda["fallback_to_cpu"])
         self.assertEqual(hw_cuda["mode_label"], "GPU 加速")
 
@@ -2039,6 +2051,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
             probe_result={"gpu_available": True, "backend": "dml", "provider": "DmlExecutionProvider", "elapsed_ms": 180, "message": "ok"},
         )
         self.assertEqual(c_dml.timing.device, "dml")
+        self.assertFalse(c_dml.timing.enable_keyframe_skip)
         self.assertEqual(hw_dml["provider"], "DmlExecutionProvider")
 
         # GPU unavailable -> graceful CPU fallback (zero exception)
@@ -2050,17 +2063,23 @@ class TestUniversalAndTranslate(unittest.TestCase):
         self.assertTrue(hw_fb["fallback_to_cpu"])
         self.assertEqual(c_fb.timing.det_limit_side_len, 640)
         self.assertEqual(c_fb.timing.sample_fps, 4.0)
+        self.assertTrue(c_fb.timing.enable_keyframe_skip)
+        self.assertLessEqual(c_fb.timing.keyframe_heartbeat, 1)
         self.assertIn("rec_small", Path(c_fb.timing.rec_model).name)
 
         # Explicit CPU fast vs CPU 高精度（较慢）
         c_cpu, hw_cpu = apply_hardware_preset(base, use_gpu=False, cpu_high_accuracy=False)
         self.assertEqual(hw_cpu["mode_label"], "纯 CPU 模式")
         self.assertEqual(c_cpu.timing.secondary_rec_conf, 0.0)
+        self.assertTrue(c_cpu.timing.enable_keyframe_skip)
+        self.assertLessEqual(c_cpu.timing.keyframe_heartbeat, 1)
 
         c_hq, hw_hq = apply_hardware_preset(base, use_gpu=False, cpu_high_accuracy=True)
         self.assertEqual(hw_hq["mode_label"], "CPU 高精度（较慢）")
         self.assertEqual(c_hq.timing.det_limit_side_len, 768)
         self.assertEqual(c_hq.timing.rec_recheck_conf, 0.85)
+        self.assertTrue(c_hq.timing.enable_keyframe_skip)
+        self.assertLessEqual(c_hq.timing.keyframe_heartbeat, 1)
         self.assertIn("rec_medium", Path(c_hq.timing.rec_model).name)
 
     def test_cli_probe_json_output_runs_cleanly(self):
@@ -4035,6 +4054,216 @@ class TestBlind30M4TranslateFixes(unittest.TestCase):
             duration_ms=20000,
         )
         self.assertEqual(len(st["missed_segments"]), 1)
+
+
+class TestDropSentenceV2AndBT709Color(unittest.TestCase):
+    def test_compute_halo_score_and_has_subtitle_halo_parity_for_bright_colored_dark_outline(self):
+        from autosub.timing.track_classifier import compute_halo_score, has_subtitle_halo
+        # Bright red fill (#FD3237 -> BGR 55, 50, 253, V>185) + dark brown outline (no white pixels)
+        red_crop = np.full((40, 120, 3), (10, 25, 45), dtype=np.uint8)
+        red_crop[10:30, 18:102] = (55, 50, 253)
+        sc = compute_halo_score(red_crop, None, require_white_halo=False, require_dark_outline=False)
+        self.assertGreaterEqual(sc, 0.55)
+        self.assertTrue(has_subtitle_halo(red_crop, DetBox(0, 0, 120, 40), require_white_halo=False, require_dark_outline=False))
+
+        # Dim saturated sign (V=100, S=180) + dark background MUST score 0.0 (no standalone chroma bypass!)
+        dim_sign = np.full((40, 120, 3), (15, 15, 15), dtype=np.uint8)
+        dim_sign[10:30, 18:102] = (30, 30, 100)
+        sc_dim = compute_halo_score(dim_sign, None, require_white_halo=False, require_dark_outline=False)
+        self.assertEqual(sc_dim, 0.0)
+        self.assertFalse(has_subtitle_halo(dim_sign, DetBox(0, 0, 120, 40), require_white_halo=False, require_dark_outline=False))
+
+    def test_fingerprint_bottom_bar_primary_peak_exemption_and_min_dialogue_guard(self):
+        from autosub.timing.track_classifier import filter_tracks_by_fingerprint
+        cfg = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        # 6 normal bottom-bar primary peak lines (yc≈0.945, hn=0.10)
+        base = [
+            Track(f"m{i}", "dialogue", i * 1000, i * 1000 + 900, (0.30, 0.895, 0.70, 0.995), jp_text=f"正常{i}", ocr_conf=0.98)
+            for i in range(6)
+        ]
+        # Target line touching y2=1.0 with conf=0.86 & f_halo=0.0 (borderline before fix) -> KEPT via primary bottom-bar exemption
+        touch_bot = Track("tb", "dialogue", 6000, 7100, (0.373, 0.886, 0.624, 1.0), jp_text="なんだ~～？", ocr_conf=0.86)
+        # Oversized prop on same bottom peak (h_ratio = 1.8) MUST NOT receive exemption
+        oversized = Track("ov", "dialogue", 7100, 7350, (0.35, 0.82, 0.65, 1.0), jp_text="大", ocr_conf=0.60)
+        kept, _ = filter_tracks_by_fingerprint(
+            base + [touch_bot, oversized],
+            cfg,
+            halo_scores={"tb": 0.0, "ov": 0.0},
+        )
+        kept_ids = {t.id for t in kept}
+        self.assertIn("tb", kept_ids)
+        self.assertNotIn("ov", kept_ids)
+
+        # min_dialogue_count prevents bypassing fingerprint when stitched count drops < 6
+        small_set = base[:4] + [
+            Track("junk", "dialogue", 500, 1800, (0.76, 0.38, 0.94, 0.44), jp_text="雑字", ocr_conf=0.65)
+        ]
+        kept_bypass, dropped_bypass = filter_tracks_by_fingerprint(small_set, cfg, halo_scores={"junk": 0.0})
+        self.assertEqual(dropped_bypass, 0)
+        kept_guarded, dropped_guarded = filter_tracks_by_fingerprint(
+            small_set, cfg, halo_scores={"junk": 0.0}, min_dialogue_count=6
+        )
+        self.assertEqual(dropped_guarded, 1)
+        self.assertNotIn("junk", {t.id for t in kept_guarded})
+
+    def test_stitch_adjacent_dialogue_shards_strict_guards(self):
+        from autosub.timing.det_track import _ActiveTrack, _stitch_adjacent_dialogue_shards
+        from autosub.core.color import ColorResult
+        col = ColorResult("#A2FFFF", (162, 255, 255), "core_fill", "冰雨#正文#1", 0.0, 180.0, 1.0)
+        g = np.zeros((16, 48), dtype=np.uint8)
+        crop_lo = np.full((24, 80, 3), 50, dtype=np.uint8)
+        crop_hi = np.full((24, 80, 3), 200, dtype=np.uint8)
+
+        def _mk_at(tid, sharp, crop):
+            return _ActiveTrack(
+                tid, "dialogue", 0, 200, 0, 6, (0.39, 0.89, 0.61, 0.99), g, g, col,
+                best_sharpness=sharp, best_crop=crop,
+            )
+
+        # 1. Valid 3 adjacent shards -> merged into 1, at_by_id rebounds to highest-conf shard
+        t1 = Track("a1", "dialogue", 104200, 104400, (0.39, 0.89, 0.61, 0.99), color_hex="#A2FFFF", color_mode="core_fill", jp_text="そこはイヤ！", ocr_conf=0.90, obs_count=1)
+        t2 = Track("a2", "dialogue", 104400, 104600, (0.39, 0.886, 0.61, 1.0), color_hex="#A2FFFF", color_mode="core_fill", jp_text="そこはイヤ！", ocr_conf=0.98, obs_count=1)
+        t3 = Track("a3", "dialogue", 104650, 105200, (0.39, 0.893, 0.61, 0.993), color_hex="#A2FFFF", color_mode="core_fill", jp_text="そこはイヤ！", ocr_conf=0.92, obs_count=3)
+        at_map = {"a1": _mk_at("a1", 10.0, crop_lo), "a2": _mk_at("a2", 99.0, crop_hi), "a3": _mk_at("a3", 20.0, crop_lo)}
+        out = _stitch_adjacent_dialogue_shards([t1, t2, t3], at_map)
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0].start_ms, out[0].end_ms, out[0].obs_count), (104200, 105200, 5))
+        self.assertIs(at_map[out[0].id].best_crop, crop_hi)
+
+        # 2. Rejects A -> B -> A, cross-kind, 1-char edit, low IoU, and gap > 200ms
+        aba = [
+            Track("x1", "dialogue", 0, 200, (0.3, 0.89, 0.6, 0.99), jp_text="はい", ocr_conf=0.9),
+            Track("xb", "dialogue", 200, 350, (0.3, 0.89, 0.6, 0.99), jp_text="いいえ", ocr_conf=0.9),
+            Track("x2", "dialogue", 350, 550, (0.3, 0.89, 0.6, 0.99), jp_text="はい", ocr_conf=0.9),
+        ]
+        self.assertEqual(len(_stitch_adjacent_dialogue_shards(aba, {})), 3)
+
+        xkind = [
+            Track("k1", "dialogue", 0, 200, (0.3, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
+            Track("k2", "card", 200, 400, (0.3, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
+        ]
+        self.assertEqual(len(_stitch_adjacent_dialogue_shards(xkind, {})), 2)
+
+        diff1 = [
+            Track("d1", "dialogue", 0, 200, (0.3, 0.89, 0.6, 0.99), jp_text="ここか", ocr_conf=0.9),
+            Track("d2", "dialogue", 200, 400, (0.3, 0.89, 0.6, 0.99), jp_text="そこか", ocr_conf=0.9),
+        ]
+        self.assertEqual(len(_stitch_adjacent_dialogue_shards(diff1, {})), 2)
+
+        gap_big = [
+            Track("g1", "dialogue", 0, 200, (0.3, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
+            Track("g2", "dialogue", 450, 650, (0.3, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
+        ]
+        self.assertEqual(len(_stitch_adjacent_dialogue_shards(gap_big, {})), 2)
+
+        low_iou = [
+            Track("i1", "dialogue", 0, 200, (0.1, 0.89, 0.3, 0.99), jp_text="同じ", ocr_conf=0.9),
+            Track("i2", "dialogue", 200, 400, (0.4, 0.89, 0.6, 0.99), jp_text="同じ", ocr_conf=0.9),
+        ]
+        self.assertEqual(len(_stitch_adjacent_dialogue_shards(low_iou, {})), 2)
+
+    def test_flat_same_track_match_tolerates_bg_shift_and_splits_swaps(self):
+        from autosub.timing.det_track import _ActiveTrack, _same_track_match
+        from autosub.core.color import ColorResult
+        cfg = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        col = ColorResult("#A2FFFF", (162, 255, 255), "core_fill", "冰雨#正文#1", 0.0, 180.0, 1.0)
+        flat_halo = np.zeros((16, 48), dtype=np.uint8)
+
+        # Build two dark-outlined cyan glyph crops with identical text glyphs on shifted bright/dark bg
+        def _mk_text_crop(bg_val: int, text: str) -> np.ndarray:
+            c = np.full((48, 220, 3), bg_val, dtype=np.uint8)
+            cv2.putText(c, text, (14, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (10, 20, 40), 7, cv2.LINE_AA)
+            cv2.putText(c, text, (14, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 162), 3, cv2.LINE_AA)
+            return c
+
+        c_a1 = _mk_text_crop(95, "HELLO!")
+        c_a2 = _mk_text_crop(155, "HELLO!")  # huge background gray diff > 9.9, identical glyphs
+        c_b = _mk_text_crop(95, "WORLD?")    # global swap
+        g1 = cv2.resize(cv2.cvtColor(c_a1, cv2.COLOR_BGR2GRAY), (48, 16))
+        g2 = cv2.resize(cv2.cvtColor(c_a2, cv2.COLOR_BGR2GRAY), (48, 16))
+        gb = cv2.resize(cv2.cvtColor(c_b, cv2.COLOR_BGR2GRAY), (48, 16))
+
+        at = _ActiveTrack(
+            "t1", "dialogue", 0, 200, 0, 6, (0.35, 0.89, 0.65, 0.99),
+            g1, flat_halo, col, last_crop=c_a1,
+        )
+        self.assertTrue(_same_track_match(at, (0.35, 0.89, 0.65, 0.99), "dialogue", g2, flat_halo, col, cfg, crop_bgr=c_a2))
+        self.assertFalse(_same_track_match(at, (0.35, 0.89, 0.65, 0.99), "dialogue", gb, flat_halo, col, cfg, crop_bgr=c_b))
+
+    def test_non_white_halo_splits_same_speaker_over_white_wall_bg(self):
+        from autosub.timing.det_track import _ActiveTrack, _crop_thumb_halo, _halo_shift_sim, _same_track_match
+        from autosub.core.color import ColorResult
+        cfg = load_profile("hunxue_wanshiwu", orientation="vertical")
+        col = ColorResult("#9BFBFF", (155, 251, 255), "core_fill", "冰雨#正文#1", 0.0, 181.0, 1.0)
+
+        # Two different dark-outlined sentences sitting over an identical large bright white wall
+        def _mk_white_wall(text: str, bg_shift: int = 0) -> np.ndarray:
+            c = np.full((60, 260, 3), 248 - bg_shift, dtype=np.uint8)
+            cv2.putText(c, text, (32, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.90, (20, 40, 80), 7, cv2.LINE_AA)
+            cv2.putText(c, text, (32, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.90, (255, 250, 160), 3, cv2.LINE_AA)
+            return c
+
+        full = DetBox(0, 0, 260, 60)
+        c1 = _mk_white_wall("FIRST!", 0)
+        c2_swap = _mk_white_wall("OTHER?", 0)
+        c2_same = _mk_white_wall("FIRST!", 25)  # same text with shifted background brightness
+        h1 = _crop_thumb_halo(c1, full)
+        h2_swap = _crop_thumb_halo(c2_swap, full)
+        h2_same = _crop_thumb_halo(c2_same, full)
+        self.assertGreaterEqual(_halo_shift_sim(h1, h2_swap), 0.55)
+
+        g1 = cv2.resize(cv2.cvtColor(c1, cv2.COLOR_BGR2GRAY), (48, 16))
+        g2_swap = cv2.resize(cv2.cvtColor(c2_swap, cv2.COLOR_BGR2GRAY), (48, 16))
+        g2_same = cv2.resize(cv2.cvtColor(c2_same, cv2.COLOR_BGR2GRAY), (48, 16))
+        at = _ActiveTrack(
+            "w1", "dialogue", 0, 200, 0, 6, (0.20, 0.65, 0.80, 0.72),
+            g1, h1, col, last_crop=c1,
+        )
+        # Swap over identical white wall MUST split even with h_ncc >= 0.70!
+        self.assertFalse(_same_track_match(at, (0.20, 0.65, 0.80, 0.72), "dialogue", g2_swap, h2_swap, col, cfg, crop_bgr=c2_swap))
+        # Same text over brightness-shifted background MUST stay merged!
+        self.assertTrue(_same_track_match(at, (0.20, 0.65, 0.80, 0.72), "dialogue", g2_same, h2_same, col, cfg, crop_bgr=c2_same))
+
+    def test_zone_gray_thumb_and_refine_cluster_colors_ffmpeg(self):
+        from unittest import mock
+        from autosub.timing.det_track import _zone_gray_thumb, _refine_cluster_colors_ffmpeg, _ActiveTrack
+        from autosub.core.color import ColorResult
+
+        dark_bg = np.full((180, 320, 3), 20, dtype=np.uint8)
+        dark_bg[130:170, 80:240] = (40, 40, 220)
+        z = _zone_gray_thumb(dark_bg, 0.68, 0.98)
+        self.assertEqual(z.shape, (120, 240))
+        self.assertGreater(int((z > 50).sum()), 100)
+
+        # Mock ffmpeg decoding returning true vivid neon green (#A6FC5D -> BGR 93, 252, 166)
+        cfg = load_profile("hunxue_wanshiwu", orientation="horizontal")
+        meta = VideoMeta("dummy.mp4", 320, 180, 30.0, 300, 10000, color_matrix="bt709")
+        ff_frame = np.full((180, 320, 3), (20, 20, 20), dtype=np.uint8)
+        ff_frame[125:175, 80:240] = (93, 252, 166)
+        cv_crop = np.full((50, 160, 3), (20, 20, 20), dtype=np.uint8)
+        cv_crop[8:42, 10:150] = (94, 238, 170)  # OpenCV-clipped #AAEE5E
+        # Put dark outline ring inside ff_frame so _extract_color_layers detects closed dark outline
+        ff_frame = np.full((180, 320, 3), (200, 200, 200), dtype=np.uint8)
+        ff_frame[130:170, 86:234] = (20, 30, 10)
+        ff_frame[136:164, 92:228] = (93, 252, 166)
+        cv_crop = ff_frame[125:175, 80:240].copy()
+
+        tr = Track("t1", "dialogue", 0, 1000, (0.25, 0.70, 0.75, 0.97), speaker_style="角色6#正文#1", color_hex="#AAEE5E", color_mode="core_fill", outline_hex="#393500", rep_frame_idx=30, color_conf=0.95)
+        col = ColorResult("#AAEE5E", (170, 238, 94), "core_fill", "角色6#正文#1", 0.0, 88.0, 0.95)
+        at_map = {"t1": _ActiveTrack("t1", "dialogue", 0, 1000, 0, 30, tr.bbox, np.zeros((16, 48), dtype=np.uint8), np.zeros((16, 48), dtype=np.uint8), col, best_crop=cv_crop)}
+        tmp_vid = Path(__file__)  # exists() == True
+        with mock.patch("autosub.timing.det_track.decode_frame_ffmpeg_exact", return_value=ff_frame):
+            n_ref, _ = _refine_cluster_colors_ffmpeg([tr], tmp_vid, meta, cfg, at_map)
+        self.assertEqual(n_ref, 1)
+        self.assertEqual(tr.color_hex.upper(), "#A6FC5D")
+
+        # Mismatched bright white cut frame (>30 gray diff) MUST be rejected
+        bad_frame = np.full((180, 320, 3), 255, dtype=np.uint8)
+        tr2 = Track("t2", "dialogue", 0, 1000, (0.25, 0.70, 0.75, 0.97), speaker_style="角色6#正文#1", color_hex="#AAEE5E", color_mode="core_fill", outline_hex="#393500", rep_frame_idx=30, color_conf=0.95)
+        with mock.patch("autosub.timing.det_track.decode_frame_ffmpeg_exact", return_value=bad_frame):
+            n_bad, _ = _refine_cluster_colors_ffmpeg([tr2], tmp_vid, meta, cfg, {"t2": at_map["t1"]})
+        self.assertEqual(n_bad, 0)
+        self.assertEqual(tr2.color_hex.upper(), "#AAEE5E")
 
 
 if __name__ == "__main__":

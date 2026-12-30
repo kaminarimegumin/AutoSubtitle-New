@@ -112,10 +112,10 @@ def has_translucent_card_behind(bgr: np.ndarray, box: DetBox) -> bool:
 def _crop_halo_metrics(
     bgr: np.ndarray,
     box: DetBox | None = None,
-) -> tuple[float, float, float, float, float]:
-    """Return (white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio)."""
+) -> tuple[float, float, float, float, float, float]:
+    """Return (white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio, bright_v_ratio)."""
     if bgr is None or bgr.size == 0:
-        return (0.0, 0.0, 0.0, 0.0, 0.0)
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     if box is not None:
         h, w = bgr.shape[:2]
         x1 = max(0, int(box.x1))
@@ -123,11 +123,11 @@ def _crop_halo_metrics(
         x2 = min(w, int(box.x2))
         y2 = min(h, int(box.y2))
         if x2 - x1 < 10 or y2 - y1 < 8:
-            return (0.0, 0.0, 0.0, 0.0, 0.0)
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         crop = bgr[y1:y2, x1:x2]
     else:
         if bgr.shape[1] < 10 or bgr.shape[0] < 8:
-            return (0.0, 0.0, 0.0, 0.0, 0.0)
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         crop = bgr
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     white_strict = float(((hsv[:, :, 1] < 36) & (hsv[:, :, 2] > 208)).mean())
@@ -135,7 +135,8 @@ def _crop_halo_metrics(
     dark_ratio = float((hsv[:, :, 2] < 85).mean())
     black_ratio = float((hsv[:, :, 2] < 48).mean())
     chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
-    return (white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio)
+    bright_v_ratio = float((hsv[:, :, 2] > 185).mean())
+    return (white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio, bright_v_ratio)
 
 
 def compute_halo_score(
@@ -145,7 +146,7 @@ def compute_halo_score(
     require_dark_outline: bool = False,
 ) -> float:
     """Smooth [0.0, 1.0] subtitle outline/halo confidence score."""
-    white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio = _crop_halo_metrics(bgr, box)
+    white_strict, white_ratio, dark_ratio, black_ratio, chroma_ratio, bright_v_ratio = _crop_halo_metrics(bgr, box)
     if require_dark_outline:
         if white_strict > 0.72:
             return 0.0
@@ -162,11 +163,11 @@ def compute_halo_score(
         s_chroma = 0.5 * min(1.0, white_ratio / 0.14) + 0.5 * min(1.0, chroma_ratio / 0.10)
         s_dark = 0.5 * min(1.0, white_ratio / 0.22) + 0.5 * min(1.0, dark_ratio / 0.18)
         return round(max(0.55, min(1.0, max(s_chroma, s_dark))), 4)
-    bright_ratio = max(white_ratio, white_strict)
-    ok = (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_ratio >= 0.08 and dark_ratio >= 0.08)
+    ok = (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_v_ratio >= 0.08 and dark_ratio >= 0.08)
     if not ok:
         return 0.0
-    return round(max(0.55, min(1.0, 0.5 * min(1.0, bright_ratio / 0.14) + 0.5 * min(1.0, dark_ratio / 0.14))), 4)
+    b_eff = max(white_ratio, bright_v_ratio)
+    return round(max(0.55, min(1.0, 0.5 * min(1.0, b_eff / 0.14) + 0.5 * min(1.0, dark_ratio / 0.14))), 4)
 
 
 def score_box_subtitle(feat: BoxFeatures, weights: dict[str, float] | None = None) -> float:
@@ -199,19 +200,6 @@ def has_subtitle_halo(
     (white outer ring + dark or chromatic inner stroke). When `False`, also accepts classic
     white-text-with-thin-black-outline/shadow captions used in anime, movies, and tutorials.
     """
-    if not require_white_halo and not require_dark_outline:
-        h, w = bgr.shape[:2]
-        x1, y1, x2, y2 = max(0, int(box.x1)), max(0, int(box.y1)), min(w, int(box.x2)), min(h, int(box.y2))
-        if x2 - x1 < 10 or y2 - y1 < 8:
-            return False
-        hsv = cv2.cvtColor(bgr[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
-        white_ratio = float(((hsv[:, :, 1] < 52) & (hsv[:, :, 2] > 205)).mean())
-        dark_ratio = float((hsv[:, :, 2] < 85).mean())
-        chroma_ratio = float(((hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 80)).mean())
-        if (white_ratio >= 0.08 and chroma_ratio >= 0.05) or (dark_ratio >= 0.10 and white_ratio >= 0.15):
-            return True
-        bright_ratio = float((hsv[:, :, 2] > 185).mean())
-        return (white_ratio >= 0.05 and dark_ratio >= 0.08) or (bright_ratio >= 0.08 and dark_ratio >= 0.08)
     return compute_halo_score(
         bgr,
         box,
@@ -463,13 +451,15 @@ def filter_tracks_by_fingerprint(
     halo_scores: dict[str, float] | None = None,
     min_track_score: float = 0.72,
     skip_rec: bool = False,
+    min_dialogue_count: int | None = None,
 ) -> tuple[list[Track], int]:
     """Filter off-center occluded debris / low-evidence clutter using whole-video fingerprint + 8-feature soft score.
 
     Safely skips when fewer than 6 dialogue tracks exist so short clips are never over-pruned.
     """
     dlg = [t for t in tracks if t.kind == "dialogue"]
-    if len(dlg) < 6:
+    eff_dlg_cnt = len(dlg) if min_dialogue_count is None else max(len(dlg), int(min_dialogue_count))
+    if eff_dlg_cnt < 6:
         return tracks, 0
 
     fp = build_video_style_fingerprint(tracks)
@@ -511,7 +501,13 @@ def filter_tracks_by_fingerprint(
         )
         f_relay = 1.0 if has_relay else 0.20
 
-        edge_d = min(x1, 1.0 - x2, y1, 1.0 - y2)
+        primary_peak = fp.y_peaks[0] if fp.y_peaks else 0.70
+        is_primary_bottom_bar = (
+            primary_peak >= 0.80
+            and abs(yc - primary_peak) <= 0.04
+            and 0.75 <= h_ratio <= 1.35
+        )
+        edge_d = min(x1, 1.0 - x2, y1) if is_primary_bottom_bar else min(x1, 1.0 - x2, y1, 1.0 - y2)
         f_edge = max(0.0, min(1.0, edge_d / 0.05))
         f_ocr = 0.85 if skip_rec else max(0.0, min(1.0, float(tr.ocr_conf)))
 
