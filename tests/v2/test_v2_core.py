@@ -88,7 +88,9 @@ class TestConfigAndProfiles(unittest.TestCase):
         self.assertEqual(cfg.style_main.inner_bord, 3.0)
         self.assertEqual(cfg.style_main.outer_bord, 10.0)
         self.assertEqual(cfg.style_note.font_name, "Source Han Sans CN")
-        self.assertEqual(cfg.default_placement, "bilingual_bottom")
+        self.assertEqual(cfg.default_placement, "above_jp")
+        cfg_bi = load_profile("parako_horizontal_jackblock", {"default_placement": "bilingual_bottom"})
+        self.assertEqual(cfg_bi.default_placement, "bilingual_bottom")
 
         ph = load_profile("parako_vertical_jackblock", {"outline_preset": "painhee_white_core"})
         self.assertTrue(ph.style_main.white_core_mode)
@@ -1412,7 +1414,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
         fc_h = load_profile("flag_chan", orientation="horizontal")
         self.assertFalse(fc_h.is_vertical)
         self.assertEqual(fc_h.reference_resolution, (1920, 1080))
-        self.assertEqual(fc_h.default_placement, "bilingual_bottom")
+        self.assertEqual(fc_h.default_placement, "above_jp")
         self.assertEqual(fc_h.style_main.font_size, 107)
         self.assertEqual(fc_h.style_main.inner_bord, 7.0)
         self.assertEqual(fc_h.style_main.outer_bord, 11.0)
@@ -2684,7 +2686,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
             self.assertIn("Style: 白边框#正文#2,Resource Han Rounded CN,90,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H17000000,-1,0,0,0,100,100,2.0,0,1,10.0,0.0,2,135,135,140,1", pk_txt)
             self.assertIn("Style: 标题2,Resource Han Rounded CN,120,&H000BDEFF,", pk_txt)
             self.assertIn("Style: 黑色#正文#1,Resource Han Rounded CN,90,&H00000000,&H00FFFFFF,&H00FFFFFF,&H910E0807,-1,0,0,0,100,100,2.0,0,3,5.0,0.0,2,135,135,140,1", pk_txt)
-            self.assertIn("\\3c&H00FFFFFF\\bord10\\shad0", pk_txt)
+            self.assertIn("\\3c&H00FFFFFF&\\bord10\\shad0", pk_txt)
             # BorderStyle=3 white-box line must NOT be wrapped by 白边框#正文#2
             dlg_lines = [l for l in pk_txt.splitlines() if l.startswith("Dialogue:")]
             self.assertEqual(len(dlg_lines), 5)  # 2*2 normal dialogues + 1 unwrapped box banner
@@ -2698,7 +2700,7 @@ class TestUniversalAndTranslate(unittest.TestCase):
             fc_txt = f1_fc.read_text(encoding="utf-8-sig")
             self.assertIn("YCbCr Matrix: TV.709", fc_txt)
             self.assertIn("Style: 白边框#正文#2,Resource Han Rounded CN,107,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H17000000,-1,0,0,0,100,100,2.0,0,1,11.0,4.0,2,135,135,160,1", fc_txt)
-            self.assertIn("\\3c&H00FFFFFF\\bord11\\shad4", fc_txt)
+            self.assertIn("\\3c&H00FFFFFF&\\bord11\\shad4", fc_txt)
 
             hx = load_profile("hunxue_wanshiwu", orientation="horizontal")
             self.assertEqual(hx.default_placement, "above_jp")
@@ -3466,6 +3468,52 @@ class TestCycle5AudioAndSeamFixes(unittest.TestCase):
         pack = export_web_prompt_pack([t_prop], load_profile("universal"))
         arr = json.loads(pack.split("待翻译字幕 JSON：\n```json\n", 1)[1].split("\n```", 1)[0])
         self.assertNotIn("asr", arr[0])
+
+
+class TestBlind30M1Fixes(unittest.TestCase):
+    def test_pale_cyan_with_white_outer_halo_stays_core_fill(self):
+        crop = _make_outlined_glyph_crop(
+            fill_rgb=hex_to_rgb("#9DDAEF"),
+            inner_rgb=hex_to_rgb("#9DDAEF"),
+            outer_rgb=(255, 255, 255),
+            bg_rgb=(120, 140, 180),
+            size=(110, 320),
+        )
+        res = extract_subtitle_color(crop, DetBox(0, 0, 320, 110), [])
+        self.assertEqual(res.mode, "core_fill", f"Pale cyan inverted to white_core_ring: {res}")
+
+    def test_colored_text_on_white_card_stays_core_fill(self):
+        crop = np.full((100, 300, 3), (250, 250, 250), dtype=np.uint8)
+        for x in (30, 100, 170, 240):
+            cv2.rectangle(crop, (x, 22), (x + 42, 78), (60, 120, 220), -1)
+        res = extract_subtitle_color(crop, DetBox(0, 0, 300, 100), [])
+        self.assertNotEqual(res.mode, "white_core_ring", f"Colored text on white card misclassified: {res}")
+
+    def test_embed_multiborder_zero_duplicate_3c_and_trailing_amp(self):
+        import tempfile
+        cfg = load_profile("parako", orientation="vertical")
+        meta = VideoMeta("x.mp4", 1080, 1920, 24.0, 240, 10000)
+        t = Track("t_0001", "dialogue", 0, 2000, (0.2, 0.7, 0.8, 0.78), jp_text="テスト", cn_text="测试", color_hex="#0619B9", color_mode="white_core_ring", speaker_style="角色1#正文#1")
+        with tempfile.TemporaryDirectory() as td:
+            m_ass = Path(td) / "m.ass"
+            f_ass = Path(td) / "f.ass"
+            write_master_ass([t], meta, cfg, m_ass)
+            embed_multiborder(m_ass, cfg, f_ass)
+            txt = f_ass.read_text(encoding="utf-8-sig")
+            l1 = [ln for ln in txt.splitlines() if "L1_base" in ln][0]
+            l2 = [ln for ln in txt.splitlines() if "L2_outer" in ln][0]
+            self.assertIn(r"\3c&H00B91906&", l1)
+            self.assertEqual(l2.count(r"\3c"), 1, f"Duplicate \\3c in L2_outer: {l2}")
+
+    def test_whisper_bgm_segment_keep_rule(self):
+        from autosub.core.audio_verify import _should_keep_asr_segment
+        # High-confidence BGM-backed speech (0ASi12TNMZE: 0.73/-0.13, KTcYJAZZV3E: 0.82/-0.20) MUST be kept
+        self.assertTrue(_should_keep_asr_segment(0.73, -0.13))
+        self.assertTrue(_should_keep_asr_segment(0.82, -0.20))
+        # Genuine silence / low-logprob noise MUST be dropped
+        self.assertFalse(_should_keep_asr_segment(0.90, -0.85))
+        self.assertFalse(_should_keep_asr_segment(0.75, -0.80))
+        self.assertFalse(_should_keep_asr_segment(0.10, -1.20))
 
 
 if __name__ == "__main__":

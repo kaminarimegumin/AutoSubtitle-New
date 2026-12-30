@@ -720,6 +720,17 @@ def _recheck_mismatches_with_anime_whisper(
         return rescued
 
 
+def _should_keep_asr_segment(no_sp: float, avg_lp: float) -> bool:
+    """Reject genuine silence/hallucinations while keeping high-confidence BGM-backed speech."""
+    if avg_lp < -1.15:
+        return False
+    if no_sp >= 0.88 and avg_lp < -0.50:
+        return False
+    if no_sp >= 0.72 and avg_lp < -0.75:
+        return False
+    return True
+
+
 def verify_tracks_with_whisper(
     video_path: str | Path,
     tracks: list[Track],
@@ -802,7 +813,7 @@ def verify_tracks_with_whisper(
         for s in raw_segs:
             no_sp = float(getattr(s, "no_speech_prob", 0.0) or 0.0)
             avg_lp = float(getattr(s, "avg_logprob", 0.0) or 0.0)
-            if no_sp >= 0.72 or avg_lp < -1.15:
+            if not _should_keep_asr_segment(no_sp, avg_lp):
                 continue
             segments.append(AsrSegment(
                 start_ms=int(round(float(s.start) * 1000.0)),

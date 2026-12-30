@@ -206,11 +206,11 @@ def write_master_ass(
         # Inline color override when speaker fell back to 原文同色 or white-core ring
         if tr.kind in ("dialogue", "card"):
             if cfg.style_main.white_core_mode or tr.color_mode == "white_core_ring":
-                tags += f"\\1c&H00FFFFFF&\\3c{rgb_to_ass_bgr(tr.color_hex)}"
+                tags += f"\\1c&H00FFFFFF&\\3c{rgb_to_ass_bgr(tr.color_hex)}&"
             elif style == "原文同色#正文#1" and tr.color_hex.upper() != "#FFFFFF":
-                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}"
+                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
             elif cfg.color_policy == "direct_sample" and tr.color_hex.upper() != emitted_style_hex.get(style, ""):
-                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}"
+                tags += f"\\1c{rgb_to_ass_bgr(tr.color_hex)}&"
         prefix = f"{{{tags}}}" if tags else ""
         # On horizontal native bilingual, emit CN above JP
         if (
@@ -289,11 +289,11 @@ def embed_multiborder(
                 if "\\3c" in outer_text:
                     # Keep outer layer border strictly outer_color
                     import re
-                    outer_text = re.sub(r"\\3c&H[0-9A-Fa-f]{8}&", "", outer_text)
+                    outer_text = re.sub(r"\\3c&H[0-9A-Fa-f]{6,8}&?", "", outer_text)
                 if outer_text.startswith("{"):
-                    outer_text = outer_text.replace("}", f"\\3c{outer_ass}\\bord{bord_str}\\shad{shad_str}}}", 1)
+                    outer_text = outer_text.replace("}", f"\\3c{outer_ass}&\\bord{bord_str}\\shad{shad_str}}}", 1)
                 else:
-                    outer_text = f"{{\\3c{outer_ass}\\bord{bord_str}\\shad{shad_str}}}{outer_text}"
+                    outer_text = f"{{\\3c{outer_ass}&\\bord{bord_str}\\shad{shad_str}}}{outer_text}"
                 out_lines.append(f"Dialogue: 0,{start},{end},白边框#正文#2,{name},{ml},{mr},{mv},{L2_MARKER},{outer_text}")
                 out_lines.append(f"Dialogue: 1,{start},{end},{style},{name},{ml},{mr},{mv},{L1_MARKER},{text}")
             else:

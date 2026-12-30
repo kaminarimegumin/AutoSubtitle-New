@@ -348,12 +348,35 @@ def _extract_interior_pixels(crop: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     # Count only neutral black/charcoal edges so anti-aliased colored edges around a vivid
     # ring do not suppress white_core_ring classification.
     dark_touch_chroma = ((cv2.dilate(chroma_u8, dil_k) > 0) & dark_neutral)
-    inner_y1 = max(0, int(ch * 0.22))
-    inner_y2 = min(ch, max(inner_y1 + 2, int(ch * 0.78)))
-    inner_white_ratio = float(white_mask[inner_y1:inner_y2, :].mean())
+    # Topological enclosed-white check: true white_core_ring encloses interior white components
+    # inside the colored stroke ring, rejecting outer white halos and white card backgrounds.
+    num_w, w_labels, w_stats, _ = cv2.connectedComponentsWithStats(white_mask.astype(np.uint8), connectivity=4)
+    w_border = set(np.unique(np.concatenate([w_labels[0, :], w_labels[-1, :], w_labels[:, 0], w_labels[:, -1]])))
+    w_border.discard(0)
+    k3_w = np.ones((3, 3), dtype=np.uint8)
+    enclosed_white_n = 0
+    for wid in range(1, num_w):
+        if wid in w_border:
+            continue
+        area = int(w_stats[wid, cv2.CC_STAT_AREA])
+        if area < 4:
+            continue
+        lx = int(w_stats[wid, cv2.CC_STAT_LEFT])
+        ly = int(w_stats[wid, cv2.CC_STAT_TOP])
+        lw = int(w_stats[wid, cv2.CC_STAT_WIDTH])
+        lh = int(w_stats[wid, cv2.CC_STAT_HEIGHT])
+        x0, y0 = max(0, lx - 1), max(0, ly - 1)
+        x1, y1 = min(cw, lx + lw + 1), min(ch, ly + lh + 1)
+        comp = w_labels[y0:y1, x0:x1] == wid
+        bndry = (cv2.dilate(comp.astype(np.uint8), k3_w) > 0) & (~comp)
+        if not bndry.any():
+            continue
+        if float((chroma_u8[y0:y1, x0:x1][bndry] > 0).mean()) >= 0.50:
+            enclosed_white_n += area
+
     is_white_core = (
-        inner_white_ratio >= 0.08
-        and ring_white >= 0.35
+        enclosed_white_n >= max(16, int(ch * cw * 0.015))
+        and ring_white >= 0.28
         and int(white_touch_chroma.sum()) > max(10, int(dark_touch_chroma.sum()) * 3)
     )
 
@@ -399,7 +422,8 @@ def extract_subtitle_color(
             rgb = tuple(int(round(0.65 * rgb[i] + 0.35 * prgb[i])) for i in range(3))  # type: ignore[assignment]
     hex_c = rgb_to_hex(rgb)
     style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e, hue_rescues=hue_rescues)
-    mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if is_white_core else "core_fill"
+    is_wc_safe = bool(is_white_core and cie_delta_e(rgb, (255, 255, 255)) >= 42.0)
+    mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if is_wc_safe else "core_fill"
     return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
 
 
@@ -474,7 +498,8 @@ def extract_track_color_multiframe(
     rgb, med_h, purity = picked
     hex_c = rgb_to_hex(rgb)
     style_name, de = _match_palette(rgb, palette, max_delta_e=max_delta_e, hue_rescues=hue_rescues)
-    mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if (white_core_votes * 2 > valid_n) else "core_fill"
+    is_wc_safe = bool((white_core_votes * 2 > valid_n) and cie_delta_e(rgb, (255, 255, 255)) >= 42.0)
+    mode: Literal["core_fill", "white_core_ring"] = "white_core_ring" if is_wc_safe else "core_fill"
     return ColorResult(hex_c, rgb, mode, style_name, de, round(med_h, 1), round(purity, 3))
 
 

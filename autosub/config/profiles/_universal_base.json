@@ -83,7 +83,7 @@
   "horizontal": {
     "reference_resolution": [1920, 1080],
     "is_vertical": false,
-    "default_placement": "bilingual_bottom",
+    "default_placement": "above_jp",
     "dialogue_y_range": [0.65, 0.98],
     "face_flip_y_thresh": 0.50,
     "style_main": {
