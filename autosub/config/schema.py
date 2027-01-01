@@ -70,6 +70,52 @@ class OpTemplate:
 
 
 @dataclass
+class OpScriptLine:
+    text: str
+    start_sec: float
+    end_sec: float
+    style: str = "开场白"
+
+
+@dataclass
+class OpPhashTemplate:
+    """Built-in legacy-compatible single-frame pHash OP detector + fixed ASS script injector."""
+    name: str
+    phash_bits: str
+    skip_sec: float
+    match_threshold: int = 10
+    scan_max_sec: float = 180.0
+    script: list[OpScriptLine] = field(default_factory=list)
+
+
+@dataclass
+class TransitionDetectorConfig:
+    """Data-driven mid-episode transition card detector (flag-card HSV+pHash + legacy pHash fallback)."""
+    enabled: bool = False
+    style: str = "转场#1"
+    mode: Literal["flag_card", "phash_only", "hybrid"] = "hybrid"
+    # Modern yellow-border + white-center + invariant edge-pHash card
+    border_hsv_min: tuple[int, int, int] = (20, 120, 200)
+    border_hsv_max: tuple[int, int, int] = (36, 255, 255)
+    border_min_ratio: float = 0.42
+    center_roi: tuple[float, float, float, float] = (0.15, 0.24, 0.85, 0.76)
+    center_white_min_ratio: float = 0.45
+    anchor_roi: tuple[float, float, float, float] = (0.0, 0.0, 0.18, 1.0)
+    anchor_phash_bits: str = ""
+    anchor_max_dist: int = 10
+    # Legacy switch_roi pHash fallback
+    legacy_roi: tuple[float, float, float, float] = (0.15625, 0.740741, 0.84375, 0.833333)
+    legacy_hashes: list[str] = field(default_factory=list)
+    legacy_threshold: int = 8
+    legacy_min_hits: int = 2
+    # Flag-interior OCR bounding box (excludes bottom chibi props like `死` T-shirt)
+    ocr_roi: tuple[float, float, float, float] = (0.12, 0.18, 0.92, 0.68)
+    min_duration_ms: int = 450
+    max_duration_ms: int = 6000
+    merge_gap_ms: int = 550
+
+
+@dataclass
 class ClassifierConfig:
     """Series-configurable box classification switches (zero hardcoded show tropes in core)."""
     require_white_halo: bool = True
@@ -160,4 +206,6 @@ class ProjectConfig:
     face_flip_y_thresh: float = 0.50
     max_color_delta_e: float = 34.0
     op_templates: list[OpTemplate] = field(default_factory=list)
+    op_phash_templates: list[OpPhashTemplate] = field(default_factory=list)
+    transition: TransitionDetectorConfig | None = None
     extra_styles: list[StylePreset] = field(default_factory=list)

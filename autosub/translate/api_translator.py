@@ -10,6 +10,7 @@ Security guarantees:
 """
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import time
@@ -26,7 +27,14 @@ from autosub.translate.prompt_pack import (
     _translatable_tracks,
     export_web_prompt_pack,
     parse_web_translation_reply,
+    parse_web_translation_reply_ex,
 )
+
+_REPAIR_HIRAGANA_HINT = (
+    "【质量复检】以下条目此前译文残留了日语平假名（如 っ/の/て，例如 わわっ!? 必须译为「哇哇!?」不可写成「哇哇っ!?」）、"
+    "原样照抄或与邻句重复，请彻底改译为纯地道中文，绝不可保留任何日语平假名字符。"
+)
+_STRAY_SOKUON_CN_RE = re.compile(r"っ(?=[!！?？…~～\s]|$)")
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 ZHIPU_CHAT_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -299,11 +307,15 @@ def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]
     defects: list[Track] = []
     seen_ids: set[str] = set()
     prev_jp_n = ""
+    prev2_jp_n = ""
     prev_cn_n = ""
+    prev_cn_raw = ""
     for t in batch:
         if t.id not in mapping:
+            prev2_jp_n = prev_jp_n
             prev_jp_n = _norm_cmp(t.jp_text)
             prev_cn_n = ""
+            prev_cn_raw = ""
             continue
         cn_raw = mapping[t.id][0] or ""
         cn_n = _norm_cmp(cn_raw)
@@ -317,17 +329,33 @@ def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]
         )
         has_residual_hira = bool(_HIRA_RE.search(cn_raw))
         has_meta_note = bool(_META_NOTE_RE.search(cn_raw))
-        is_adj_dup = bool(
-            prev_cn_n
-            and cn_n == prev_cn_n
-            and len(cn_n) >= 4
-            and jp_n != prev_jp_n
-        )
+        is_adj_dup = False
+        if prev_cn_n and cn_n == prev_cn_n and len(cn_n) >= 4 and jp_n != prev_jp_n:
+            is_legit_echo = False
+            if (
+                cn_raw.rstrip().endswith(("?", "？"))
+                and (t.jp_text or "").rstrip().endswith(("?", "？"))
+                and not prev_cn_raw.rstrip().endswith(("?", "？"))
+                and len(cn_n) <= 10
+            ):
+                is_legit_echo = True
+            else:
+                for ref_jp in (prev_jp_n, prev2_jp_n):
+                    if ref_jp and jp_n:
+                        lcs = difflib.SequenceMatcher(None, jp_n, ref_jp).find_longest_match(
+                            0, len(jp_n), 0, len(ref_jp),
+                        ).size
+                        if lcs >= max(4, int(0.55 * min(len(jp_n), len(ref_jp)))):
+                            is_legit_echo = True
+                            break
+            is_adj_dup = not is_legit_echo
         if (is_verbatim or has_residual_hira or has_meta_note or is_adj_dup) and t.id not in seen_ids:
             defects.append(t)
             seen_ids.add(t.id)
+        prev2_jp_n = prev_jp_n
         prev_jp_n = jp_n
         prev_cn_n = cn_n
+        prev_cn_raw = cn_raw
     return defects
 
 
@@ -341,12 +369,21 @@ def _translate_batch_gemini_chain(
     attempts: list[dict],
     models_used: list[str],
     term_refs: list[tuple[str, str, str]] | None = None,
+    allow_suspect_flag: bool = False,
+    repair_hint: str = "",
+    suspect_out: set[str] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
     """Run one batch with immediate 429/error rollover across `chain`.
 
     Returns (mapping: {id: (cn, note)}, source_by_id: {id: 'gemini_free:<model>'}).
     """
-    prompt = export_web_prompt_pack(batch, cfg, term_refs=term_refs)
+    prompt = export_web_prompt_pack(
+        batch,
+        cfg,
+        term_refs=term_refs,
+        allow_suspect_flag=allow_suspect_flag,
+        repair_hint=repair_hint,
+    )
     for model_id in chain:
         t0 = time.perf_counter()
         ok, status, text, reason = _call_gemini_once(cli, api_key, model_id, prompt, timeout_sec)
@@ -356,11 +393,13 @@ def _translate_batch_gemini_chain(
         if not ok:
             # Immediate rollover on 429/503/404/400/timeout — never spin in a retry loop!
             continue
-        mapping, _missing = parse_web_translation_reply(text, batch)
+        mapping, _missing, batch_suspects = parse_web_translation_reply_ex(text, batch)
         if not mapping:
             rec["ok"] = False
             rec["reason"] = "unparseable_reply"
             continue
+        if suspect_out is not None and batch_suspects:
+            suspect_out.update(batch_suspects)
         if model_id not in models_used:
             models_used.append(model_id)
         src_map = {tid: f"gemini_free:{model_id}" for tid in mapping}
@@ -467,6 +506,7 @@ def translate_tracks(
     chain: list[str] = []
     all_mapping: dict[str, tuple[str, str]] = {}
     all_sources: dict[str, str] = {}
+    suspect_ids: set[str] = set()
 
     own_client = http_client is None
     cli = http_client or httpx.Client(timeout=timeout_sec)
@@ -524,7 +564,8 @@ def translate_tracks(
                 batch = translatable[i:i + bsize]
                 refs = _refs_for_batch(batch)
                 mp, sm = _translate_batch_gemini_chain(
-                    cli, gkey, chain, batch, cfg, timeout_sec, attempts, models_used, term_refs=refs,
+                    cli, gkey, chain, batch, cfg, timeout_sec, attempts, models_used,
+                    term_refs=refs, allow_suspect_flag=True, suspect_out=suspect_ids,
                 )
                 # Off-by-one shift guard: discard shifted batch and split strictly smaller (down to 1-line chunks)
                 if _detect_batch_shift(batch, mp):
@@ -569,7 +610,8 @@ def translate_tracks(
                 defects = _find_quality_defects(batch, all_mapping)
                 if defects:
                     dmp, dsm = _translate_batch_gemini_chain(
-                        cli, gkey, chain, defects, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(defects),
+                        cli, gkey, chain, defects, cfg, timeout_sec, attempts, models_used,
+                        term_refs=_refs_for_batch(defects), repair_hint=_REPAIR_HIRAGANA_HINT,
                     )
                     for dt in defects:
                         if dt.id not in dmp:
@@ -589,6 +631,14 @@ def translate_tracks(
                         if (not new_bad) or (old_bad and new_cn != old_cn):
                             all_mapping[dt.id] = dmp[dt.id]
                             all_sources[dt.id] = dsm[dt.id]
+                    # Narrow post-retry sanitizer: strip stray trailing/pre-punct `っ` (e.g. 哇哇っ!?)
+                    # ONLY when doing so removes every hiragana character from `cn`.
+                    for dt in defects:
+                        cur_cn, cur_note = all_mapping.get(dt.id, ("", ""))
+                        if cur_cn and "っ" in cur_cn:
+                            cleaned_cn = _STRAY_SOKUON_CN_RE.sub("", cur_cn)
+                            if cleaned_cn and not _HIRA_RE.search(cleaned_cn):
+                                all_mapping[dt.id] = (cleaned_cn, cur_note)
                 _record_terms(batch, all_mapping)
 
         # Optional free fallbacks ONLY when provider == "auto" (NEVER in strict "gemini_free" mode)
@@ -643,6 +693,7 @@ def translate_tracks(
         "matched": matched,
         "total_translatable": len(translatable),
         "missing_ids": missing_ids,
+        "suspect_ids": sorted(suspect_ids),
         "quality_gate": quality_gate,
         "elapsed_sec": round(time.perf_counter() - t_start, 2),
         "attempts": attempts,

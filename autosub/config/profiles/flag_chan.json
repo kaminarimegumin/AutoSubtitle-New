@@ -176,6 +176,102 @@
       "margin_l": 135,
       "margin_r": 135,
       "margin_v": 50
+    },
+    "op_phash_templates": [
+      {
+        "name": "远古OP",
+        "phash_bits": "1010001000010101100010000000010010011001001000001000100000000000",
+        "skip_sec": 10.6,
+        "match_threshold": 10,
+        "scan_max_sec": 180.0,
+        "script": [
+          {"text": "没有任何优点的路人男", "start_sec": 0.0, "end_sec": 1.62, "style": "开场白"},
+          {"text": "在路人男面前出现的女孩，她的真实身份是...?", "start_sec": 1.62, "end_sec": 4.32, "style": "开场白"},
+          {"text": "死亡flag?", "start_sec": 4.32, "end_sec": 5.52, "style": "开场白"},
+          {"text": "路人男能成功回避死亡flag吗!?", "start_sec": 5.52, "end_sec": 8.22, "style": "开场白"},
+          {"text": "全力回避flag酱!", "start_sec": 8.22, "end_sec": 10.59, "style": "开场白"}
+        ]
+      },
+      {
+        "name": "旧OP",
+        "phash_bits": "1110010111001100000100010111000010010000000100000001001100000110",
+        "skip_sec": 7.67,
+        "match_threshold": 10,
+        "scan_max_sec": 180.0,
+        "script": [
+          {"text": "立起来了!", "start_sec": 2.77, "end_sec": 4.0, "style": "开场白"},
+          {"text": "全力回避flag酱!", "start_sec": 4.86, "end_sec": 6.99, "style": "开场白"}
+        ]
+      },
+      {
+        "name": "新OP-长",
+        "phash_bits": "1000111010010001100100001100101011000011011000010011001010000110",
+        "skip_sec": 48.45,
+        "match_threshold": 10,
+        "scan_max_sec": 180.0,
+        "script": [
+          {"text": "flag回收", "start_sec": 0.4, "end_sec": 2.15, "style": "旁白#1"},
+          {"text": "是引导灵魂走向正确的命运的", "start_sec": 2.15, "end_sec": 4.82, "style": "旁白#1"},
+          {"text": "天界之使命", "start_sec": 4.82, "end_sec": 6.69, "style": "旁白#1"},
+          {"text": "而威胁flag回收的存在——", "start_sec": 6.69, "end_sec": 9.23, "style": "旁白#1"},
+          {"text": "恶魔，从地狱出现了", "start_sec": 9.23, "end_sec": 11.86, "style": "旁白#1"},
+          {"text": "没能被回收flag的灵魂", "start_sec": 11.86, "end_sec": 14.15, "style": "旁白#1"},
+          {"text": "会因为走向错误的命运而堕入地狱", "start_sec": 14.15, "end_sec": 17.65, "style": "旁白#1"},
+          {"text": "为了阻止试图扩大地狱势力的恶魔", "start_sec": 17.65, "end_sec": 20.78, "style": "旁白#1"},
+          {"text": "flag们今天也要战斗!", "start_sec": 20.78, "end_sec": 22.69, "style": "旁白#1"},
+          {"text": "绝对回收Death Flag决不放弃", "start_sec": 24.48, "end_sec": 28.04, "style": "开场白"},
+          {"text": "干劲满满!", "start_sec": 28.32, "end_sec": 30.32, "style": "开场白"},
+          {"text": "却总是失败的死神啊!", "start_sec": 30.32, "end_sec": 32.9, "style": "开场白"},
+          {"text": "但是下次一定会成功回收!", "start_sec": 32.9, "end_sec": 35.73, "style": "开场白"},
+          {"text": "绝对回收! 绝对回收! 绝对回收!", "start_sec": 35.73, "end_sec": 37.98, "style": "开场白"},
+          {"text": "Flag绝对回收! 绝对回收!", "start_sec": 37.98, "end_sec": 39.94, "style": "开场白"},
+          {"text": "DeDeDe Death Flag", "start_sec": 39.94, "end_sec": 40.98, "style": "开场白"},
+          {"text": "绝对回收! 绝对回收! 绝对回收!", "start_sec": 40.98, "end_sec": 43.03, "style": "开场白"},
+          {"text": "Flag绝对回收! 绝对回收! Death Flag", "start_sec": 43.03, "end_sec": 48.43, "style": "开场白"}
+        ]
+      },
+      {
+        "name": "新OP-短",
+        "phash_bits": "1010101010101100010101010011010100110101100100001010100010001000",
+        "skip_sec": 25.66,
+        "match_threshold": 10,
+        "scan_max_sec": 180.0,
+        "script": [
+          {"text": "绝对回收Death Flag决不放弃", "start_sec": 1.708, "end_sec": 5.3, "style": "开场白"},
+          {"text": "干劲满满!", "start_sec": 5.583, "end_sec": 7.583, "style": "开场白"},
+          {"text": "却总是失败的死神啊!", "start_sec": 7.583, "end_sec": 10.542, "style": "开场白"},
+          {"text": "但是下次一定会成功回收!", "start_sec": 10.542, "end_sec": 13.043, "style": "开场白"},
+          {"text": "绝对回收! 绝对回收! 绝对回收!", "start_sec": 13.043, "end_sec": 15.292, "style": "开场白"},
+          {"text": "Flag绝对回收! 绝对回收!", "start_sec": 15.292, "end_sec": 17.25, "style": "开场白"},
+          {"text": "DeDeDe Death Flag", "start_sec": 17.25, "end_sec": 18.292, "style": "开场白"},
+          {"text": "绝对回收! 绝对回收! 绝对回收!", "start_sec": 18.292, "end_sec": 20.333, "style": "开场白"},
+          {"text": "Flag绝对回收! 绝对回收! Death Flag", "start_sec": 20.333, "end_sec": 25.66, "style": "开场白"}
+        ]
+      }
+    ],
+    "transition": {
+      "enabled": true,
+      "style": "转场#1",
+      "mode": "hybrid",
+      "border_hsv_min": [20, 120, 200],
+      "border_hsv_max": [36, 255, 255],
+      "border_min_ratio": 0.42,
+      "center_roi": [0.15, 0.24, 0.85, 0.76],
+      "center_white_min_ratio": 0.45,
+      "anchor_roi": [0.0, 0.0, 0.18, 1.0],
+      "anchor_phash_bits": "1100101010000100100110001010010101001110011000001000001000001000",
+      "anchor_max_dist": 10,
+      "legacy_roi": [0.15625, 0.740741, 0.84375, 0.833333],
+      "legacy_hashes": [
+        "1100000001000000000000001000001010100000100001010100010101000101",
+        "1010010011000000101010001100000001000100000001011000011010100000"
+      ],
+      "legacy_threshold": 8,
+      "legacy_min_hits": 2,
+      "ocr_roi": [0.12, 0.18, 0.92, 0.68],
+      "min_duration_ms": 450,
+      "max_duration_ms": 6000,
+      "merge_gap_ms": 550
     }
   },
   "palette": [

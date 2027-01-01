@@ -47,6 +47,10 @@ from autosub.timing.track_classifier import (
     compute_halo_score,
     filter_tracks_by_fingerprint,
 )
+from autosub.timing.transition_detector import (
+    TransitionTracker,
+    extract_transition_tracks,
+)
 
 _PURE_NUM_RE = re.compile(r"^[\d,\.\s\-\+:：/%]+$")
 _PURE_DEBRIS_PUNCT_RE = re.compile(r"^(?:[\.,\-_'\"`~^:;•●・·#]|[,\-_'\"`~^:;•●・·#]+|\.{1,2})$")
@@ -129,6 +133,7 @@ def _resolve_secondary_rec_paths(cfg: ProjectConfig) -> tuple[str, str] | None:
 
 _COMMON_EN_WORDS = frozenset({
     "OK", "NG", "VS", "TV", "CM", "BGM", "SNS", "FPS", "END", "NEW", "OLD", "YES", "NO", "OFF",
+    "GO", "HP", "MP", "AI", "PC", "CD",
     "MAX", "MIN", "TOP", "PRO", "VIP", "MVP", "DNA", "NPC", "WIN", "LOSE", "GOOD", "BAD", "LOVE",
     "FLAG", "GAME", "OVER", "STOP", "START", "FREE", "NEXT", "OPEN", "CLOSE", "HIGH", "LOW",
     "TIME", "PLAY", "SAVE", "LOAD", "EXIT", "BACK", "MENU", "INFO", "HELP", "LIVE", "TEST",
@@ -354,6 +359,81 @@ def _is_low_conf_latin_debris(tr: Track, peers: list[Track]) -> bool:
         and tr.start_ms < o.end_ms - 60
         for o in peers
     )
+
+
+_LEGAL_CORP_RE = re.compile(r"(Inc\.?|LLC|Corp\.?|Ltd\.?|Plott|商標|登録|All\s*Rights\s*Reserved)", re.IGNORECASE)
+_LEGAL_BRAND_RE = re.compile(r"(Apple|Google|App\s*Store|Play)", re.IGNORECASE)
+_STORE_BADGE_RE = re.compile(r"^(AppStore|GooglePlay|DownloadontheAppStore|GETITONGooglePlay)$", re.IGNORECASE)
+_SHORT_LATIN_PROP_RE = re.compile(r"^[A-Za-z]{1,2}$")
+_LEADING_ASCII_PRINT_LINE_RE = re.compile(r"^[a-z]{3,6}\\N(.+)$", re.DOTALL)
+
+
+def _is_legal_or_store_boilerplate(tr: Track) -> bool:
+    """Reject mobile-game promo trademark disclaimers and standalone app-store badges."""
+    if tr.kind not in ("dialogue", "note", "title"):
+        return False
+    txt = (tr.jp_text or "").strip()
+    if not txt:
+        return False
+    if re.search(r"(©|\(C\)|®|™)", txt) and _LEGAL_CORP_RE.search(txt):
+        return True
+    if ("商標です" in txt or "の商標" in txt) and _LEGAL_BRAND_RE.search(txt):
+        return True
+    compact = re.sub(r"[\s\\N\.,!?:;()（）\[\]・\-_]+", "", txt)
+    if tr.kind in ("dialogue", "note") and _STORE_BADGE_RE.match(compact):
+        hn = tr.bbox[3] - tr.bbox[1]
+        xc = 0.5 * (tr.bbox[0] + tr.bbox[2])
+        if tr.color_mode == "uncolored" or hn < 0.06 or abs(xc - 0.5) > 0.14:
+            return True
+    return False
+
+
+def _is_giant_short_prop(tr: Track, cfg: ProjectConfig) -> bool:
+    """Reject oversized <=2-char horizontal props (e.g., shirt `死`, prop `TE`)."""
+    if cfg.is_vertical or tr.kind != "dialogue":
+        return False
+    txt = (tr.jp_text or "").strip()
+    if not txt or "\\N" in txt or len(txt) > 2:
+        return False
+    return (tr.bbox[3] - tr.bbox[1]) > 0.275
+
+
+def _is_concurrent_short_latin_prop(tr: Track, peers: list[Track]) -> bool:
+    """Reject 1-2 char non-word Latin props (e.g., `TE`) overlapping real CJK dialogue."""
+    if tr.kind != "dialogue":
+        return False
+    txt = (tr.jp_text or "").strip()
+    if not _SHORT_LATIN_PROP_RE.match(txt) or txt.upper() in _COMMON_EN_WORDS:
+        return False
+    hn = tr.bbox[3] - tr.bbox[1]
+    xc = 0.5 * (tr.bbox[0] + tr.bbox[2])
+    if not (tr.ocr_conf < 0.92 or hn > 0.24 or abs(xc - 0.5) > 0.14 or tr.color_mode == "uncolored"):
+        return False
+    dur_ms = max(1, tr.end_ms - tr.start_ms)
+    need_ov = max(120, int(0.50 * dur_ms))
+    return any(
+        o is not tr
+        and o.kind == "dialogue"
+        and _has_cjk_or_kana(o.jp_text)
+        and len((o.jp_text or "").strip()) >= 2
+        and (min(tr.end_ms, o.end_ms) - max(tr.start_ms, o.start_ms)) >= need_ov
+        for o in peers
+    )
+
+
+def _is_prop_line_pair(g_a: Track, g_b: Track) -> bool:
+    """True when an upper tiny shirt-print token (`happy` / uncolored `死`) would fuse onto CJK dialogue below."""
+    if g_a.kind != "dialogue" or g_b.kind != "dialogue":
+        return False
+    upper, lower = (g_a, g_b) if g_a.bbox[1] <= g_b.bbox[1] else (g_b, g_a)
+    ut = (upper.jp_text or "").strip()
+    lt = (lower.jp_text or "").strip()
+    if len(lt) >= 4 and _has_cjk_or_kana(lt):
+        if re.fullmatch(r"[a-z]{1,6}", ut):
+            return True
+        if len(ut) <= 1 and (upper.color_mode != lower.color_mode or upper.color_mode == "uncolored"):
+            return True
+    return False
 
 
 def _is_overhead_numeric_prop(tr: Track, cfg: ProjectConfig) -> bool:
@@ -1625,6 +1705,8 @@ def merge_multiline_tracks(
                     continue
                 if not _is_same_multiline_color(a, b, allow_monochrome):
                     continue
+                if _is_prop_line_pair(g_top if b.bbox[1] < g_top.bbox[1] else g_bot, b):
+                    continue
                 # Try attaching immediately below g_bot or immediately above g_top
                 cand_below = b.bbox[1] - g_bot.bbox[3]
                 cand_above = g_top.bbox[1] - b.bbox[3]
@@ -2009,6 +2091,11 @@ def run_det_track(
     y_lo_z, y_hi_z = cfg.dialogue_y_range
     next_id = 1
     det_time = 0.0
+    trans_tracker = (
+        TransitionTracker(cfg.transition, fps=fps, raw_win=raw_win, sample_fps=cfg.timing.sample_fps)
+        if (cfg.transition is not None and cfg.transition.enabled)
+        else None
+    )
 
     for fidx, ts_ms, frame, flash in iter_video_frames(
         vpath,
@@ -2025,6 +2112,8 @@ def run_det_track(
         skip_iv = _in_skip_interval(ts_ms, skip_intervals_ms)
         if skip_iv is not None:
             op_skipped_frames += 1
+            if trans_tracker is not None:
+                trans_tracker.flush_at(skip_iv[0])
             if active:
                 s_iv_ms = skip_iv[0]
                 for at in active:
@@ -2044,6 +2133,18 @@ def run_det_track(
                 if at.last_flash_gap <= 3:
                     at.last_ms = ts_ms
                     at.last_fidx = fidx
+            continue
+        if trans_tracker is not None and trans_tracker.observe(fidx, ts_ms, frame):
+            if active:
+                for at in active:
+                    if at.last_ms > ts_ms:
+                        at.last_ms = ts_ms
+                    at.refined_end_fidx = at.last_fidx
+                    finished.append(at)
+                active = []
+            prev_det_zone_halo = None
+            prev_det_zone_gray = None
+            frames_since_det = 0
             continue
 
         # --- Dual-Channel Keyframe Skip Gating (CPU only; GPU runs full sampled Det) ---
@@ -2355,6 +2456,7 @@ def run_det_track(
         # Optional lazy secondary CJK recognizer fallback (Experiment 2A + P3 padded art-katakana rescue)
         sec_conf_thresh = float(cfg.timing.secondary_rec_conf)
         sec_paths = _resolve_secondary_rec_paths(cfg) if sec_conf_thresh > 0.0 else None
+        sec_rec_inst: OnnxRecognizer | None = None
         secondary_rec_used = 0
         secondary_rec_improved = 0
         if sec_paths is not None:
@@ -2367,10 +2469,11 @@ def run_det_track(
                 )
             ]
             if sec_idxs:
-                sec_rec = OnnxRecognizer(
+                sec_rec_inst = OnnxRecognizer(
                     sec_paths[0], sec_paths[1],
                     device=cfg.timing.device, cpu_threads=cfg.timing.cpu_threads,
                 )
+                sec_rec = sec_rec_inst
                 sec_crops: list[np.ndarray] = []
                 for idx in sec_idxs:
                     bc = kept_ats[idx][1].best_crop
@@ -2407,6 +2510,7 @@ def run_det_track(
                     tr.jp_text = "…"
                     tr.ocr_conf = max(tr.ocr_conf, 0.85)
     else:
+        sec_rec_inst = None
         secondary_rec_used = 0
         secondary_rec_improved = 0
     rec_time = time.perf_counter() - tr0
@@ -2509,6 +2613,15 @@ def run_det_track(
         if _is_stray_single_ascii_ghost(tr, prelim) or _is_low_conf_latin_debris(tr, prelim):
             decor_box_count += 1
             continue
+        if _is_legal_or_store_boilerplate(tr) or _is_giant_short_prop(tr, cfg) or _is_concurrent_short_latin_prop(tr, prelim):
+            decor_box_count += 1
+            continue
+        if tr.kind == "dialogue":
+            m_lead = _LEADING_ASCII_PRINT_LINE_RE.match(tr.jp_text or "")
+            if m_lead:
+                tail = m_lead.group(1).strip()
+                if len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", tail)) >= 4:
+                    tr.jp_text = tail
         filtered.append(tr)
 
     # P1: Whole-video style fingerprint + 8-feature soft-scorer debris removal (before card promotion / merge)
@@ -2604,6 +2717,21 @@ def run_det_track(
     # Zero-clipping representative-frame exact BT.709 color refinement via ffmpeg (before ID renumbering).
     ff_color_refined, ff_color_sec = _refine_cluster_colors_ffmpeg(polished, vpath, meta, cfg, at_by_id)
 
+    # Flush & OCR detected mid-episode transition cards strictly inside `ocr_roi`
+    if trans_tracker is not None:
+        trans_tracker.flush_at(None)
+        if trans_tracker.segments and cfg.transition is not None:
+            trans_tracks = extract_transition_tracks(
+                trans_tracker.segments,
+                cfg.transition,
+                cfg,
+                detector,
+                recognizer,
+                secondary_recognizer=sec_rec_inst,
+            )
+            trans_tracks = _clip_tracks_outside_intervals(trans_tracks, skip_intervals_ms)
+            polished.extend(trans_tracks)
+
     polished.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
     for i, tr in enumerate(polished, 1):
         tr.id = f"t_{i:04d}"
@@ -2637,7 +2765,7 @@ def run_det_track(
         "speed_x": round((meta.duration_ms / 1000.0) / max(0.01, total_s), 2),
         "counts_by_kind": {
             k: sum(1 for t in polished if t.kind == k)
-            for k in ("dialogue", "title", "card", "note", "decor")
+            for k in ("dialogue", "title", "card", "note", "transition", "op", "decor")
         },
     }
     if on_progress:

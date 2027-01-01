@@ -261,6 +261,16 @@ def _peak_median_rgb(
     return (mr, mg, mb), med_h, purity * (0.6 + 0.4 * sat_factor)
 
 
+def _bgr_median_lab_chroma(bgr_px: np.ndarray) -> float:
+    if bgr_px is None or len(bgr_px) == 0:
+        return 0.0
+    mb, mg, mr = [int(round(float(x))) for x in np.median(bgr_px, axis=0)]
+    lab = cv2.cvtColor(np.uint8([[[mb, mg, mr]]]), cv2.COLOR_BGR2LAB)[0, 0]
+    da = float(int(lab[1]) - 128)
+    db = float(int(lab[2]) - 128)
+    return float((da * da + db * db) ** 0.5)
+
+
 def _extract_dark_core_pixels(
     crop: np.ndarray,
     hsv: np.ndarray,
@@ -277,8 +287,8 @@ def _extract_dark_core_pixels(
         | ((hsv[:, :, 1] < 30) & (hsv[:, :, 2] > 235))
     )
     achromatic_bright = (
-        ((hsv[:, :, 1] < 20) & (hsv[:, :, 2] >= 175))
-        | ((hsv[:, :, 1] < 28) & (hsv[:, :, 2] >= 225))
+        ((hsv[:, :, 1] < 16) & (hsv[:, :, 2] >= 175))
+        | ((hsv[:, :, 1] < 18) & (hsv[:, :, 2] >= 235))
     )
     dark_raw = _compute_dark_outline_mask(crop, hsv, luma)
     k3 = np.ones((3, 3), dtype=np.uint8)
@@ -336,7 +346,7 @@ def _extract_dark_core_pixels(
         (core_mask > 0)
         & (~achromatic_bright)
         & (~dark_raw)
-        & (hsv[:, :, 1] >= 20)
+        & (hsv[:, :, 1] >= 15)
         & (hsv[:, :, 2] >= 78)
     )
     white_core = (white_core_mask > 0) & achromatic_bright
@@ -460,7 +470,12 @@ def _extract_color_layers(crop: np.ndarray) -> _LayerExtraction | None:
             r2 = d13 & (~d5)
             if r2.any() and float(white_wall[r2].mean()) >= 0.50:
                 halo_hex = "#FFFFFF"
-        is_white_fill = float(np.median(dc[1][:, 1])) < 24.0 and float(np.median(dc[1][:, 2])) >= 175.0
+        med_s = float(np.median(dc[1][:, 1]))
+        med_v = float(np.median(dc[1][:, 2]))
+        lab_c = _bgr_median_lab_chroma(dc[0])
+        is_white_fill = (med_v >= 175.0) and (
+            med_s < 15.0 or (med_s < 26.0 and lab_c < 8.5)
+        )
         mode_dc: ColorMode = "uncolored" if is_white_fill else "core_fill"
         return _LayerExtraction(dc[0], dc[1], mode_dc, True, out_bgr, halo_hex)
 

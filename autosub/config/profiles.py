@@ -12,11 +12,14 @@ from typing import Any, Literal
 from autosub.config.schema import (
     ClassifierConfig,
     HueRescueRule,
+    OpPhashTemplate,
+    OpScriptLine,
     OpTemplate,
     PaletteEntry,
     ProjectConfig,
     StylePreset,
     TimingConfig,
+    TransitionDetectorConfig,
     TranslationConfig,
 )
 from autosub.core.color import rgb_to_ass_bgr
@@ -259,6 +262,72 @@ def load_profile(
                 scan_max_sec=float(raw_op.get("scan_max_sec") or 210.0),
             )
         )
+    op_phash_templates: list[OpPhashTemplate] = []
+    for raw_ph in data.get("op_phash_templates", []) or []:
+        if not isinstance(raw_ph, dict):
+            continue
+        bits = str(raw_ph.get("phash_bits") or "").strip()
+        if not bits:
+            continue
+        script_lines: list[OpScriptLine] = []
+        for ln in raw_ph.get("script") or []:
+            if not isinstance(ln, dict):
+                continue
+            tx = str(ln.get("text") or "").strip()
+            if not tx:
+                continue
+            script_lines.append(
+                OpScriptLine(
+                    text=tx,
+                    start_sec=float(ln.get("start_sec", ln.get("start", 0.0))),
+                    end_sec=float(ln.get("end_sec", ln.get("end", 0.0))),
+                    style=str(ln.get("style") or "开场白").strip(),
+                )
+            )
+        op_phash_templates.append(
+            OpPhashTemplate(
+                name=str(raw_ph.get("name") or "OP").strip(),
+                phash_bits=bits,
+                skip_sec=float(raw_ph.get("skip_sec") or 0.0),
+                match_threshold=int(raw_ph.get("match_threshold", 10)),
+                scan_max_sec=float(raw_ph.get("scan_max_sec", 180.0)),
+                script=script_lines,
+            )
+        )
+    transition_cfg: TransitionDetectorConfig | None = None
+    tr_raw = data.get("transition")
+    if isinstance(tr_raw, dict) and tr_raw.get("enabled"):
+        def _t3(val: Any, default: tuple[int, int, int]) -> tuple[int, int, int]:
+            if isinstance(val, (list, tuple)) and len(val) == 3:
+                return (int(val[0]), int(val[1]), int(val[2]))
+            return default
+
+        def _t4(val: Any, default: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+            if isinstance(val, (list, tuple)) and len(val) == 4:
+                return (float(val[0]), float(val[1]), float(val[2]), float(val[3]))
+            return default
+
+        transition_cfg = TransitionDetectorConfig(
+            enabled=True,
+            style=str(tr_raw.get("style") or "转场#1").strip(),
+            mode=str(tr_raw.get("mode") or "hybrid").strip(),  # type: ignore[arg-type]
+            border_hsv_min=_t3(tr_raw.get("border_hsv_min"), (20, 120, 200)),
+            border_hsv_max=_t3(tr_raw.get("border_hsv_max"), (36, 255, 255)),
+            border_min_ratio=float(tr_raw.get("border_min_ratio", 0.42)),
+            center_roi=_t4(tr_raw.get("center_roi"), (0.15, 0.24, 0.85, 0.76)),
+            center_white_min_ratio=float(tr_raw.get("center_white_min_ratio", 0.45)),
+            anchor_roi=_t4(tr_raw.get("anchor_roi"), (0.0, 0.0, 0.18, 1.0)),
+            anchor_phash_bits=str(tr_raw.get("anchor_phash_bits") or "").strip(),
+            anchor_max_dist=int(tr_raw.get("anchor_max_dist", 10)),
+            legacy_roi=_t4(tr_raw.get("legacy_roi"), (0.15625, 0.740741, 0.84375, 0.833333)),
+            legacy_hashes=[str(h).strip() for h in (tr_raw.get("legacy_hashes") or []) if str(h).strip()],
+            legacy_threshold=int(tr_raw.get("legacy_threshold", 8)),
+            legacy_min_hits=int(tr_raw.get("legacy_min_hits", 2)),
+            ocr_roi=_t4(tr_raw.get("ocr_roi"), (0.12, 0.18, 0.92, 0.68)),
+            min_duration_ms=int(tr_raw.get("min_duration_ms", 450)),
+            max_duration_ms=int(tr_raw.get("max_duration_ms", 6000)),
+            merge_gap_ms=int(tr_raw.get("merge_gap_ms", 400)),
+        )
     classifier = ClassifierConfig(**data.get("classifier", {}))
     color_policy = data.get("color_policy", "direct_sample")
     color_cluster_delta_e = float(data.get("color_cluster_delta_e", 10.0))
@@ -289,6 +358,8 @@ def load_profile(
         face_flip_y_thresh=float(data.get("face_flip_y_thresh", 0.50)),
         max_color_delta_e=float(data.get("max_color_delta_e", 34.0)),
         op_templates=op_templates,
+        op_phash_templates=op_phash_templates,
+        transition=transition_cfg,
         extra_styles=extra_styles,
     )
 

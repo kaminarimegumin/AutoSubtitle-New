@@ -24,7 +24,7 @@ _LINE_ID_RE = re.compile(r"^\s*(?:[-*•]\s*)?(?:\[(t_\d{3,6})\]|(t_\d{3,6}))\s*
 def _translatable_tracks(tracks: list[Track]) -> list[Track]:
     return [
         t for t in tracks
-        if t.kind in ("dialogue", "title", "card", "note") and (t.jp_text or "").strip()
+        if t.kind in ("dialogue", "title", "card", "note", "transition") and (t.jp_text or "").strip()
     ]
 
 
@@ -33,6 +33,8 @@ def export_web_prompt_pack(
     cfg: ProjectConfig,
     out_path: str | Path | None = None,
     term_refs: list[tuple[str, str, str]] | None = None,
+    allow_suspect_flag: bool = False,
+    repair_hint: str = "",
 ) -> str:
     """Build a ready-to-paste translation prompt for ANY free web chat AI."""
     items = []
@@ -82,13 +84,22 @@ def export_web_prompt_pack(
         extra_lines.append(
             f"{next_idx}. 部分条目附带 \"asr\"（Whisper 语音听写参考），仅在 \"jp\" 疑似 OCR 错字、漏字或乱码时结合上下文辅助纠偏；汉字写法、专有名词与标点优先以画面 \"jp\" 及对照表为准。\n"
         )
+        next_idx += 1
+    if allow_suspect_flag:
+        extra_lines.append(
+            f"{next_idx}. 若结合前后文判断某条 \"jp\" 明显存在 OCR 错字、截断、乱码或句首/句尾突兀混入画面背景字（如衣服印花英文或无关单字），可额外在该条目加 \"suspect\": true（正常台词不要加此字段）。\n"
+        )
+        next_idx += 1
+    if repair_hint.strip():
+        extra_lines.append(f"{next_idx}. {repair_hint.strip()}\n")
+        next_idx += 1
     glossary_block = "".join(extra_lines)
     rules = (
         f"你是{series_label}的资深中文字幕组翻译。\n"
         "请把下面 JSON 里的外文字幕翻译成符合以下要求的中文：\n"
         "1. 严格保持每条 `id` 一一对应，禁止合并、拆分、漏行、把 `id+1` 的内容提前挪到 `id` 或改变顺序；短碎片只翻自身对应分句。\n"
         f"2. 翻译风格：{style_hint}\n"
-        "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"card\"` 保留人名/标题/标签格式；带 `\"screen_text\": true` 的画面短字按字面保留，不要脑补成无关台词。\n"
+        "3. `kind=\"title\"` 翻成简短有力的小标题；`kind=\"transition\"` 翻成简短有力的转场章节标题（句尾不加句号）；`kind=\"card\"` 保留人名/标题/标签格式；带 `\"screen_text\": true` 的画面短字按字面保留，不要脑补成无关台词。\n"
         "4. 禁止原样照抄日文或残留日文假名/助词（如「のに」「っ」「予定」等），禁止输出字面 ` / `；第一人称「ボク/俺/私」一律译作「我」，严禁脑补成「博主」等无关词；换行适中（5 个汉字以内短句不插 `\\N`），保留原文占位符数量（如两个「○○」不可省略为一个）及反问、转折、感叹语气。\n"
         "5. 只输出一个合法的 JSON 数组代码块，不要多余寒暄或解释：\n"
         f"{glossary_block}"
@@ -131,21 +142,14 @@ def _extract_json_array(text: str) -> list[dict] | None:
     return None
 
 
-def parse_web_translation_reply(
+def parse_web_translation_reply_ex(
     reply_text: str,
     tracks: list[Track],
-) -> tuple[dict[str, tuple[str, str]], list[str]]:
-    """Parse AI web reply strictly by track `id`.
-
-    Supports:
-    - Fenced ```json [...] ``` array
-    - Raw JSON array `[{\"id\": ..., \"cn\": ..., \"note\": ...}]`
-    - Fallback numbered lines: `[t_0001] 译文` or `t_0001: 译文`
-
-    Returns (mapping: {id: (cn_text, note)}, missing_ids).
-    """
+) -> tuple[dict[str, tuple[str, str]], list[str], set[str]]:
+    """Parse AI web reply strictly by track `id`, also returning optional `suspect_ids`."""
     valid_ids = {t.id for t in _translatable_tracks(tracks)}
     mapping: dict[str, tuple[str, str]] = {}
+    suspect_ids: set[str] = set()
 
     arr = _extract_json_array(reply_text or "")
     if arr is not None:
@@ -159,6 +163,8 @@ def parse_web_translation_reply(
             note = str(item.get("note", "") or "").strip()
             if cn:
                 mapping[tid] = (cn, note)
+            if item.get("suspect") is True:
+                suspect_ids.add(tid)
     else:
         for m in _LINE_ID_RE.finditer(reply_text or ""):
             tid = (m.group(1) or m.group(2) or "").strip()
@@ -167,6 +173,23 @@ def parse_web_translation_reply(
                 mapping[tid] = (cn, "")
 
     missing = [t.id for t in _translatable_tracks(tracks) if t.id not in mapping]
+    return mapping, missing, suspect_ids
+
+
+def parse_web_translation_reply(
+    reply_text: str,
+    tracks: list[Track],
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Parse AI web reply strictly by track `id`.
+
+    Supports:
+    - Fenced ```json [...] ``` array
+    - Raw JSON array `[{\"id\": ..., \"cn\": ..., \"note\": ...}]`
+    - Fallback numbered lines: `[t_0001] 译文` or `t_0001: 译文`
+
+    Returns (mapping: {id: (cn_text, note)}, missing_ids).
+    """
+    mapping, missing, _suspects = parse_web_translation_reply_ex(reply_text, tracks)
     return mapping, missing
 
 

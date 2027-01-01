@@ -2,8 +2,21 @@
 """JackBlock 2D collision-free subtitle layout engine."""
 from __future__ import annotations
 
+import re
+
 from autosub.config.schema import ProjectConfig
 from autosub.core.models import Track, VideoMeta
+
+_CJK_KANA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def _is_substantial_multiline_jp(jp_text: str) -> bool:
+    """True only for genuine >=2-line JP subtitles (ignores 1-word T-shirt attachments like `happy\\N...` or `死\\N...`)."""
+    parts = [p.strip() for p in (jp_text or "").replace("\\N", "\n").split("\n") if p.strip()]
+    if len(parts) < 2:
+        return False
+    sub_lines = [p for p in parts if len(_CJK_KANA_RE.findall(p)) >= 3 or len(p) >= 6]
+    return len(sub_lines) >= 2
 
 
 def _overlaps_ms(a: Track, b: Track, tol_ms: int = 80) -> bool:
@@ -21,13 +34,33 @@ def _rendered_line_count(tr: Track) -> int:
     return max(1, txt.count("\\N") + 1)
 
 
-def _quantize_row_anchors(tracks: list[Track], tol: float = 0.028) -> dict[str, tuple[float, float]]:
+def _quantize_row_anchors(
+    tracks: list[Track],
+    is_vertical: bool = True,
+    tol: float | None = None,
+) -> dict[str, tuple[float, float]]:
     """Stabilize Y anchors per original JP row so lines on the same baseline share ONE exact pos_y.
 
     Clusters single-line `above_jp` rows by bottom baseline `y2` (immune to tall `！`/`~` upward growth
-    that caused 98px jumps on `30-39s`), keeping distinct vertical rows faithfully separated.
+    and DBNet unclip inflation), keeping distinct vertical rows and genuine 2-line JP subtitles separated.
     """
     anchors: dict[str, tuple[float, float]] = {}
+
+    above_all = [t for t in tracks if t.kind == "dialogue" and t.placement == "above_jp"]
+    hs_1l = sorted(
+        (t.bbox[3] - t.bbox[1])
+        for t in above_all
+        if not _is_substantial_multiline_jp(t.jp_text)
+    )
+    h_med = hs_1l[len(hs_1l) // 2] if hs_1l else (0.08 if is_vertical else 0.11)
+    if is_vertical:
+        eff_tol = 0.028 if tol is None else tol
+        max_single_h = max(0.140, min(0.165, h_med * 1.75))
+        below_tol = 0.026
+    else:
+        eff_tol = 0.042 if tol is None else tol
+        max_single_h = max(0.220, min(0.295, h_med * 1.80))
+        below_tol = 0.032
 
     def _cluster_above(items: list[Track]) -> None:
         clusters: list[dict] = []
@@ -37,7 +70,7 @@ def _quantize_row_anchors(tracks: list[Track], tol: float = 0.028) -> dict[str, 
             best_d = 999.0
             for cl in clusters:
                 d = abs(v - cl["med"])
-                if d <= tol and d < best_d:
+                if d <= eff_tol and d < best_d:
                     best_d = d
                     best = cl
             if best is not None:
@@ -49,7 +82,42 @@ def _quantize_row_anchors(tracks: list[Track], tol: float = 0.028) -> dict[str, 
                 clusters.append({"vals": [v], "med": v, "tracks": [tr]})
         for cl in clusters:
             y1s = sorted(t.bbox[1] for t in cl["tracks"])
-            anc_y1 = max(y1s[0], y1s[len(y1s) // 2] - 0.012) if len(y1s) >= 2 else y1s[0]
+            if len(y1s) >= 2:
+                med_y1 = y1s[len(y1s) // 2]
+                if is_vertical:
+                    anc_y1 = max(y1s[0], med_y1 - 0.012)
+                else:
+                    p10_y1 = y1s[max(0, int(len(y1s) * 0.10))]
+                    anc_y1 = max(p10_y1, med_y1 - 0.008)
+            else:
+                anc_y1 = y1s[0]
+            for tr in cl["tracks"]:
+                cur_a1, cur_a2 = anchors.get(tr.id, (tr.bbox[1], tr.bbox[3]))
+                anchors[tr.id] = (anc_y1, cur_a2)
+
+    def _cluster_above_multiline(items: list[Track], y1_tol: float = 0.025) -> None:
+        clusters: list[dict] = []
+        for tr in sorted(items, key=lambda t: t.bbox[1]):
+            v = tr.bbox[1]
+            best = None
+            best_d = 999.0
+            for cl in clusters:
+                d = abs(v - cl["med"])
+                if d <= y1_tol and d < best_d:
+                    best_d = d
+                    best = cl
+            if best is not None:
+                best["vals"].append(v)
+                best["vals"].sort()
+                best["med"] = best["vals"][len(best["vals"]) // 2]
+                best["tracks"].append(tr)
+            else:
+                clusters.append({"vals": [v], "med": v, "tracks": [tr]})
+        for cl in clusters:
+            if len(cl["tracks"]) < 2:
+                continue
+            y1s = sorted(t.bbox[1] for t in cl["tracks"])
+            anc_y1 = max(y1s[0], y1s[len(y1s) // 2] - 0.006)
             for tr in cl["tracks"]:
                 cur_a1, cur_a2 = anchors.get(tr.id, (tr.bbox[1], tr.bbox[3]))
                 anchors[tr.id] = (anc_y1, cur_a2)
@@ -62,7 +130,7 @@ def _quantize_row_anchors(tracks: list[Track], tol: float = 0.028) -> dict[str, 
             best_d = 999.0
             for cl in clusters:
                 d = abs(v - cl["med"])
-                if d <= 0.026 and d < best_d:
+                if d <= below_tol and d < best_d:
                     best_d = d
                     best = cl
             if best is not None:
@@ -78,9 +146,16 @@ def _quantize_row_anchors(tracks: list[Track], tol: float = 0.028) -> dict[str, 
                 cur_a1, cur_a2 = anchors.get(tr.id, (tr.bbox[1], tr.bbox[3]))
                 anchors[tr.id] = (cur_a1, anc_y2)
 
-    above_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "above_jp" and (t.bbox[3] - t.bbox[1]) <= 0.140]
+    above_single = [
+        t for t in above_all
+        if (not _is_substantial_multiline_jp(t.jp_text)) and (t.bbox[3] - t.bbox[1]) <= max_single_h
+    ]
     below_items = [t for t in tracks if t.kind == "dialogue" and t.placement == "below_jp"]
-    _cluster_above(above_items)
+    _cluster_above(above_single)
+    if not is_vertical:
+        above_ml = [t for t in above_all if _is_substantial_multiline_jp(t.jp_text)]
+        if len(above_ml) >= 2:
+            _cluster_above_multiline(above_ml)
     _cluster_below(below_items)
     return anchors
 
@@ -143,8 +218,11 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                 tr.pos_y = int(round(max(0.08, y1 - 0.006) * ph))
             continue
 
-        if tr.kind == "decor":
+        if tr.kind in ("decor", "op", "transition"):
             tr.placement = "in_place"
+            tr.pos_x = None
+            tr.pos_y = None
+            tr.alignment = None
             continue
 
         # --- Dialogue tracks ---
@@ -269,17 +347,24 @@ def layout_tracks(tracks: list[Track], meta: VideoMeta, cfg: ProjectConfig) -> l
                     o.pos_x = max(cfg.style_note.margin_l, int(round(grp_x1 * pw)))
                     o.pos_y = below_y
 
-    # Stabilize vertical Y anchors per original JP row (zero bounce on same row!)
-    if cfg.is_vertical and dlg_tracks:
-        row_anchors = _quantize_row_anchors(dlg_tracks)
+    # Stabilize Y anchors per original JP row on BOTH vertical and horizontal (zero bounce on same row!)
+    if dlg_tracks:
+        row_anchors = _quantize_row_anchors(dlg_tracks, is_vertical=cfg.is_vertical)
+        base_y_h = ph - cfg.style_main.margin_v
         for tr in dlg_tracks:
             if tr.id not in row_anchors:
                 continue
             ay1, ay2 = row_anchors[tr.id]
-            if tr.placement == "below_jp":
-                tr.pos_y = int(round(min(0.92, ay2) * ph)) + gap_px
-            elif tr.placement == "above_jp":
-                tr.pos_y = max(line_step, int(round(ay1 * ph)) - gap_px)
+            if cfg.is_vertical:
+                if tr.placement == "below_jp":
+                    tr.pos_y = int(round(min(0.92, ay2) * ph)) + gap_px
+                elif tr.placement == "above_jp":
+                    tr.pos_y = max(line_step, int(round(ay1 * ph)) - gap_px)
+            else:
+                if tr.placement == "below_jp":
+                    tr.pos_y = int(round(min(0.90, ay2) * ph)) + 10
+                elif tr.placement == "above_jp":
+                    tr.pos_y = max(line_step + 24, min(base_y_h, int(round(ay1 * ph)) - 6))
 
     # Resolve simultaneous vertical dialogue stacking: clique-constrained vertical coupling
     # using actual rendered \N line counts so post-translation wraps never collide!

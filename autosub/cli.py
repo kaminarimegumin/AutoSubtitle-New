@@ -30,7 +30,12 @@ from autosub.runtime_paths import (
     resolve_binary,
 )
 from autosub.timing.det_track import run_det_track
-from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
+from autosub.timing.op_matcher import (
+    build_op_tracks,
+    burn_with_op_replacement,
+    detect_op_in_video,
+    detect_phash_op_in_video,
+)
 from autosub.timing.ocr_runtime import (
     OnnxDetector,
     OnnxRecognizer,
@@ -39,6 +44,7 @@ from autosub.timing.ocr_runtime import (
 )
 from autosub.translate.api_translator import evaluate_translation_gate, translate_tracks
 from autosub.translate.prompt_pack import export_web_prompt_pack
+from autosub.translate.vision_rescue import run_vision_rescue
 
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 
@@ -61,11 +67,17 @@ def _collect_videos(inputs: list[str]) -> list[Path]:
 def _burn_preview(video_path: Path, ass_path: Path, out_mp4: Path) -> None:
     ffmpeg = resolve_binary("ffmpeg")
     esc = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
+    fonts_dir = get_app_root() / "fonts"
+    if fonts_dir.is_dir():
+        esc_fonts = str(fonts_dir.resolve()).replace("\\", "/").replace(":", "\\:")
+        vf = f"ass='{esc}':fontsdir='{esc_fonts}'"
+    else:
+        vf = f"ass='{esc}'"
     subprocess.run(
         [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(video_path),
-            "-vf", f"ass='{esc}'",
+            "-vf", vf,
             "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "copy",
             str(out_mp4),
         ],
@@ -205,11 +217,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"\n[{idx}/{len(videos)}] {vp.name} ({meta.width}x{meta.height}, {orient}, {meta.duration_ms/1000.0:.1f}s) ...", flush=True)
 
         op_match = detect_op_in_video(vp, cfg.op_templates) if cfg.op_templates else None
-        skip_intervals_ms = [(op_match.start_ms, op_match.end_ms)] if op_match is not None else None
+        op_phash_match = None
+        if op_match is None and cfg.op_phash_templates:
+            op_phash_match = detect_phash_op_in_video(vp, cfg.op_phash_templates)
+        skip_intervals_ms = None
         if op_match is not None:
+            skip_intervals_ms = [(op_match.start_ms, op_match.end_ms)]
             print(
                 f"  [OP] 命中「{op_match.name}」({op_match.start_ms/1000.0:.2f}s->{op_match.end_ms/1000.0:.2f}s，"
                 f"匹配率 {op_match.match_ratio:.0%})，已跳过该段 OCR 与翻译",
+                flush=True,
+            )
+        elif op_phash_match is not None:
+            skip_intervals_ms = [(op_phash_match.start_ms, op_phash_match.end_ms)]
+            print(
+                f"  [OP] 命中内置指纹「{op_phash_match.name}」({op_phash_match.start_ms/1000.0:.2f}s->{op_phash_match.end_ms/1000.0:.2f}s，"
+                f"距离={op_phash_match.hamming_dist}，共 {len(op_phash_match.script)} 句歌词轴)",
                 flush=True,
             )
 
@@ -221,15 +244,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
             recognizer=rec,
             skip_intervals_ms=skip_intervals_ms,
         )
+        if op_phash_match is not None:
+            tracks.extend(build_op_tracks(op_phash_match, meta.duration_ms))
+            tracks.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
         layout_tracks(tracks, meta, cfg)
         dt = time.perf_counter() - t0
         active = [t for t in tracks if t.kind != "decor"]
+        trans_cnt = sum(1 for t in active if t.kind == "transition")
+        op_cnt = sum(1 for t in active if t.kind == "op")
+        extra_tag = ""
+        if op_cnt or trans_cnt:
+            extra_tag = f" | OP={op_cnt} | 转场={trans_cnt}"
         print(
-            f"  [打轴] {dt:.2f}s ({tel['speed_x']:.2f}x) | 轨数={len(active)} "
+            f"  [打轴] {dt:.2f}s ({tel['speed_x']:.2f}x) | 轨数={len(active)}{extra_tag} "
             f"| 后端={tel['det_provider']}/{tel['rec_provider']}",
             flush=True,
         )
 
+        audio_rep = None
         audio_rep_dict: dict | None = None
         if args.whisper:
             tracks, audio_rep = verify_tracks_with_whisper(
@@ -269,7 +301,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         ocr_txt.write_text(
             "\n".join(
-                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text}"
+                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text or t.cn_text}"
                 for t in active
             ) + "\n",
             encoding="utf-8",
@@ -288,7 +320,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 required_key_suffix=args.key_suffix or None,
             )
             for _ in range(2):
-                missing = [t for t in tracks if t.kind != "decor" and not t.cn_text.strip()]
+                missing = [t for t in tracks if t.kind not in ("decor", "op") and (t.jp_text or "").strip() and not t.cn_text.strip()]
                 if not missing:
                     break
                 time.sleep(2.0)
@@ -297,6 +329,42 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     env_path=env_path,
                     required_key_suffix=args.key_suffix or None,
                 )
+            if not args.no_vision_rescue:
+                gate_pre = evaluate_translation_gate(tracks)
+                tracks, vr_rep = run_vision_rescue(
+                    vp,
+                    tracks,
+                    meta,
+                    cfg,
+                    audio_rep=audio_rep,
+                    suspect_ids=tr_tel.get("suspect_ids"),
+                    gate_defect_ids=gate_pre["defect_ids"],
+                    env_path=env_path,
+                    required_key_suffix=args.key_suffix or None,
+                )
+                if vr_rep.frames_sent > 0:
+                    print(
+                        f"  [视觉复核] ({vr_rep.model or '降级'}) {vr_rep.frames_sent}帧/{vr_rep.batches}批 {vr_rep.elapsed_sec:.2f}s "
+                        f"| 改={vr_rep.tracks_fixed} | 删={vr_rep.tracks_dropped} "
+                        f"| 补捞={vr_rep.missed_rescued} | 消警={vr_rep.missed_dismissed} | 校色={vr_rep.colors_reassigned}"
+                        + (f" | 错误={vr_rep.error}" if vr_rep.error else ""),
+                        flush=True,
+                    )
+                if (vr_rep.tracks_fixed + vr_rep.tracks_dropped + vr_rep.missed_rescued + vr_rep.colors_reassigned + vr_rep.missed_dismissed) > 0:
+                    active = [t for t in tracks if t.kind != "decor"]
+                    layout_tracks(tracks, meta, cfg)
+                    write_master_ass(tracks, meta, cfg, jp_master)
+                    embed_multiborder(jp_master, cfg, jp_final)
+                    ocr_txt.write_text(
+                        "\n".join(
+                            f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text or t.cn_text}"
+                            for t in active
+                        ) + "\n",
+                        encoding="utf-8",
+                    )
+                    if audio_rep is not None:
+                        audio_rep_dict = audio_rep.to_dict()
+                        write_audio_verify_report(tracks, audio_rep, av_txt)
             layout_tracks(tracks, meta, cfg)
             gate = evaluate_translation_gate(tracks)
             is_draft = not gate["passed"]
@@ -320,7 +388,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             tr_txt.write_text(
                 tr_header
                 + "\n".join(
-                    f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text}  =>  {t.cn_text}"
+                    f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text or '[OP模板]'}  =>  {t.cn_text}"
                     for t in active
                 ) + "\n",
                 encoding="utf-8",
@@ -376,6 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--finished-op", default="", help="成品 OP 片段路径（配合 --raw-op 和 --burn 替换 OP 段）")
     sp_run.add_argument("--whisper", action="store_true", help="启用本地 Whisper 对有声台词做语音校验、漏轴预警与翻译辅助纠偏")
     sp_run.add_argument("--whisper-model", default="auto", choices=["auto", "tiny", "base", "small", "medium", "large-v3"], help="Whisper 模型大小（默认 auto 自动推荐）")
+    sp_run.add_argument("--no-vision-rescue", action="store_true", help="关闭 gemini_free 翻译后的多模态可疑帧视觉复核")
     sp_run.set_defaults(func=_cmd_run)
 
     sp_ui = sub.add_parser("ui", help="启动干净的本地桌面打轴机界面")

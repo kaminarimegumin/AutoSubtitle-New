@@ -400,7 +400,7 @@ def align_asr_to_tracks(
     duration_ms: int | None = None,
 ) -> tuple[list[Track], dict]:
     """Align Whisper word/segment timestamps to OCR tracks without modifying `jp_text`."""
-    active_tracks = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
+    active_tracks = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note", "transition")]
 
     for tr in active_tracks:
         s_ms, e_ms = int(tr.start_ms), int(tr.end_ms)
@@ -444,7 +444,7 @@ def align_asr_to_tracks(
             match_thresh = 0.50 if len(clean_jp) <= 2 else 0.60
             if sim >= match_thresh:
                 status = "match"
-            elif tr.kind in ("title", "card", "note") and speech_ratio < 0.35:
+            elif tr.kind in ("title", "card", "note", "transition") and speech_ratio < 0.35:
                 status = "silent"
             elif len(_strip_punct(asr_text)) >= 2 and speech_ratio >= 0.18:
                 status = "mismatch"
@@ -466,7 +466,7 @@ def align_asr_to_tracks(
         peer_intervals = [(o.start_ms, o.end_ms) for o in matched_dialogues if o is not tr]
 
         # Rule A: Unspoken visual card/title/note overlapping matched dialogue (>=25% and >=250ms).
-        if tr.kind in ("card", "title", "note"):
+        if tr.kind in ("card", "title", "note", "transition"):
             cov = _union_overlap_ms(tr.start_ms, tr.end_ms, peer_intervals)
             if cov >= max(250, int(dur * 0.25)):
                 tr.asr_status = "silent"
@@ -521,7 +521,7 @@ def align_asr_to_tracks(
     spoken_cover_intervals = [
         (t.start_ms, t.end_ms)
         for t in active_tracks
-        if t.kind == "dialogue" or t.asr_status == "match"
+        if t.kind in ("dialogue", "transition") or t.asr_status == "match"
     ]
     _promo_hallucinations = tuple(h for h in _HALLUCINATION_SUBSTRINGS if h != "字幕作成")
     missed_segments: list[dict] = []
@@ -875,7 +875,7 @@ def verify_tracks_with_whisper(
         Path(video_path), tracks, device=use_device, compute_type=compute_type, language=language,
     )
     # Always recompute counts from tracks so partial recheck updates can never desync report totals.
-    active_checked = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note")]
+    active_checked = [t for t in tracks if t.kind in ("dialogue", "card", "title", "note", "transition")]
     stats["matched"] = sum(1 for t in active_checked if t.asr_status == "match")
     stats["mismatched"] = sum(1 for t in active_checked if t.asr_status == "mismatch")
     stats["silent"] = sum(1 for t in active_checked if t.asr_status == "silent")

@@ -273,6 +273,36 @@ class TestColorExtractor(unittest.TestCase):
         self.assertEqual(res_b.hex_rgb, "#FFFFFF", f"Thin white with AA fringe failed: {res_b}")
         self.assertEqual(res_b.mode, "uncolored", f"Thin white mode failed: {res_b}")
 
+    def test_pale_pastel_lilac_dark_outline_preserved_while_true_white_stays_uncolored(self):
+        from autosub.core.color import cie_delta_e
+        h, w = 100, 320
+        # Pale lavender #E1D1E3 (RGB=225,209,227, S=20, V=227, LabC=11.4) with dark outline + white outer halo
+        crop_lilac = _make_outlined_glyph_crop(
+            fill_rgb=(225, 209, 227),
+            inner_rgb=(16, 16, 16),
+            outer_rgb=(245, 245, 245),
+            bg_rgb=(120, 60, 70),
+            size=(h, w),
+        )
+        res_l = extract_subtitle_color(crop_lilac, DetBox(0, 0, w, h), [])
+        self.assertEqual(res_l.mode, "core_fill", f"Pale lilac swallowed as uncolored: {res_l}")
+        self.assertLessEqual(
+            cie_delta_e(res_l.rgb, (225, 209, 227)), 3.0,
+            f"Expected #E1D1E3, got {res_l.hex_rgb}",
+        )
+
+        # Warm off-white #F4E5E1 (RGB=244,229,225, S=20, LabC=5.7) MUST stay uncolored #FFFFFF
+        crop_warm_w = _make_outlined_glyph_crop(
+            fill_rgb=(244, 229, 225),
+            inner_rgb=(20, 20, 20),
+            outer_rgb=(245, 245, 245),
+            bg_rgb=(90, 90, 110),
+            size=(h, w),
+        )
+        res_w = extract_subtitle_color(crop_warm_w, DetBox(0, 0, w, h), [])
+        self.assertEqual(res_w.mode, "uncolored", f"Warm off-white misclassified as colored: {res_w}")
+        self.assertEqual(res_w.hex_rgb, "#FFFFFF")
+
     def test_white_core_vivid_blue_ring_on_dark_background_stays_white_core_ring(self):
         from autosub.core.color import cie_delta_e
         h, w = 110, 320
@@ -4281,6 +4311,694 @@ class TestDropSentenceV2AndBT709Color(unittest.TestCase):
             n_bad, _ = _refine_cluster_colors_ffmpeg([tr2], tmp_vid, meta, cfg, {"t2": at_map["t1"]})
         self.assertEqual(n_bad, 0)
         self.assertEqual(tr2.color_hex.upper(), "#AAEE5E")
+
+
+class TestV211LayoutAnchorNoiseAndEchoGate(unittest.TestCase):
+    def test_horizontal_row_anchor_quantization_and_vertical_shout(self):
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("h.mp4", 1920, 1080, 24.0, 2400, 100000)
+        lines = [
+            Track("h1", "dialogue", 0, 1000, (0.20, 0.842, 0.80, 0.995), jp_text="待ち時間は…6時間！？"),
+            Track("h2", "dialogue", 1000, 2000, (0.39, 0.816, 0.60, 1.000), jp_text="ちょっと"),
+            Track("h3", "dialogue", 2000, 3000, (0.24, 0.806, 0.86, 1.000), jp_text="ジェットコースター？"),
+            Track("h4", "dialogue", 3000, 4000, (0.20, 0.846, 0.80, 0.996), jp_text="これなんて書いてあるの…？"),
+            Track("h5", "dialogue", 4000, 5000, (0.13, 0.775, 0.93, 1.000), jp_text="でもこんな人混みから探すの死"),
+            Track("h6", "dialogue", 5000, 6000, (0.10, 0.777, 0.90, 0.995), jp_text="happy\\Nモブ美と遊園地デートに来ている!"),
+        ]
+        # Genuine 2-line JP subtitle must stay cleanly above the 1-line baseline
+        ml = Track("ml1", "dialogue", 7000, 8500, (0.15, 0.730, 0.85, 0.995), jp_text="一行目の長い台詞\\N二行目の長い台詞")
+        top_a = Track("ta", "dialogue", 9000, 10000, (0.25, 0.08, 0.75, 0.16), jp_text="上回避の台詞")
+        layout_tracks(lines + [ml, top_a], meta_h, cfg_h)
+        self.assertEqual(len({t.pos_y for t in lines}), 1)
+        self.assertLess(ml.pos_y, lines[0].pos_y - 50)
+        self.assertEqual(top_a.placement, "below_jp")
+
+        # Concurrent horizontal dialogues still de-overlap cleanly
+        c1 = Track("c1", "dialogue", 12000, 14000, (0.20, 0.78, 0.80, 0.86), jp_text="上の行", cn_text="上面")
+        c2 = Track("c2", "dialogue", 12000, 14000, (0.20, 0.84, 0.80, 0.92), jp_text="下の行", cn_text="下面")
+        layout_tracks([c1, c2], meta_h, cfg_h)
+        self.assertLessEqual(c1.pos_y, c2.pos_y - int(round(cfg_h.style_main.font_size * 1.18)))
+
+        # bilingual_bottom stays untouched
+        cfg_bi = load_profile("flag_chan", orientation="horizontal", overrides={"default_placement": "bilingual_bottom"})
+        bi = Track("bi", "dialogue", 0, 1000, (0.20, 0.82, 0.80, 0.99), jp_text="テスト")
+        layout_tracks([bi], meta_h, cfg_bi)
+        self.assertEqual(bi.placement, "bilingual_bottom")
+
+        # Vertical tall 1-line shout (h=0.152) snaps to main vertical baseline without breaking distinct rows
+        cfg_v = load_profile("hunxue_wanshiwu", orientation="vertical")
+        meta_v = VideoMeta("v.mp4", 1080, 1920, 24.0, 1200, 50000)
+        v_lines = [
+            Track("v1", "dialogue", 0, 1000, (0.20, 0.660, 0.80, 0.748), jp_text="あ"),
+            Track("v2", "dialogue", 1000, 2000, (0.20, 0.662, 0.80, 0.750), jp_text="い"),
+            Track("v3", "dialogue", 2000, 3000, (0.20, 0.598, 0.80, 0.750), jp_text="でもこれ以上"),  # h=0.152 > old 0.140
+            Track("v4", "dialogue", 3000, 4000, (0.20, 0.605, 0.80, 0.750), jp_text="うっさい!"),    # h=0.145 > old 0.140
+        ]
+        v_high = Track("vh", "dialogue", 5000, 6000, (0.20, 0.490, 0.80, 0.560), jp_text="別位置")
+        layout_tracks(v_lines + [v_high], meta_v, cfg_v)
+        self.assertEqual(len({t.pos_y for t in v_lines}), 1)
+        self.assertLess(v_high.pos_y, v_lines[0].pos_y - 200)
+
+    def test_legal_store_giant_prop_sign_and_low_conf_single_char_filters(self):
+        from autosub.timing.det_track import (
+            _is_concurrent_short_latin_prop,
+            _is_giant_short_prop,
+            _is_legal_or_store_boilerplate,
+            merge_multiline_tracks,
+        )
+        from autosub.timing.track_classifier import filter_tracks_by_fingerprint
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        # 1. Legal & store boilerplate
+        tr_legal = Track("l1", "dialogue", 0, 1000, (0.42, 0.92, 0.98, 0.99), jp_text="AppleとAppleのロゴ、App Storeは商標です。 ©Plott Inc.")
+        tr_badge = Track("l2", "dialogue", 0, 1000, (0.20, 0.92, 0.27, 0.96), color_mode="uncolored", jp_text="App Store")
+        tr_ok_apple = Track("l3", "dialogue", 0, 1000, (0.20, 0.83, 0.80, 0.99), color_mode="core_fill", jp_text="アップルとアプリの話だよ")
+        self.assertTrue(_is_legal_or_store_boilerplate(tr_legal))
+        self.assertTrue(_is_legal_or_store_boilerplate(tr_badge))
+        self.assertFalse(_is_legal_or_store_boilerplate(tr_ok_apple))
+
+        # 2. Horizontal giant box & giant short prop
+        bg = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        cv2.rectangle(bg, (600, 740), (1060, 1074), (255, 255, 255), -1)
+        cv2.rectangle(bg, (612, 752), (1048, 1062), (10, 10, 10), -1)
+        cv2.rectangle(bg, (624, 764), (1036, 1050), (200, 200, 200), -1)
+        giant_box = DetBox(600, 740, 1060, 1074, score=0.95)  # hn=0.309
+        self.assertEqual(classify_box_kind(giant_box, bg, cfg_h, [giant_box], 7.0), "decor")
+        self.assertTrue(_is_giant_short_prop(Track("g1", "dialogue", 0, 500, (0.31, 0.69, 0.55, 1.0), jp_text="死"), cfg_h))
+        self.assertFalse(_is_giant_short_prop(Track("g2", "dialogue", 0, 500, (0.20, 0.82, 0.80, 1.0), jp_text="死"), cfg_h))
+
+        # 3. Horizontal top-left sign rejected vs centered top-avoid kept
+        bg_top = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        for bx1, by1, bx2, by2 in ((408, 126, 722, 252), (760, 120, 1160, 220)):
+            cv2.rectangle(bg_top, (bx1, by1), (bx2, by2), (255, 255, 255), -1)
+            cv2.rectangle(bg_top, (bx1 + 12, by1 + 12), (bx2 - 12, by2 - 12), (10, 10, 10), -1)
+            cv2.rectangle(bg_top, (bx1 + 26, by1 + 26), (bx2 - 26, by2 - 26), (220, 140, 240), -1)
+        sign_box = DetBox(408, 126, 722, 252, score=0.95)   # xc=0.294, yc=0.175
+        cent_box = DetBox(760, 120, 1160, 220, score=0.95)  # xc=0.500, yc=0.157
+        self.assertEqual(classify_box_kind(sign_box, bg_top, cfg_h, [sign_box], 73.0), "decor")
+        self.assertEqual(classify_box_kind(cent_box, bg_top, cfg_h, [cent_box], 73.0), "dialogue")
+
+        # 4. Concurrent short Latin prop ('TE' dropped, 'OK' kept)
+        peer = Track("p0", "dialogue", 1000, 3000, (0.25, 0.83, 0.75, 0.99), color_mode="core_fill", ocr_conf=0.95, jp_text="ノンストップ…")
+        te = Track("te", "dialogue", 1000, 2700, (0.26, 0.63, 0.57, 0.94), color_mode="core_fill", ocr_conf=0.88, jp_text="TE")
+        ok = Track("ok", "dialogue", 1000, 2700, (0.35, 0.83, 0.65, 0.99), color_mode="core_fill", ocr_conf=0.95, jp_text="OK")
+        self.assertTrue(_is_concurrent_short_latin_prop(te, [peer, te]))
+        self.assertFalse(_is_concurrent_short_latin_prop(ok, [peer, ok]))
+
+        # 5. Low-conf single-char artifact overlapping high-conf CJK dialogue dropped; high-conf short interjection kept
+        peers = [
+            Track(f"d{i}", "dialogue", i * 1000, i * 1000 + 800, (0.20, 0.83, 0.80, 0.99), color_mode="core_fill", ocr_conf=0.97, jp_text="テスト台詞だよ")
+            for i in range(6)
+        ]
+        stray_aki = Track("aki", "dialogue", 1000, 1800, (0.38, 0.76, 0.55, 1.00), color_mode="uncolored", ocr_conf=0.56, jp_text="秋")
+        interj = Track("eh", "dialogue", 2000, 2800, (0.41, 0.83, 0.59, 0.99), color_mode="core_fill", ocr_conf=0.91, jp_text="え!?")
+        kept, n_drop = filter_tracks_by_fingerprint(
+            peers + [stray_aki, interj], cfg_h, halo_scores={"aki": 0.9, "eh": 0.95}, skip_rec=False,
+        )
+        kept_ids = {t.id for t in kept}
+        self.assertNotIn("aki", kept_ids)
+        self.assertIn("eh", kept_ids)
+        self.assertGreaterEqual(n_drop, 1)
+
+        # 6. Prevent shirt-print `happy` / uncolored `死` from fusing into CJK dialogue in merge_multiline_tracks
+        t_happy = Track("u1", "dialogue", 1000, 3000, (0.25, 0.74, 0.42, 0.83), color_hex="#2E9EFD", color_mode="core_fill", jp_text="happy")
+        t_dlg = Track("u2", "dialogue", 1000, 3000, (0.10, 0.83, 0.90, 0.99), color_hex="#2E9EFD", color_mode="core_fill", jp_text="モブ美と遊園地デートに来ている!")
+        merged = merge_multiline_tracks([t_happy, t_dlg])
+        self.assertEqual(len(merged), 2)
+        t_shi = Track("s1", "dialogue", 5000, 6000, (0.30, 0.74, 0.45, 0.83), color_hex="#FCA8EE", color_mode="uncolored", jp_text="死")
+        t_m = Track("s2", "dialogue", 5000, 6000, (0.20, 0.83, 0.80, 0.99), color_hex="#FCA8EE", color_mode="core_fill", jp_text="モブ男さん!?")
+        merged_shi = merge_multiline_tracks([t_shi, t_m])
+        self.assertEqual(len(merged_shi), 2)
+
+    def test_echo_repetition_passes_gate_while_copy_paste_still_blocked(self):
+        from autosub.translate.api_translator import _find_quality_defects, evaluate_translation_gate
+
+        t98 = Track("t_0098", "dialogue", 0, 1000, (0, 0.8, 1, 1), jp_text="ジェットコースター生活を", cn_text="将体验整整一天的")
+        t99 = Track("t_0099", "dialogue", 1000, 2000, (0, 0.8, 1, 1), jp_text="送っていただきます", cn_text="过山车生活")
+        t100 = Track("t_0100", "dialogue", 2000, 3000, (0, 0.8, 1, 1), jp_text="ジエットコースター生活…？", cn_text="过山车生活…？")
+        g_ok = evaluate_translation_gate([t98, t99, t100])
+        self.assertTrue(g_ok["passed"])
+        self.assertEqual(g_ok["status"], "complete")
+        self.assertEqual(g_ok["defect_ids"], [])
+
+        # True unrelated copy-paste hallucination MUST still be blocked
+        b1 = Track("b1", "dialogue", 0, 1000, (0, 0.8, 1, 1), jp_text="食べられるって", cn_text="妈妈以前是这么说的")
+        b2 = Track("b2", "dialogue", 1000, 2000, (0, 0.8, 1, 1), jp_text="ママが言ってた", cn_text="妈妈以前是这么说的")
+        g_bad = evaluate_translation_gate([b1, b2])
+        self.assertFalse(g_bad["passed"])
+        self.assertEqual(g_bad["status"], "draft")
+        self.assertEqual([t.id for t in _find_quality_defects([b1, b2], {"b1": (b1.cn_text, ""), "b2": (b2.cn_text, "")})], ["b2"])
+
+
+class TestVisionRescueT1ToT4(unittest.TestCase):
+    def test_prompt_pack_suspect_flag_and_api_repair_hint(self):
+        import json
+        import httpx
+        from autosub.translate.api_translator import translate_tracks
+        from autosub.translate.prompt_pack import (
+            export_web_prompt_pack,
+            parse_web_translation_reply,
+            parse_web_translation_reply_ex,
+        )
+
+        cfg = load_profile("flag_chan", orientation="horizontal")
+        t1 = Track("t_0001", "dialogue", 0, 1000, (0.2, 0.83, 0.8, 0.99), jp_text="わわっ!？")
+        t2 = Track("t_0002", "dialogue", 1000, 2000, (0.2, 0.83, 0.8, 0.99), jp_text="死ジエット")
+
+        p_default = export_web_prompt_pack([t1, t2], cfg)
+        self.assertNotIn('"suspect": true', p_default)
+        p_sus = export_web_prompt_pack([t1, t2], cfg, allow_suspect_flag=True, repair_hint="禁止残留平假名")
+        self.assertIn('"suspect": true', p_sus)
+        self.assertIn("禁止残留平假名", p_sus)
+
+        reply = '```json\n[{"id":"t_0001","cn":"哇哇!?","note":""},{"id":"t_0002","cn":"死喷射","note":"","suspect":true}]\n```'
+        mp_ex, miss_ex, sus_ids = parse_web_translation_reply_ex(reply, [t1, t2])
+        self.assertEqual(miss_ex, [])
+        self.assertEqual(sus_ids, {"t_0002"})
+        mp_old, miss_old = parse_web_translation_reply(reply, [t1, t2])
+        self.assertEqual(mp_old, mp_ex)
+        self.assertEqual(miss_old, [])
+
+        # translate_tracks propagates suspect_ids AND strips stray trailing `っ` after retry
+        calls = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            txt = body["contents"][0]["parts"][0]["text"]
+            calls.append(txt)
+            if len(calls) == 1:
+                ans = '[{"id":"t_0001","cn":"哇哇っ!?","note":""},{"id":"t_0002","cn":"喷射","note":"","suspect":true}]'
+            else:
+                # Simulate stubborn model echoing `っ` on retry
+                ans = '[{"id":"t_0001","cn":"哇哇っ!?","note":""}]'
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": ans}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            _, tel = translate_tracks(
+                [t1, t2], cfg, provider="gemini_free", api_key="DUMMY_TEST_KEY",
+                discover_models=False, http_client=cli,
+            )
+        self.assertEqual(tel["suspect_ids"], ["t_0002"])
+        self.assertEqual(t1.cn_text, "哇哇!?")
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("质量复检", calls[1])
+
+    def test_select_suspect_candidates_all_four_tiers_and_budget(self):
+        from autosub.translate.vision_rescue import select_suspect_candidates
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 14640, 610000)
+
+        # Build 18 normal colored dialogues (10 pink + 8 cyan) so T4 orphan/white_drop triggers fire cleanly
+        base = []
+        for i in range(18):
+            is_pink = i < 10
+            base.append(Track(
+                f"b_{i:02d}", "dialogue", (i + 10) * 2000, (i + 10) * 2000 + 1200,
+                (0.20, 0.835, 0.80, 0.995),
+                speaker_style="恋爱flag#正文#1" if is_pink else "失恋flag#正文#1",
+                color_hex="#FCA8EE" if is_pink else "#7DEAFD",
+                color_mode="core_fill", color_conf=0.98, ocr_conf=0.97,
+                jp_text="普通の台詞だよ", cn_text="普通台词", asr_status="match",
+            ))
+        # T1 targets
+        t_qnum = Track("t_qnum", "dialogue", 77000, 78500, (0.37, 0.804, 0.61, 1.0), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.82, jp_text='"3000', asr_status="silent")
+        t_pref = Track("t_pref", "dialogue", 80000, 81500, (0.20, 0.835, 0.80, 0.995), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.96, jp_text="happ間違いないって!", asr_status="match")
+        t_inf = Track("t_inf", "dialogue", 111000, 112600, (0.13, 0.775, 0.93, 1.0), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.95, jp_text="でもこんな人混みから探すの死", asr_status="match")
+        t_peer = Track("t_peer", "dialogue", 30880, 33500, (0.10, 0.835, 0.90, 0.995), speaker_style="失恋flag#正文#1", color_hex="#7DEAFD", color_mode="core_fill", color_conf=0.98, ocr_conf=0.97, jp_text="モブ美と遊園地デートに来ている!", asr_status="match")
+        t_happy = Track("t_happy", "dialogue", 30880, 33500, (0.21, 0.777, 0.38, 0.905), speaker_style="失恋flag#正文#1", color_hex="#7DEAFD", color_mode="core_fill", color_conf=0.98, ocr_conf=0.94, jp_text="happy", asr_status="mismatch")
+        # T2 target
+        t_ctx = Track("t_ctx", "dialogue", 200000, 201200, (0.20, 0.835, 0.80, 0.995), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.97, jp_text="テスト", asr_status="match")
+        # T3 mismatch target
+        t_mm = Track("t_mm", "dialogue", 220000, 221200, (0.20, 0.835, 0.80, 0.995), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.95, jp_text="れんれん？", asr_status="mismatch")
+        # T4 orphan cluster + sudden white drop + polarity outlier
+        t_orph = Track("t_orph", "dialogue", 326000, 327200, (0.20, 0.835, 0.80, 0.995), speaker_style="角色2#正文#1", color_hex="#938496", color_mode="core_fill", color_conf=0.67, ocr_conf=0.99, jp_text="失敗です", asr_status="match")
+        # Sandwich white drop between b_00 (20000-21200) and b_01 (22000-23200) -> tighten gap <= 400ms
+        t_wdrop = Track("t_wdrop", "dialogue", 21400, 21900, (0.20, 0.835, 0.80, 0.995), speaker_style="原文同色#正文#1", color_hex="#FFFFFF", color_mode="uncolored", color_conf=0.95, ocr_conf=0.99, jp_text="そうだよ", asr_status="match")
+        t_pol = Track("t_pol", "dialogue", 350000, 351200, (0.20, 0.835, 0.80, 0.995), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="white_core_ring", color_conf=0.90, ocr_conf=0.98, jp_text="おおっ", asr_status="match")
+
+        # Missed segments: 3 OP singing segments (<32s) + 1 mid-video + 1 outro (>=86%)
+        missed = [
+            {"start_ms": 5000, "end_ms": 8000, "text": "オープニング歌一", "avg_logprob": -0.2},
+            {"start_ms": 10000, "end_ms": 14000, "text": "オープニング歌二", "avg_logprob": -0.2},
+            {"start_ms": 18000, "end_ms": 22000, "text": "オープニング歌三", "avg_logprob": -0.2},
+            {"start_ms": 290000, "end_ms": 291500, "text": "重力加速度", "avg_logprob": -0.22},
+            {"start_ms": 600000, "end_ms": 605000, "text": "破滅フラグさんがXを始めた", "avg_logprob": -0.08},
+        ]
+        all_t = base + [t_qnum, t_pref, t_inf, t_peer, t_happy, t_ctx, t_mm, t_orph, t_wdrop, t_pol]
+        cands = select_suspect_candidates(
+            all_t, meta_h, cfg_h,
+            suspect_ids={"t_ctx"}, gate_defect_ids={"t_ctx"}, missed_segments=missed, max_frames=16,
+        )
+        by_id = {c.item_id: c for c in cands}
+        self.assertIn("T1_weird_text", by_id["t_qnum"].reasons)
+        self.assertIn("T1_low_ocr", by_id["t_qnum"].reasons)
+        self.assertIn("T1_weird_text", by_id["t_pref"].reasons)
+        self.assertIn("T1_inflated_box", by_id["t_inf"].reasons)
+        self.assertIn("T1_overlap_peer", by_id["t_happy"].reasons)
+        self.assertIn("T2_ctx_suspect", by_id["t_ctx"].reasons)
+        self.assertIn("T2_gate_defect", by_id["t_ctx"].reasons)
+        self.assertIn("T3_asr_mismatch", by_id["t_mm"].reasons)
+        self.assertIn("miss_03", by_id)  # mid-video missed kept
+        self.assertNotIn("miss_00", by_id)  # OP skipped
+        self.assertNotIn("miss_04", by_id)  # outro skipped
+        self.assertIn("T4_orphan_cluster", by_id["t_orph"].reasons)
+        self.assertIn("T4_white_drop", by_id["t_wdrop"].reasons)
+        self.assertIn("T4_polarity_outlier", by_id["t_pol"].reasons)
+        # Budget cap & priority ordering (P0 before P1 before P2)
+        capped = select_suspect_candidates(all_t, meta_h, cfg_h, suspect_ids={"t_ctx"}, missed_segments=missed, max_frames=5)
+        self.assertEqual(len(capped), 5)
+        self.assertEqual([c.priority for c in capped], sorted(c.priority for c in capped))
+        # Large clean cluster members must NOT be flagged by T4
+        self.assertNotIn("b_05", by_id)
+
+    def test_run_vision_rescue_guardrails_rescue_and_429_fallback(self):
+        import json
+        import httpx
+        from autosub.core.audio_verify import AudioVerifyReport
+        from autosub.translate.vision_rescue import run_vision_rescue
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 14640, 610000)
+
+        def _make_tracks():
+            ts = [
+                Track(f"m_{i}", "dialogue", 100000 + i * 2000, 101200 + i * 2000, (0.2, 0.83, 0.8, 0.99),
+                      speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.98,
+                      jp_text="普通の台詞", cn_text="普通台词", asr_status="match")
+                for i in range(8)
+            ]
+            ts += [
+                Track("t_happy", "dialogue", 30880, 33500, (0.21, 0.777, 0.38, 0.905), speaker_style="失恋flag#正文#1", color_hex="#7DEAFD", color_mode="core_fill", color_conf=0.98, ocr_conf=0.94, jp_text="happy", cn_text="dup", asr_status="mismatch"),
+                Track("t_peer", "dialogue", 30880, 33500, (0.10, 0.835, 0.90, 0.995), speaker_style="失恋flag#正文#1", color_hex="#7DEAFD", color_mode="core_fill", color_conf=0.98, ocr_conf=0.98, jp_text="モブ美と遊園地デートに来ている!", cn_text="我和小美来游乐园约会了", asr_status="match"),
+                Track("t_qnum", "dialogue", 77710, 79290, (0.37, 0.804, 0.61, 1.0), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.82, jp_text='"3000', cn_text='"3000', asr_status="silent"),
+                Track("t_keep_asr", "dialogue", 200000, 201200, (0.20, 0.835, 0.80, 0.995), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.95, jp_text="死亡パイセン！", cn_text="死亡前辈！", asr_status="match"),
+                Track("t_orph", "dialogue", 326000, 327200, (0.20, 0.835, 0.80, 0.995), speaker_style="角色2#正文#1", color_hex="#938496", color_mode="core_fill", color_conf=0.67, ocr_conf=0.99, jp_text="失敗です", cn_text="挑战失败", asr_status="match"),
+            ]
+            # Need >=15 colored dialogues for orphan cluster T4 trigger
+            for i in range(8, 16):
+                ts.append(Track(
+                    f"m_{i}", "dialogue", 100000 + i * 2000, 101200 + i * 2000, (0.2, 0.83, 0.8, 0.99),
+                    speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.98,
+                    jp_text="普通の台詞", cn_text="普通台词", asr_status="match",
+                ))
+            return ts
+
+        tracks = _make_tracks()
+        audio_rep = AudioVerifyReport(
+            enabled=True, model="large-v3", device="cuda", compute_type="float16",
+            elapsed_sec=1.0, total_checked=len(tracks), matched=len(tracks) - 2, mismatched=1, silent=1,
+            missed_segments=[
+                {"start_ms": 290000, "end_ms": 291500, "text": "重力加速度", "avg_logprob": -0.2},
+                {"start_ms": 400000, "end_ms": 402000, "text": "本当に大丈夫なの", "avg_logprob": -0.1},
+            ],
+        )
+
+        def mock_ok(req: httpx.Request) -> httpx.Response:
+            ans = [
+                # Concurrent duplicate fix MUST auto-convert to drop!
+                {"id": "t_happy", "action": "fix", "jp_text": "モブ美と遊園地デートに来ている!", "cn_text": "我和小美来游乐园约会了", "color_owner": "", "reason": "误读"},
+                # Comic misread fixed cleanly
+                {"id": "t_qnum", "action": "fix", "jp_text": "うう…", "cn_text": "呜呜…", "color_owner": "#123456", "reason": "气泡字体误读"},
+                # Whisper-matched non-overlapping track drop MUST be blocked!
+                {"id": "t_keep_asr", "action": "drop", "jp_text": "", "cn_text": "", "color_owner": "", "reason": "误判"},
+                # Valid cluster reassignment accepted (never invents hex)
+                {"id": "t_orph", "action": "keep", "jp_text": "失敗です", "cn_text": "挑战失败", "color_owner": "原文同色#正文#1", "reason": "旁白白字"},
+                # Flag card dismissed
+                {"id": "miss_00", "action": "no_subtitle", "jp_text": "", "cn_text": "", "color_owner": "", "reason": "举旗转场卡"},
+                # Genuine missed dialogue rescued (MUST specify position="bottom")
+                {"id": "miss_01", "action": "rescue_new", "position": "bottom", "jp_text": "本当に大丈夫なの？", "cn_text": "真的没关系吗？", "color_owner": "恋爱flag#正文#1", "reason": "底栏漏轴"},
+            ]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_ok)) as cli:
+            tracks, vr = run_vision_rescue(
+                "dummy.mp4", tracks, meta_h, cfg_h,
+                audio_rep=audio_rep, suspect_ids={"t_keep_asr"},
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        tmap = {t.id: t for t in tracks}
+        self.assertEqual(vr.tracks_dropped, 1)
+        self.assertEqual(tmap["t_happy"].kind, "decor")
+        self.assertEqual(tmap["t_qnum"].jp_text, "うう…")
+        self.assertEqual(tmap["t_qnum"].cn_text, "呜呜…")
+        # Invalid hex '#123456' MUST be ignored
+        self.assertEqual(tmap["t_qnum"].color_hex, "#FCA8EE")
+        # Whisper-matched track MUST survive blocked drop
+        self.assertEqual(tmap["t_keep_asr"].kind, "dialogue")
+        # Orphan color reassigned to valid cluster
+        self.assertEqual(tmap["t_orph"].speaker_style, "原文同色#正文#1")
+        self.assertEqual(tmap["t_orph"].color_hex, "#FFFFFF")
+        # Missed segment 0 dismissed, missed segment 1 rescued
+        self.assertEqual(vr.missed_dismissed, 1)
+        self.assertEqual(vr.missed_rescued, 1)
+        self.assertEqual(len(audio_rep.missed_segments), 0)
+        self.assertTrue(any(t.jp_text == "本当に大丈夫なの？" and t.cn_text == "真的没关系吗？" for t in tracks))
+
+        # 429 fallback across all models MUST silently preserve tracks without crashing
+        tracks_429 = _make_tracks()
+        with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(429, text="quota"))) as cli:
+            tracks_out, vr_429 = run_vision_rescue(
+                "dummy.mp4", tracks_429, meta_h, cfg_h,
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        self.assertEqual(len(tracks_out), len(tracks_429))
+        self.assertEqual(vr_429.tracks_dropped, 0)
+        self.assertIn("HTTP_429", vr_429.error)
+
+        # Low-sat gray orphan (#938496) MUST NOT remap to saturated pink; banner rescue_new MUST dismiss
+        tracks_g = _make_tracks()
+        ar_g = AudioVerifyReport(
+            enabled=True, model="large-v3", device="cuda", compute_type="float16",
+            elapsed_sec=1.0, total_checked=len(tracks_g), matched=len(tracks_g), mismatched=0, silent=0,
+            missed_segments=[{"start_ms": 290000, "end_ms": 291500, "text": "重力加速度", "avg_logprob": -0.2}],
+        )
+
+        def mock_guard(req: httpx.Request) -> httpx.Response:
+            ans = [
+                {"id": "t_orph", "action": "keep", "position": "", "jp_text": "失敗です", "cn_text": "挑战失败", "color_owner": "恋爱flag#正文#1", "reason": "误猜粉色"},
+                {"id": "miss_00", "action": "rescue_new", "position": "banner", "jp_text": "重力加速度", "cn_text": "重力加速度", "color_owner": "", "reason": "举旗卡"},
+            ]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_guard)) as cli:
+            tracks_g, vr_g = run_vision_rescue(
+                "dummy.mp4", tracks_g, meta_h, cfg_h, audio_rep=ar_g,
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        t_orph_g = next(t for t in tracks_g if t.id == "t_orph")
+        self.assertEqual(t_orph_g.speaker_style, "角色2#正文#1")
+        self.assertEqual(vr_g.missed_rescued, 0)
+        self.assertEqual(vr_g.missed_dismissed, 1)
+        self.assertEqual(len(ar_g.missed_segments), 0)
+
+
+class TestFlagChanOpAndTransition(unittest.TestCase):
+    """Covers Review Focus 1-5: Flag-chan built-in OP pHash, FPS-independent skip, transition cards, dual-layer ASS, vision rescue."""
+
+    def test_flag_chan_horizontal_vs_vertical_op_and_transition_config(self):
+        import json, shutil, tempfile
+        from unittest import mock
+        from autosub.config import profiles as prof_mod
+
+        fc_h = load_profile("flag_chan", orientation="horizontal")
+        self.assertEqual([t.name for t in fc_h.op_phash_templates], ["远古OP", "旧OP", "新OP-长", "新OP-短"])
+        self.assertIsNotNone(fc_h.transition)
+        assert fc_h.transition is not None
+        self.assertTrue(fc_h.transition.enabled)
+        self.assertEqual(fc_h.transition.style, "转场#1")
+        self.assertEqual(len(fc_h.transition.anchor_phash_bits), 64)
+        self.assertEqual(fc_h.transition.ocr_roi, (0.12, 0.18, 0.92, 0.68))
+
+        fc_v = load_profile("flag_chan", orientation="vertical")
+        self.assertEqual(fc_v.op_phash_templates, [])
+        self.assertIsNone(fc_v.transition)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            for fn in ("_universal_base.json", "flag_chan.json"):
+                shutil.copy2(prof_mod.PROFILES_DIR / fn, tmp_dir / fn)
+            with mock.patch.object(prof_mod, "PROFILES_DIR", tmp_dir):
+                prof_mod.save_profile_editable({
+                    "key": "flag_chan",
+                    "display_name": "全力回避 Flag 酱",
+                    "style_instructions": "测试保留字段",
+                    "glossary": {"モブ男": "路人男"},
+                })
+                raw_after = json.loads((tmp_dir / "flag_chan.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(raw_after["horizontal"]["op_phash_templates"]), 4)
+                self.assertTrue(raw_after["horizontal"]["transition"]["enabled"])
+
+    def test_phash_op_matcher_boundary_fps_independent_and_long_op_precedence(self):
+        import tempfile
+        from autosub.config.schema import OpPhashTemplate, OpScriptLine
+        from autosub.timing.op_matcher import build_op_tracks, detect_phash_op_in_video, phash_u64
+        from autosub.translate.api_translator import evaluate_translation_gate
+        from autosub.translate.prompt_pack import _translatable_tracks
+
+        def _make_pattern(seed: int) -> np.ndarray:
+            img = np.zeros((180, 320, 3), dtype=np.uint8)
+            rng = np.random.default_rng(seed)
+            for _ in range(18):
+                x1, x2 = sorted(rng.integers(0, 320, size=2).tolist())
+                y1, y2 = sorted(rng.integers(0, 180, size=2).tolist())
+                col = [int(c) for c in rng.integers(0, 256, size=3)]
+                cv2.rectangle(img, (x1, y1), (max(x1 + 10, x2), max(y1 + 10, y2)), col, -1)
+            return img
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fps = 30.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            pat_bg = _make_pattern(1)
+            pat_long = _make_pattern(101)
+            pat_short = _make_pattern(202)
+            # Re-encode single frames with mp4v lossy codec so we measure actual decoded pHash
+            probe_long = root / "probe_long.mp4"
+            probe_short = root / "probe_short.mp4"
+            for pp, pf in ((probe_long, pat_long), (probe_short, pat_short)):
+                vw = cv2.VideoWriter(str(pp), fourcc, fps, (320, 180))
+                for _ in range(3):
+                    vw.write(pf)
+                vw.release()
+            cap_l = cv2.VideoCapture(str(probe_long))
+            _, dec_long = cap_l.read()
+            cap_l.release()
+            cap_s = cv2.VideoCapture(str(probe_short))
+            _, dec_short = cap_s.read()
+            cap_s.release()
+            h_long = phash_u64(dec_long)
+            h_short = phash_u64(dec_short)
+
+            # Build 30s video @ 30fps: t=1.0s has pat_long, t=4.0s has pat_short
+            vid = root / "op30.mp4"
+            vw = cv2.VideoWriter(str(vid), fourcc, fps, (320, 180))
+            for i in range(int(30 * fps)):
+                if int(1.0 * fps) <= i < int(1.3 * fps):
+                    vw.write(pat_long)
+                elif int(4.0 * fps) <= i < int(4.3 * fps):
+                    vw.write(pat_short)
+                else:
+                    vw.write(pat_bg)
+            vw.release()
+
+            # Boundary checks against exact 9-bit / 10-bit flips on h_short
+            bits_9 = f"{h_short ^ ((1 << 9) - 1):064b}"
+            bits_10 = f"{h_short ^ ((1 << 10) - 1):064b}"
+            tpl_9 = OpPhashTemplate(
+                name="新OP-短",
+                phash_bits=bits_9,
+                skip_sec=25.66,
+                match_threshold=10,
+                script=[OpScriptLine("绝对回收Death Flag决不放弃", 1.708, 5.3, "开场白")],
+            )
+            tpl_10 = OpPhashTemplate(
+                name="新OP-短",
+                phash_bits=bits_10,
+                skip_sec=25.66,
+                match_threshold=10,
+                script=[OpScriptLine("绝对回收Death Flag决不放弃", 1.708, 5.3, "开场白")],
+            )
+            hit_9 = detect_phash_op_in_video(vid, [tpl_9])
+            self.assertIsNotNone(hit_9)
+            assert hit_9 is not None
+            self.assertLessEqual(abs(hit_9.start_ms - 4000), 100)
+            # FPS independence: end_ms - start_ms uses skip_sec=25.66 (NOT 616/30=20.53s)
+            self.assertGreaterEqual(hit_9.end_ms - hit_9.start_ms, 25500)
+            self.assertIsNone(detect_phash_op_in_video(vid, [tpl_10]))
+
+            # Precedence: 新OP-长 (at t=1.0s) MUST beat 新OP-短 (at t=4.0s)
+            tpl_long = OpPhashTemplate(
+                name="新OP-长",
+                phash_bits=f"{h_long:064b}",
+                skip_sec=20.0,
+                match_threshold=10,
+                script=[
+                    OpScriptLine("flag回收", 0.4, 2.15, "旁白#1"),
+                    OpScriptLine("绝对回收Death Flag决不放弃", 2.5, 5.0, "开场白"),
+                ],
+            )
+            hit_prec = detect_phash_op_in_video(vid, [tpl_9, tpl_long])
+            self.assertIsNotNone(hit_prec)
+            assert hit_prec is not None
+            self.assertEqual(hit_prec.name, "新OP-长")
+            self.assertLessEqual(abs(hit_prec.start_ms - 1000), 100)
+
+            op_tracks = build_op_tracks(hit_prec, duration_ms=30000)
+            self.assertEqual(len(op_tracks), 2)
+            self.assertTrue(all(t.kind == "op" and t.jp_text == "" and t.cn_text for t in op_tracks))
+            self.assertEqual(_translatable_tracks(op_tracks), [])
+            self.assertTrue(evaluate_translation_gate(op_tracks)["passed"])
+
+    def test_transition_detector_flag_card_and_ocr_roi_prop_exclusion(self):
+        import tempfile
+        from autosub.config.schema import TransitionDetectorConfig
+        from autosub.timing.transition_detector import TransitionTracker, extract_transition_tracks, is_transition_card_frame
+
+        # Construct synthetic yellow-border (#FAED30 -> BGR 48,237,250) + white-center card
+        card = np.full((360, 640, 3), (48, 237, 250), dtype=np.uint8)
+        cv2.rectangle(card, (90, 80), (550, 275), (255, 255, 255), -1)
+        normal = np.full((360, 640, 3), (60, 65, 80), dtype=np.uint8)
+        tcfg = TransitionDetectorConfig(
+            enabled=True,
+            style="转场#1",
+            mode="flag_card",
+            anchor_phash_bits="",
+            ocr_roi=(0.12, 0.18, 0.92, 0.68),
+            min_duration_ms=400,
+            max_duration_ms=6000,
+            merge_gap_ms=400,
+        )
+        ok_c, kind_c, _ = is_transition_card_frame(card, tcfg)
+        self.assertTrue(ok_c)
+        self.assertEqual(kind_c, "flag_card")
+        self.assertFalse(is_transition_card_frame(normal, tcfg)[0])
+
+        # Flag-interior box kept; bottom chibi `死` T-shirt box rejected!
+        class FakeCardDet:
+            provider = "fake"
+            def detect(self, bgr):
+                # Normalized: flag text y=0.35..0.55; chibi T-shirt `死` y=0.77..0.85
+                return [
+                    DetBox(160.0, 126.0, 480.0, 198.0, score=0.98),
+                    DetBox(288.0, 277.0, 352.0, 306.0, score=0.99),
+                ]
+
+        class FakeCardRec:
+            provider = "fake"
+            def recognize_batch(self, crops):
+                # Only 1 crop (flag text) should ever be passed!
+                return [("重力加速度", 0.99)] * len(crops)
+
+        tracker = TransitionTracker(tcfg, fps=10.0, raw_win=None)
+        for i in range(8):
+            tracker.observe(i, i * 100, card)
+        tracker.flush_at(None)
+        self.assertEqual(len(tracker.segments), 1)
+        # Adaptive merge gap at low sample_fps=2.0 (500ms spacing > legacy 400ms threshold)
+        low_fps_tracker = TransitionTracker(tcfg, fps=24.0, raw_win=None, sample_fps=2.0)
+        for i in range(4):
+            low_fps_tracker.observe(i * 12, i * 500, card)
+        low_fps_tracker.flush_at(None)
+        self.assertEqual(len(low_fps_tracker.segments), 1)
+        self.assertGreaterEqual(low_fps_tracker.segments[0].end_ms - low_fps_tracker.segments[0].start_ms, 1500)
+        cfg = load_profile("flag_chan", orientation="horizontal")
+        tr_tracks = extract_transition_tracks(tracker.segments, tcfg, cfg, FakeCardDet(), FakeCardRec())
+        self.assertEqual(len(tr_tracks), 1)
+        self.assertEqual(tr_tracks[0].kind, "transition")
+        self.assertEqual(tr_tracks[0].jp_text, "重力加速度")
+        self.assertEqual(tr_tracks[0].speaker_style, "转场#1")
+        self.assertIsNone(tr_tracks[0].pos_x)
+        self.assertIsNone(tr_tracks[0].pos_y)
+
+        # Single-pass run_det_track integration suppresses dialogue during card
+        with tempfile.TemporaryDirectory() as td:
+            vp = Path(td) / "card_ep.mp4"
+            vw = cv2.VideoWriter(str(vp), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 360))
+            for i in range(30):
+                vw.write(card if 10 <= i < 20 else normal)
+            vw.release()
+            cfg2 = load_profile("flag_chan", orientation="horizontal")
+            cfg2.timing.sample_fps = 5.0
+            cfg2.timing.secondary_rec_conf = 0.0
+            assert cfg2.transition is not None
+            cfg2.transition.mode = "flag_card"
+            cfg2.transition.anchor_phash_bits = ""
+            tracks, tel = run_det_track(vp, cfg2, detector=FakeCardDet(), recognizer=FakeCardRec())
+            self.assertEqual(tel["counts_by_kind"]["transition"], 1)
+            t_tr = [t for t in tracks if t.kind == "transition"][0]
+            self.assertEqual(t_tr.jp_text, "重力加速度")
+            # No dialogue track leaked inside transition window
+            for t in tracks:
+                if t.kind == "dialogue":
+                    mid = 0.5 * (t.start_ms + t.end_ms)
+                    self.assertFalse(t_tr.start_ms <= mid < t_tr.end_ms)
+
+    def test_ass_multiborder_dual_layer_transition_and_single_layer_op_idempotent(self):
+        import tempfile
+        from autosub.core.ass_io import embed_multiborder, write_master_ass
+
+        cfg = load_profile("flag_chan", orientation="horizontal")
+        meta = VideoMeta(path="flag.mp4", width=1920, height=1080, fps=24.0, total_frames=2400, duration_ms=100000)
+        tracks = [
+            Track(id="op_01", kind="op", start_ms=1000, end_ms=3000, bbox=(0.2, 0.8, 0.8, 0.9), speaker_style="旁白#1", jp_text="", cn_text="flag回收"),
+            Track(id="op_02", kind="op", start_ms=5000, end_ms=8000, bbox=(0.2, 0.8, 0.8, 0.9), speaker_style="开场白", jp_text="", cn_text="绝对回收Death Flag决不放弃"),
+            Track(id="t_0001", kind="transition", start_ms=20000, end_ms=22500, bbox=(0.25, 0.35, 0.75, 0.55), speaker_style="转场#1", jp_text="重力加速度", cn_text="重力加速度"),
+        ]
+        layout_tracks(tracks, meta, cfg)
+        for tr in tracks:
+            self.assertIsNone(tr.pos_x)
+            self.assertIsNone(tr.pos_y)
+            self.assertIsNone(tr.alignment)
+
+        with tempfile.TemporaryDirectory() as td:
+            m_ass = Path(td) / "m.ass"
+            f1_ass = Path(td) / "f1.ass"
+            f2_ass = Path(td) / "f2.ass"
+            write_master_ass(tracks, meta, cfg, m_ass)
+            embed_multiborder(m_ass, cfg, f1_ass)
+            embed_multiborder(f1_ass, cfg, f2_ass)
+            txt1 = f1_ass.read_text(encoding="utf-8-sig")
+            txt2 = f2_ass.read_text(encoding="utf-8-sig")
+            self.assertEqual(txt1, txt2)
+            # 开场白 stays single-layer
+            kcb_lines = [ln for ln in txt1.splitlines() if ln.startswith("Dialogue:") and ",开场白," in ln]
+            self.assertEqual(len(kcb_lines), 1)
+            # 转场#1 expands to Layer 0 转场#2 + Layer 1 转场#1 (without \pos)
+            tr_l0 = [ln for ln in txt1.splitlines() if ln.startswith("Dialogue: 0,") and ",转场#2," in ln]
+            tr_l1 = [ln for ln in txt1.splitlines() if ln.startswith("Dialogue: 1,") and ",转场#1," in ln]
+            self.assertEqual(len(tr_l0), 1)
+            self.assertEqual(len(tr_l1), 1)
+            self.assertNotIn("\\pos(", tr_l1[0])
+            # 旁白#1 expands to Layer 0 旁白#2 + Layer 1 旁白#1
+            nb_l0 = [ln for ln in txt1.splitlines() if ln.startswith("Dialogue: 0,") and ",旁白#2," in ln]
+            nb_l1 = [ln for ln in txt1.splitlines() if ln.startswith("Dialogue: 1,") and ",旁白#1," in ln]
+            self.assertEqual(len(nb_l0), 1)
+            self.assertEqual(len(nb_l1), 1)
+
+    def test_vision_rescue_transition_card_fixes_stylized_text_and_blocks_drop_and_color(self):
+        import json
+        import httpx
+        from autosub.translate.vision_rescue import run_vision_rescue, select_suspect_candidates
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta(path="flag.mp4", width=1920, height=1080, fps=24.0, total_frames=14400, duration_ms=600000)
+        tracks = [
+            Track(id="t_tr1", kind="transition", start_ms=503500, end_ms=505700, bbox=(0.3, 0.4, 0.7, 0.6), speaker_style="转场#1", color_hex="#FFFFFF", color_mode="uncolored", jp_text="そしC…", cn_text="然后…", ocr_conf=0.54),
+            Track(id="t_tr2", kind="transition", start_ms=146000, end_ms=148200, bbox=(0.25, 0.35, 0.75, 0.55), speaker_style="转场#1", color_hex="#FFFFFF", color_mode="uncolored", jp_text="", cn_text="", ocr_conf=0.0),
+            Track(id="t_d1", kind="dialogue", start_ms=30000, end_ms=31500, bbox=(0.2, 0.84, 0.8, 0.94), speaker_style="路人男#正文#1", color_hex="#39A4FC", jp_text="俺の名はモブ男！", cn_text="我叫路人男！", ocr_conf=0.98),
+        ]
+        cands = select_suspect_candidates(tracks, meta_h, cfg_h)
+        tr_cands = [c for c in cands if c.track_id in ("t_tr1", "t_tr2")]
+        self.assertEqual(len(tr_cands), 2)
+        for c in tr_cands:
+            self.assertIn("T1_transition_card", c.reasons)
+            self.assertEqual(c.crop_mode, "full_frame")
+
+        def mock_handler(req: httpx.Request) -> httpx.Response:
+            ans = [
+                {"id": "t_tr1", "action": "fix", "position": "", "jp_text": "そして…", "cn_text": "然后……。", "color_owner": "路人男#正文#1", "reason": "手写体修正"},
+                {"id": "t_tr2", "action": "drop", "position": "", "jp_text": "", "cn_text": "", "color_owner": "", "reason": "误判尝试删除"},
+            ]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_handler)) as cli:
+            out_tracks, rep = run_vision_rescue(
+                "dummy.mp4", tracks, meta_h, cfg_h,
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        t1 = next(t for t in out_tracks if t.id == "t_tr1")
+        t2 = next(t for t in out_tracks if t.id == "t_tr2")
+        self.assertEqual(t1.jp_text, "そして…")
+        self.assertEqual(t1.cn_text, "然后……")
+        self.assertEqual(t1.speaker_style, "转场#1")
+        self.assertGreaterEqual(t1.ocr_conf, 0.95)
+        self.assertEqual(t2.kind, "transition")
+        self.assertEqual(rep.tracks_dropped, 0)
 
 
 if __name__ == "__main__":

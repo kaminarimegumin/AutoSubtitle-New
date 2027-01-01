@@ -291,8 +291,10 @@ def classify_box_kind(
     ):
         return "title"
 
-    # --- Giant art/prop/manga-panel boxes (no single-line vertical subtitle exceeds 15.5% of frame height) ---
+    # --- Giant art/prop/manga-panel boxes (no single-line subtitle exceeds 15.5% V / 30% H height) ---
     if cfg.is_vertical and hn > 0.155:
+        return "decor"
+    if (not cfg.is_vertical) and hn > 0.30:
         return "decor"
 
     # --- Dense frame guard: during >10-box clutter scenes, strictly demand subtitle halo ---
@@ -362,7 +364,7 @@ def classify_box_kind(
         return "title"
 
     # --- Horizontal top-avoid dialogue (e.g., BV1BUcPzFEr8@94s when bottom nameplate appears) ---
-    if (not cfg.is_vertical) and yc < 0.18 and halo and wn >= 0.10:
+    if (not cfg.is_vertical) and yc < 0.18 and abs(xc - 0.5) <= 0.16 and halo and wn >= 0.10:
         return "dialogue"
 
     # --- Centered upper-zone / upper-middle vertical dialogue rescue ---
@@ -565,6 +567,27 @@ def filter_tracks_by_fingerprint(
             ):
                 dropped += 1
                 continue
+            # Low-confidence single-character artifact (e.g. stray prop/linework misread `秋` conf=0.56)
+            # overlapping a real high-confidence multi-char CJK dialogue peer.
+            if (
+                len(txt_s) == 1
+                and float(tr.ocr_conf) < 0.72
+                and (
+                    tr.color_mode == "uncolored"
+                    or per_line_hn > 1.35 * fp.median_hn
+                    or per_line_hn < 0.65 * fp.median_hn
+                )
+            ):
+                high_conf_cjk_peers = [
+                    o for o in dlg
+                    if o is not tr
+                    and float(o.ocr_conf) >= 0.85
+                    and len((o.jp_text or "").strip()) >= 2
+                    and any("\u3040" <= ch <= "\u9fff" for ch in (o.jp_text or ""))
+                ]
+                if _union_ov_ms(high_conf_cjk_peers) >= need_ov:
+                    dropped += 1
+                    continue
 
         score = score_box_subtitle(
             BoxFeatures(

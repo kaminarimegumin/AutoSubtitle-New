@@ -45,9 +45,15 @@ from autosub.core.video_io import calibrate_bt601_to_bt709, is_flash_frame, prob
 from autosub.runtime_paths import default_det_model, get_app_root
 from autosub.timing.det_track import run_det_track
 from autosub.timing.ocr_runtime import OnnxDetector, OnnxRecognizer, apply_hardware_preset
-from autosub.timing.op_matcher import burn_with_op_replacement, detect_op_in_video
+from autosub.timing.op_matcher import (
+    build_op_tracks,
+    burn_with_op_replacement,
+    detect_op_in_video,
+    detect_phash_op_in_video,
+)
 from autosub.translate.api_translator import evaluate_translation_gate, translate_tracks
 from autosub.translate.prompt_pack import export_web_prompt_pack
+from autosub.translate.vision_rescue import run_vision_rescue
 
 _UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
@@ -501,6 +507,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         do_burn = bool(payload.get("burn", False))
         use_whisper = bool(payload.get("whisper_verify", False))
         whisper_model = str(payload.get("whisper_model") or "auto")
+        use_vision_rescue = bool(payload.get("vision_rescue", True))
 
         meta = probe_video(vp)
         orient = "vertical" if meta.height >= meta.width else "horizontal"
@@ -541,6 +548,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             _update_job(job_id, progress=round(mapped, 3), stage=f"正在打轴识别：{msg}")
 
         op_match = None
+        op_phash_match = None
         skip_intervals_ms: list[tuple[int, int]] | None = None
         if cfg.op_templates:
             _update_job(job_id, progress=0.07, stage="正在检测片头 OP…")
@@ -554,6 +562,18 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
                         f"匹配率 {op_match.match_ratio:.0%})，已跳过该段 OCR 与翻译"
                     ),
                 )
+        if op_match is None and cfg.op_phash_templates:
+            _update_job(job_id, progress=0.07, stage="正在匹配内置片头 OP 指纹…")
+            op_phash_match = detect_phash_op_in_video(vp, cfg.op_phash_templates)
+            if op_phash_match is not None:
+                skip_intervals_ms = [(op_phash_match.start_ms, op_phash_match.end_ms)]
+                _update_job(
+                    job_id,
+                    log=(
+                        f"[OP] 命中内置指纹「{op_phash_match.name}」({op_phash_match.start_ms/1000.0:.2f}s->{op_phash_match.end_ms/1000.0:.2f}s，"
+                        f"距离={op_phash_match.hamming_dist}，共 {len(op_phash_match.script)} 句歌词轴)"
+                    ),
+                )
 
         t0 = time.perf_counter()
         tracks, tel = run_det_track(
@@ -564,20 +584,27 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             on_progress=_on_prog,
             skip_intervals_ms=skip_intervals_ms,
         )
+        if op_phash_match is not None:
+            tracks.extend(build_op_tracks(op_phash_match, meta.duration_ms))
+            tracks.sort(key=lambda t: (t.start_ms, t.bbox[1], t.bbox[0]))
         layout_tracks(tracks, meta, cfg)
         dt = time.perf_counter() - t0
         active = [t for t in tracks if t.kind != "decor"]
+        trans_cnt = sum(1 for t in active if t.kind == "transition")
+        op_cnt = sum(1 for t in active if t.kind == "op")
+        extra_tag = f" | OP={op_cnt} | 转场={trans_cnt}" if (op_cnt or trans_cnt) else ""
         _update_job(
             job_id,
             progress=0.74,
             stage=f"打轴完成（{len(active)} 条，{tel['speed_x']:.2f}×）",
-            log=f"[打轴] 耗时 {dt:.2f}s ({tel['speed_x']:.2f}x) | 轨数={len(active)} | 后端={tel['det_provider']}/{tel['rec_provider']}",
+            log=f"[打轴] 耗时 {dt:.2f}s ({tel['speed_x']:.2f}x) | 轨数={len(active)}{extra_tag} | 后端={tel['det_provider']}/{tel['rec_provider']}",
         )
 
         out_dir = vp.parent
         stem = vp.stem
         outputs: list[str] = []
 
+        audio_rep: Any = None
         audio_rep_dict: dict[str, Any] | None = None
         if use_whisper:
             _update_job(job_id, progress=0.75, stage="正在运行 Whisper 语音校验…")
@@ -625,7 +652,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
         embed_multiborder(jp_master, cfg, jp_final)
         ocr_txt.write_text(
             "\n".join(
-                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text}"
+                f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text or t.cn_text}"
                 for t in active
             ) + "\n",
             encoding="utf-8",
@@ -660,11 +687,52 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             )
             _, tr_tel = translate_tracks(tracks, cfg, provider="gemini_free", env_path=env_path, api_key=effective_key)
             for _ in range(2):
-                missing = [t for t in tracks if t.kind != "decor" and not t.cn_text.strip()]
+                missing = [t for t in tracks if t.kind not in ("decor", "op") and (t.jp_text or "").strip() and not t.cn_text.strip()]
                 if not missing:
                     break
                 time.sleep(2.0)
                 translate_tracks(missing, cfg, provider="gemini_free", env_path=env_path, api_key=effective_key)
+            vr_rep_dict: dict[str, Any] | None = None
+            if use_vision_rescue:
+                _update_job(job_id, progress=0.83, stage="正在进行多模态可疑帧视觉复核…")
+                gate_pre = evaluate_translation_gate(tracks)
+                tracks, vr_rep = run_vision_rescue(
+                    vp,
+                    tracks,
+                    meta,
+                    cfg,
+                    audio_rep=audio_rep,
+                    suspect_ids=tr_tel.get("suspect_ids"),
+                    gate_defect_ids=gate_pre["defect_ids"],
+                    env_path=env_path,
+                    api_key=effective_key,
+                )
+                vr_rep_dict = vr_rep.to_dict()
+                if vr_rep.frames_sent > 0:
+                    _update_job(
+                        job_id,
+                        log=(
+                            f"[视觉复核] ({vr_rep.model or '降级'}) {vr_rep.frames_sent}帧/{vr_rep.batches}批 {vr_rep.elapsed_sec:.2f}s "
+                            f"| 改={vr_rep.tracks_fixed} | 删={vr_rep.tracks_dropped} "
+                            f"| 补捞={vr_rep.missed_rescued} | 消警={vr_rep.missed_dismissed} | 校色={vr_rep.colors_reassigned}"
+                            + (f" | 错误={vr_rep.error}" if vr_rep.error else "")
+                        ),
+                    )
+                if (vr_rep.tracks_fixed + vr_rep.tracks_dropped + vr_rep.missed_rescued + vr_rep.colors_reassigned + vr_rep.missed_dismissed) > 0:
+                    active = [t for t in tracks if t.kind != "decor"]
+                    layout_tracks(tracks, meta, cfg)
+                    write_master_ass(tracks, meta, cfg, jp_master)
+                    embed_multiborder(jp_master, cfg, jp_final)
+                    ocr_txt.write_text(
+                        "\n".join(
+                            f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex} conf={t.ocr_conf:.2f}){_fmt_asr_tag(t)} {t.jp_text}"
+                            for t in active
+                        ) + "\n",
+                        encoding="utf-8",
+                    )
+                    if audio_rep is not None:
+                        audio_rep_dict = _build_audio_verify_ui_payload(tracks, audio_rep)
+                        write_audio_verify_report(tracks, audio_rep, av_txt)
             layout_tracks(tracks, meta, cfg)
             translation_gate = evaluate_translation_gate(tracks)
             is_draft = not translation_gate["passed"]
@@ -688,7 +756,7 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             tr_txt.write_text(
                 tr_header
                 + "\n".join(
-                    f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text}  =>  {t.cn_text}"
+                    f"[{t.start_ms/1000.0:6.2f}s->{t.end_ms/1000.0:6.2f}s] ({t.kind} | {t.speaker_style} {t.color_hex}) {t.jp_text or '[OP模板]'}  =>  {t.cn_text}"
                     for t in active
                 ) + "\n",
                 encoding="utf-8",
@@ -742,12 +810,22 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             summary["translation_gate"] = translation_gate
         if audio_rep_dict is not None:
             summary["audio_verify"] = audio_rep_dict
+        if tr_mode == "gemini_free" and vr_rep_dict is not None:
+            summary["vision_rescue"] = vr_rep_dict
         if op_match is not None:
             summary["op_hit"] = {
                 "name": op_match.name,
                 "start_ms": op_match.start_ms,
                 "end_ms": op_match.end_ms,
                 "replaced": bool(op_match.finished_video and Path(op_match.finished_video).is_file() and do_burn),
+            }
+        elif op_phash_match is not None:
+            summary["op_hit"] = {
+                "name": op_phash_match.name,
+                "start_ms": op_phash_match.start_ms,
+                "end_ms": op_phash_match.end_ms,
+                "replaced": False,
+                "builtin_script_lines": len(op_phash_match.script),
             }
         _update_job(
             job_id,

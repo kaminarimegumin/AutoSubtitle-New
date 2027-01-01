@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-TrackKind = Literal["dialogue", "title", "card", "note", "decor"]
+TrackKind = Literal["dialogue", "title", "card", "note", "transition", "op", "decor"]
 PlacementTag = Literal["above_jp", "below_jp", "top_avoid", "bilingual_bottom", "in_place", "below_banner"]
 ColorMode = Literal["core_fill", "light_outline", "white_core_ring", "black_core_ring", "uncolored"]
 AsrStatus = Literal["unchecked", "match", "mismatch", "silent"]

@@ -22,7 +22,8 @@ from typing import Any
 import cv2
 import numpy as np
 
-from autosub.config.schema import OpTemplate
+from autosub.config.schema import OpPhashTemplate, OpScriptLine, OpTemplate
+from autosub.core.models import Track
 from autosub.runtime_paths import get_app_root, resolve_binary
 
 _SIG_CACHE_VERSION = 1
@@ -46,6 +47,186 @@ class OpMatch:
     finished_duration_ms: int
     match_ratio: float
     mean_hamming: float
+
+
+@dataclass
+class OpPhashMatch:
+    name: str
+    start_ms: int
+    end_ms: int
+    start_frame: int
+    hamming_dist: int
+    skip_sec: float
+    script: list[OpScriptLine]
+
+
+def phash_u64(bgr: np.ndarray) -> int:
+    """Exact legacy/v1 8x8 DCT perceptual hash (INTER_CUBIC, mean includes DC)."""
+    small = cv2.resize(bgr, (8, 8), interpolation=cv2.INTER_CUBIC)
+    if small.ndim == 3:
+        small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    dct = cv2.dct(small.astype(np.float32))[:8, :8]
+    avg = float(dct.mean())
+    bits = 0
+    for v in dct.flatten():
+        bits = (bits << 1) | (1 if float(v) > avg else 0)
+    return bits
+
+
+def phash_from_bits(bits: str) -> int:
+    clean = "".join(str(bits or "").split())
+    if len(clean) != 64 or any(ch not in ("0", "1") for ch in clean):
+        raise ValueError(f"Invalid 64-bit pHash string (len={len(clean)})")
+    return int(clean, 2)
+
+
+def detect_phash_op_in_video(
+    video_path: str | Path,
+    templates: list[OpPhashTemplate] | None,
+) -> OpPhashMatch | None:
+    """Detect built-in legacy-compatible single-frame pHash OP templates (FPS-independent skip_sec)."""
+    if not templates:
+        return None
+    valid: list[tuple[OpPhashTemplate, int]] = []
+    for tpl in templates:
+        clean = "".join(str(tpl.phash_bits or "").split())
+        if len(clean) != 64 or any(ch not in ("0", "1") for ch in clean):
+            continue
+        valid.append((tpl, int(clean, 2)))
+    if not valid:
+        return None
+
+    target_p = Path(video_path)
+    cap = cv2.VideoCapture(str(target_p))
+    if not cap.isOpened():
+        return None
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        if fps <= 0:
+            fps = 24.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration_ms = int(round(total_frames * 1000.0 / fps)) if total_frames > 0 else 0
+        max_scan_sec = max(float(tpl.scan_max_sec or 180.0) for tpl, _ in valid)
+        max_frame = int(round(max_scan_sec * fps))
+        if total_frames > 0:
+            max_frame = min(max_frame, total_frames - 1)
+        step = max(1, int(round(fps / 12.0)))
+        grace_frames = int(round(fps * 1.5))
+
+        tpl_limits = [(tpl, target, int(round(float(tpl.scan_max_sec or 180.0) * fps))) for tpl, target in valid]
+        first_hits: dict[int, tuple[int, int]] = {}  # tpl_idx -> (fidx, dist)
+        earliest_hit_frame: int | None = None
+
+        fidx = 0
+        while fidx <= max_frame:
+            if earliest_hit_frame is not None and fidx > earliest_hit_frame + grace_frames:
+                break
+            if fidx % step != 0:
+                if not cap.grab():
+                    break
+                fidx += 1
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            h = phash_u64(frame)
+            for ti, (tpl, target, lim_f) in enumerate(tpl_limits):
+                if ti in first_hits or fidx > lim_f:
+                    continue
+                dist = (h ^ target).bit_count()
+                if dist < int(tpl.match_threshold):
+                    first_hits[ti] = (fidx, dist)
+                    if earliest_hit_frame is None or fidx < earliest_hit_frame:
+                        earliest_hit_frame = fidx
+            fidx += 1
+
+        if not first_hits or earliest_hit_frame is None:
+            return None
+
+        # Earliest match wins (e.g., 新OP-长 header beats 新OP-短 ~24s later); break ties within 1.5s by lowest dist
+        near_cands = [
+            (dist, hf, ti)
+            for ti, (hf, dist) in first_hits.items()
+            if hf <= earliest_hit_frame + grace_frames
+        ]
+        near_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+        win_dist, win_coarse_f, win_ti = near_cands[0]
+        win_tpl, win_target, _ = tpl_limits[win_ti]
+
+        # Exact 1-frame rewind refinement to find the first matching frame
+        seek_start = max(0, win_coarse_f - int(round(fps * 0.8)))
+        seek_end = win_coarse_f + int(round(fps * 0.3))
+        if total_frames > 0:
+            seek_end = min(seek_end, total_frames - 1)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, seek_start)
+        start_frame = win_coarse_f
+        best_dist = win_dist
+        cur_f = seek_start
+        while cur_f <= seek_end:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            d = (phash_u64(fr) ^ win_target).bit_count()
+            if d < int(win_tpl.match_threshold):
+                start_frame = cur_f
+                best_dist = d
+                break
+            cur_f += 1
+    finally:
+        cap.release()
+
+    start_ms = int(round(start_frame * 1000.0 / fps))
+    eff_skip_sec = max(
+        float(win_tpl.skip_sec),
+        max((float(ln.end_sec) for ln in win_tpl.script), default=0.0),
+    )
+    end_ms = start_ms + int(round(eff_skip_sec * 1000.0))
+    if duration_ms > 0:
+        end_ms = min(duration_ms, end_ms)
+    return OpPhashMatch(
+        name=win_tpl.name,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        start_frame=start_frame,
+        hamming_dist=best_dist,
+        skip_sec=eff_skip_sec,
+        script=list(win_tpl.script),
+    )
+
+
+def build_op_tracks(match: OpPhashMatch, duration_ms: int = 0) -> list[Track]:
+    """Build native `kind='op'` tracks from a matched built-in pHash OP template."""
+    out: list[Track] = []
+    for idx, ln in enumerate(match.script, 1):
+        s_ms = match.start_ms + int(round(float(ln.start_sec) * 1000.0))
+        e_ms = match.start_ms + int(round(float(ln.end_sec) * 1000.0))
+        if duration_ms > 0:
+            e_ms = min(int(duration_ms), e_ms)
+        if e_ms <= s_ms:
+            continue
+        out.append(
+            Track(
+                id=f"op_{idx:02d}",
+                kind="op",
+                start_ms=s_ms,
+                end_ms=e_ms,
+                bbox=(0.15, 0.85, 0.85, 0.95),
+                placement="in_place",
+                speaker_style=ln.style or "开场白",
+                color_hex="#FFFFFF",
+                color_mode="uncolored",
+                jp_text="",
+                cn_text=ln.text,
+                ocr_conf=1.0,
+                rep_frame_idx=match.start_frame,
+                translation_source=f"op_template:{match.name}",
+                note=f"[OP:{match.name}]",
+                pos_x=None,
+                pos_y=None,
+                alignment=None,
+            )
+        )
+    return out
 
 
 def _resolve_clip_path(raw: str) -> Path | None:
@@ -484,6 +665,7 @@ def build_op_splice_filter(
     ass_escaped: str,
     src_has_audio: bool,
     op_has_audio: bool,
+    fontsdir_escaped: str = "",
 ) -> tuple[str, str, str | None]:
     """Build ffmpeg `filter_complex` string returning `(filter_complex, out_v_label, out_a_label)`."""
     w = max(2, int(width) - (int(width) % 2))
@@ -497,7 +679,8 @@ def build_op_splice_filter(
     has_post = (src_duration_sec - op_end_sec) > 0.08
 
     # Burn main ASS strictly onto source video timeline before slicing so OP duration deltas never drift post-OP subs!
-    parts.append(f"[0:v]ass='{ass_escaped}'[vsrc_all]")
+    ass_opts = f"ass='{ass_escaped}':fontsdir='{fontsdir_escaped}'" if fontsdir_escaped else f"ass='{ass_escaped}'"
+    parts.append(f"[0:v]{ass_opts}[vsrc_all]")
     if has_pre and has_post:
         parts.append("[vsrc_all]split=2[vsrc_a][vsrc_b]")
         parts.append(f"[vsrc_a]trim=start=0:end={op_start_sec:.3f},setpts=PTS-STARTPTS,format=yuv420p,setsar=1[vpre]")
@@ -567,6 +750,8 @@ def burn_with_op_replacement(
     src_info = _probe_stream_info(video_path)
     op_info = _probe_stream_info(fin_p)
     esc_ass = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
+    fonts_dir = get_app_root() / "fonts"
+    esc_fonts = str(fonts_dir.resolve()).replace("\\", "/").replace(":", "\\:") if fonts_dir.is_dir() else ""
 
     src_dur_sec = float(src_info["duration_ms"]) / 1000.0
     op_start_sec = max(0.0, float(op_match.start_ms) / 1000.0)
@@ -584,6 +769,7 @@ def burn_with_op_replacement(
         ass_escaped=esc_ass,
         src_has_audio=bool(src_info["has_audio"]),
         op_has_audio=bool(op_info["has_audio"]),
+        fontsdir_escaped=esc_fonts,
     )
 
     cmd = [

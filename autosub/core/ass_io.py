@@ -227,9 +227,12 @@ def write_master_ass(
     for tr in tracks:
         if tr.kind == "decor":
             continue
-        style = tr.speaker_style if tr.kind in ("dialogue", "card") else (
-            cfg.style_title.name if tr.kind == "title" else cfg.style_note.name
-        )
+        if tr.kind in ("dialogue", "card", "op", "transition"):
+            style = tr.speaker_style
+        elif tr.kind == "title":
+            style = cfg.style_title.name
+        else:
+            style = cfg.style_note.name
         text = tr.cn_text.strip() or tr.jp_text.strip()
         if not text:
             continue
@@ -317,10 +320,13 @@ def embed_multiborder(
     sm = cfg.style_main
     outer_ass = rgb_to_ass_bgr(sm.outer_color)
 
+    defined_styles: set[str] = set()
     box_styles: set[str] = set()
     for line in raw_lines:
         if line.startswith("Style:"):
             s_parts = [p.strip() for p in line[6:].split(",")]
+            if s_parts and s_parts[0]:
+                defined_styles.add(s_parts[0])
             if len(s_parts) >= 16 and s_parts[15] == "3":
                 box_styles.add(s_parts[0])
 
@@ -346,6 +352,8 @@ def embed_multiborder(
                 eff = ""
             # Only apply multiborder to non-box dialogue/card styles
             is_main = ("#正文#" in style) and (style not in box_styles)
+            comp_style = f"{style[:-2]}#2" if style.endswith("#1") else ""
+            is_paired_extra = (not is_main) and (style not in box_styles) and bool(comp_style) and (comp_style in defined_styles)
             if is_main and sm.outer_bord > 0:
                 if not seen_marker:
                     out_lines.append(BORDER_MARKER)
@@ -361,6 +369,12 @@ def embed_multiborder(
                 else:
                     outer_text = f"{{\\3c{outer_ass}&\\bord{bord_str}\\shad{shad_str}}}{outer_text}"
                 out_lines.append(f"Dialogue: 0,{start},{end},白边框#正文#2,{name},{ml},{mr},{mv},{L2_MARKER},{outer_text}")
+                out_lines.append(f"Dialogue: 1,{start},{end},{style},{name},{ml},{mr},{mv},{L1_MARKER},{text}")
+            elif is_paired_extra:
+                if not seen_marker:
+                    out_lines.append(BORDER_MARKER)
+                    seen_marker = True
+                out_lines.append(f"Dialogue: 0,{start},{end},{comp_style},{name},{ml},{mr},{mv},{L2_MARKER},{text}")
                 out_lines.append(f"Dialogue: 1,{start},{end},{style},{name},{ml},{mr},{mv},{L1_MARKER},{text}")
             else:
                 out_lines.append(line)
