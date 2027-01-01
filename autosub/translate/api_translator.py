@@ -11,6 +11,7 @@ Security guarantees:
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import re
 import time
@@ -25,6 +26,7 @@ from autosub.config.schema import ProjectConfig
 from autosub.core.models import Track
 from autosub.translate.prompt_pack import (
     _translatable_tracks,
+    export_style_bible_prompt,
     export_web_prompt_pack,
     parse_web_translation_reply,
     parse_web_translation_reply_ex,
@@ -32,9 +34,22 @@ from autosub.translate.prompt_pack import (
 
 _REPAIR_HIRAGANA_HINT = (
     "【质量复检】以下条目此前译文残留了日语平假名（如 っ/の/て，例如 わわっ!? 必须译为「哇哇!?」不可写成「哇哇っ!?」）、"
-    "原样照抄或与邻句重复，请彻底改译为纯地道中文，绝不可保留任何日语平假名字符。"
+    "句尾出现随机乱码英文字母（如 …va）、原样照抄或与邻句重复，请彻底改译为纯地道中文，绝不可保留任何日语平假名或句尾乱码字母。"
 )
 _STRAY_SOKUON_CN_RE = re.compile(r"っ(?=[!！?？…~～\s]|$)")
+_TRAILING_GARBAGE_LATIN_RE = re.compile(r"[\u4e00-\u9fff…！？。、，）】」』]\s*([a-z]{1,4})$")
+_SAFE_TRAILING_UNITS = frozenset({"cm", "mm", "km", "kg", "ml", "ms"})
+
+
+def _has_trailing_garbage_latin(cn_text: str, jp_text: str = "") -> bool:
+    """Return True if `cn_text` ends with stray lowercase Latin garbage absent from `jp_text`."""
+    m = _TRAILING_GARBAGE_LATIN_RE.search((cn_text or "").strip())
+    if not m:
+        return False
+    tail = m.group(1).lower()
+    if tail in _SAFE_TRAILING_UNITS:
+        return False
+    return tail not in (jp_text or "").lower()
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 ZHIPU_CHAT_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -198,7 +213,40 @@ def _extract_gemini_text(payload: dict) -> str:
     if not cands:
         return ""
     parts = (cands[0].get("content") or {}).get("parts") or []
+    visible = [
+        str(p.get("text", ""))
+        for p in parts
+        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+    ]
+    if visible:
+        return "\n".join(visible).strip()
     return "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")).strip()
+
+
+def _parse_json_object(text: str) -> dict | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    if "```" in s:
+        m = re.search(r"```(?:json)?\s*([\s\S]*?)```", s, re.IGNORECASE)
+        if m:
+            s = m.group(1).strip()
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except (ValueError, json.JSONDecodeError):
+        pass
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(s[start:end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except (ValueError, json.JSONDecodeError):
+            return None
+    return None
 
 
 def _call_gemini_once(
@@ -207,40 +255,59 @@ def _call_gemini_once(
     model_id: str,
     prompt: str,
     timeout_sec: float,
+    *,
+    max_output_tokens: int = 8192,
+    temperature: float = 0.2,
+    use_json_mime: bool = False,
 ) -> tuple[bool, int | None, str, str]:
     """Return (ok, http_status, text, err_reason). Never includes api_key in err_reason."""
     if not is_allowed_free_gemini_model(model_id):
         return False, None, "", f"blocked_non_free_model:{model_id}"
     url = f"{GEMINI_API_BASE}/models/{model_id}:generateContent"
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    body = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
-    }
-    try:
-        resp = cli.post(url, headers=headers, json=body, timeout=timeout_sec)
-    except httpx.TimeoutException:
-        return False, None, "", "timeout"
-    except Exception as exc:
-        return False, None, "", f"network_error:{type(exc).__name__}"
+    is_gemma = model_id.strip().lower().startswith("gemma-")
+    eff_json_mime = bool(use_json_mime and not is_gemma)
 
-    if resp.status_code != 200:
-        msg = ""
+    def _send(with_mime: bool) -> tuple[bool, int | None, str, str]:
+        gen_cfg: dict = {
+            "temperature": temperature,
+            "maxOutputTokens": max_output_tokens,
+        }
+        if with_mime:
+            gen_cfg["responseMimeType"] = "application/json"
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
         try:
-            err = resp.json().get("error") or {}
-            msg = str(err.get("message", ""))[:180]
-        except Exception:
-            msg = resp.text[:180]
-        return False, resp.status_code, "", msg or f"http_{resp.status_code}"
+            resp = cli.post(url, headers=headers, json=body, timeout=timeout_sec)
+        except httpx.TimeoutException:
+            return False, None, "", "timeout"
+        except Exception as exc:
+            return False, None, "", f"network_error:{type(exc).__name__}"
 
-    try:
-        data = resp.json()
-    except Exception:
-        return False, 200, "", "invalid_json_response"
-    text = _extract_gemini_text(data)
-    if not text:
-        return False, 200, "", "empty_candidate_text"
-    return True, 200, text, ""
+        if resp.status_code != 200:
+            msg = ""
+            try:
+                err = resp.json().get("error") or {}
+                msg = str(err.get("message", ""))[:180]
+            except Exception:
+                msg = resp.text[:180]
+            return False, resp.status_code, "", msg or f"http_{resp.status_code}"
+
+        try:
+            data = resp.json()
+        except Exception:
+            return False, 200, "", "invalid_json_response"
+        text = _extract_gemini_text(data)
+        if not text:
+            return False, 200, "", "empty_candidate_text"
+        return True, 200, text, ""
+
+    ok, status, text, reason = _send(eff_json_mime)
+    if (not ok) and eff_json_mime and status == 400:
+        return _send(False)
+    return ok, status, text, reason
 
 
 _HIRA_RE = re.compile(r"[\u3040-\u309f\u30c3]")
@@ -329,6 +396,7 @@ def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]
         )
         has_residual_hira = bool(_HIRA_RE.search(cn_raw))
         has_meta_note = bool(_META_NOTE_RE.search(cn_raw))
+        has_trailing_garbage = _has_trailing_garbage_latin(cn_raw, t.jp_text)
         is_adj_dup = False
         if prev_cn_n and cn_n == prev_cn_n and len(cn_n) >= 4 and jp_n != prev_jp_n:
             is_legit_echo = False
@@ -349,7 +417,7 @@ def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]
                             is_legit_echo = True
                             break
             is_adj_dup = not is_legit_echo
-        if (is_verbatim or has_residual_hira or has_meta_note or is_adj_dup) and t.id not in seen_ids:
+        if (is_verbatim or has_residual_hira or has_meta_note or has_trailing_garbage or is_adj_dup) and t.id not in seen_ids:
             defects.append(t)
             seen_ids.add(t.id)
         prev2_jp_n = prev_jp_n
@@ -357,6 +425,70 @@ def _find_quality_defects(batch: list[Track], mapping: dict[str, tuple[str, str]
         prev_cn_n = cn_n
         prev_cn_raw = cn_raw
     return defects
+
+
+def _extract_style_bible(
+    cli: httpx.Client,
+    api_key: str,
+    chain: list[str],
+    tracks: list[Track],
+    cfg: ProjectConfig,
+    timeout_sec: float,
+    attempts: list[dict],
+    models_used: list[str],
+) -> dict | None:
+    """Stage 1: extract compact whole-episode style bible JSON (silently degrades to None)."""
+    prompt = export_style_bible_prompt(tracks, cfg)
+    eff_timeout = max(45.0, float(timeout_sec))
+    for model_id in chain:
+        t0 = time.perf_counter()
+        ok, status, text, reason = _call_gemini_once(
+            cli,
+            api_key,
+            model_id,
+            prompt,
+            eff_timeout,
+            max_output_tokens=4096,
+            temperature=0.1,
+            use_json_mime=True,
+        )
+        ms = int(round((time.perf_counter() - t0) * 1000))
+        rec = {
+            "model": model_id,
+            "stage": "style_bible",
+            "status": status,
+            "elapsed_ms": ms,
+            "ok": ok,
+            "reason": reason,
+            "batch_size": len(tracks),
+        }
+        attempts.append(rec)
+        if not ok:
+            continue
+        obj = _parse_json_object(text)
+        if obj is None:
+            rec["ok"] = False
+            rec["reason"] = "unparseable_style_bible"
+            continue
+        clean: dict = {}
+        if isinstance(obj.get("tone"), str) and obj["tone"].strip():
+            clean["tone"] = obj["tone"].strip()[:120]
+        if isinstance(obj.get("characters"), dict):
+            clean["characters"] = obj["characters"]
+        if isinstance(obj.get("extra_glossary"), dict):
+            clean["extra_glossary"] = dict(list(obj["extra_glossary"].items())[:15])
+        if isinstance(obj.get("cross_line_groups"), list):
+            groups = [
+                [str(x).strip() for x in g if str(x).strip()]
+                for g in obj["cross_line_groups"]
+                if isinstance(g, list) and len(g) >= 2
+            ]
+            if groups:
+                clean["cross_line_groups"] = groups[:12]
+        if model_id not in models_used:
+            models_used.append(model_id)
+        return clean or None
+    return None
 
 
 def _translate_batch_gemini_chain(
@@ -372,6 +504,14 @@ def _translate_batch_gemini_chain(
     allow_suspect_flag: bool = False,
     repair_hint: str = "",
     suspect_out: set[str] | None = None,
+    style_bible: dict | None = None,
+    context_before: list[Track] | None = None,
+    context_after: list[Track] | None = None,
+    context_cn_map: dict[str, str] | None = None,
+    cross_line_groups: list[list[str]] | None = None,
+    max_output_tokens: int = 8192,
+    temperature: float = 0.2,
+    use_json_mime: bool = False,
 ) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
     """Run one batch with immediate 429/error rollover across `chain`.
 
@@ -383,10 +523,24 @@ def _translate_batch_gemini_chain(
         term_refs=term_refs,
         allow_suspect_flag=allow_suspect_flag,
         repair_hint=repair_hint,
+        style_bible=style_bible,
+        context_before=context_before,
+        context_after=context_after,
+        context_cn_map=context_cn_map,
+        cross_line_groups=cross_line_groups,
     )
     for model_id in chain:
         t0 = time.perf_counter()
-        ok, status, text, reason = _call_gemini_once(cli, api_key, model_id, prompt, timeout_sec)
+        ok, status, text, reason = _call_gemini_once(
+            cli,
+            api_key,
+            model_id,
+            prompt,
+            timeout_sec,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            use_json_mime=use_json_mime,
+        )
         ms = int(round((time.perf_counter() - t0) * 1000))
         rec = {"model": model_id, "status": status, "elapsed_ms": ms, "ok": ok, "reason": reason, "batch_size": len(batch)}
         attempts.append(rec)
@@ -507,9 +661,11 @@ def translate_tracks(
     all_mapping: dict[str, tuple[str, str]] = {}
     all_sources: dict[str, str] = {}
     suspect_ids: set[str] = set()
+    style_bible: dict | None = None
+    eff_bsize = max(1, int(cfg.translation.batch_size or 56))
 
     own_client = http_client is None
-    cli = http_client or httpx.Client(timeout=timeout_sec)
+    cli = http_client or httpx.Client(timeout=max(60.0, timeout_sec))
     try:
         if provider in ("gemini_free", "auto") and gkey:
             requested = [cfg.translation.primary_model] + list(cfg.translation.fallback_models)
@@ -524,7 +680,36 @@ def translate_tracks(
             if not chain:
                 raise RuntimeError("No allowed free-tier Gemini/Gemma models matched the requested chain.")
 
-            bsize = max(1, int(cfg.translation.batch_size or 25))
+            cfg_bsize = max(1, int(cfg.translation.batch_size or 56))
+            if cfg_bsize >= 40:
+                if len(translatable) <= 80:
+                    eff_bsize = max(1, len(translatable))
+                    use_bible = False
+                    use_ctx_win = False
+                else:
+                    eff_bsize = cfg_bsize
+                    use_bible = True
+                    use_ctx_win = True
+                max_out_tokens = 16384
+                eff_timeout = max(60.0, float(timeout_sec))
+            else:
+                eff_bsize = cfg_bsize
+                use_bible = False
+                use_ctx_win = (cfg_bsize >= 16)
+                max_out_tokens = 8192
+                eff_timeout = max(30.0, float(timeout_sec))
+
+            cross_groups: list[list[str]] = []
+            if use_bible:
+                style_bible = _extract_style_bible(
+                    cli, gkey, chain, translatable, cfg, timeout_sec, attempts, models_used,
+                )
+                if style_bible and isinstance(style_bible.get("cross_line_groups"), list):
+                    cross_groups = [
+                        g for g in style_bible["cross_line_groups"]
+                        if isinstance(g, list) and len(g) >= 2
+                    ]
+
             recurring_terms = _collect_recurring_terms(translatable, cfg.translation.glossary)
             term_examples: dict[str, tuple[str, str]] = {}
 
@@ -560,12 +745,36 @@ def translate_tracks(
                         if term in (t.jp_text or ""):
                             term_examples[term] = (t.jp_text.replace("\\N", " ").strip(), cn_val.replace("\\N", " ").strip())
 
-            for i in range(0, len(translatable), bsize):
-                batch = translatable[i:i + bsize]
+            for i in range(0, len(translatable), eff_bsize):
+                end = min(len(translatable), i + eff_bsize)
+                batch = translatable[i:end]
                 refs = _refs_for_batch(batch)
+                ctx_b = translatable[max(0, i - 2):i] if use_ctx_win else None
+                ctx_a = translatable[end:min(len(translatable), end + 2)] if use_ctx_win else None
+                ctx_cn = (
+                    {
+                        t.id: _polish_cn_text(all_mapping[t.id][0], t.kind)
+                        for t in (ctx_b or [])
+                        if t.id in all_mapping
+                    }
+                    if use_ctx_win
+                    else None
+                )
+                batch_ids = {t.id for t in batch}
+                rel_groups = [g for g in cross_groups if any(tid in batch_ids for tid in g)] if cross_groups else None
                 mp, sm = _translate_batch_gemini_chain(
-                    cli, gkey, chain, batch, cfg, timeout_sec, attempts, models_used,
-                    term_refs=refs, allow_suspect_flag=True, suspect_out=suspect_ids,
+                    cli, gkey, chain, batch, cfg, eff_timeout, attempts, models_used,
+                    term_refs=refs,
+                    allow_suspect_flag=True,
+                    suspect_out=suspect_ids,
+                    style_bible=style_bible,
+                    context_before=ctx_b,
+                    context_after=ctx_a,
+                    context_cn_map=ctx_cn,
+                    cross_line_groups=rel_groups,
+                    max_output_tokens=max_out_tokens,
+                    temperature=0.1,
+                    use_json_mime=True,
                 )
                 # Off-by-one shift guard: discard shifted batch and split strictly smaller (down to 1-line chunks)
                 if _detect_batch_shift(batch, mp):
@@ -574,13 +783,23 @@ def translate_tracks(
                     for j in range(0, len(batch), chunk_sz):
                         sub = batch[j:j + chunk_sz]
                         smp, ssm = _translate_batch_gemini_chain(
-                            cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(sub),
+                            cli, gkey, chain, sub, cfg, eff_timeout, attempts, models_used,
+                            term_refs=_refs_for_batch(sub),
+                            style_bible=style_bible,
+                            max_output_tokens=max_out_tokens,
+                            temperature=0.1,
+                            use_json_mime=True,
                         )
                         if len(sub) >= 3 and _detect_batch_shift(sub, smp):
                             smp, ssm = {}, {}
                             for one in sub:
                                 omp, osm = _translate_batch_gemini_chain(
-                                    cli, gkey, chain, [one], cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch([one]),
+                                    cli, gkey, chain, [one], cfg, eff_timeout, attempts, models_used,
+                                    term_refs=_refs_for_batch([one]),
+                                    style_bible=style_bible,
+                                    max_output_tokens=2048,
+                                    temperature=0.1,
+                                    use_json_mime=True,
                                 )
                                 smp.update(omp)
                                 ssm.update(osm)
@@ -596,22 +815,37 @@ def translate_tracks(
                         mid = len(batch) // 2
                         for sub in (batch[:mid], batch[mid:]):
                             rmp, rsm = _translate_batch_gemini_chain(
-                                cli, gkey, chain, sub, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(sub),
+                                cli, gkey, chain, sub, cfg, eff_timeout, attempts, models_used,
+                                term_refs=_refs_for_batch(sub),
+                                style_bible=style_bible,
+                                max_output_tokens=max_out_tokens,
+                                temperature=0.1,
+                                use_json_mime=True,
                             )
                             all_mapping.update(rmp)
                             all_sources.update(rsm)
                     elif len(missing_batch) < len(batch):
                         rmp, rsm = _translate_batch_gemini_chain(
-                            cli, gkey, chain, missing_batch, cfg, timeout_sec, attempts, models_used, term_refs=_refs_for_batch(missing_batch),
+                            cli, gkey, chain, missing_batch, cfg, eff_timeout, attempts, models_used,
+                            term_refs=_refs_for_batch(missing_batch),
+                            style_bible=style_bible,
+                            max_output_tokens=max_out_tokens,
+                            temperature=0.1,
+                            use_json_mime=True,
                         )
                         all_mapping.update(rmp)
                         all_sources.update(rsm)
-                # Quality defect repair (1 pass): verbatim JP, residual hiragana, or adjacent exact duplicates
+                # Quality defect repair (1 pass): verbatim JP, residual hiragana, trailing garbage Latin, or adjacent dup
                 defects = _find_quality_defects(batch, all_mapping)
                 if defects:
                     dmp, dsm = _translate_batch_gemini_chain(
-                        cli, gkey, chain, defects, cfg, timeout_sec, attempts, models_used,
-                        term_refs=_refs_for_batch(defects), repair_hint=_REPAIR_HIRAGANA_HINT,
+                        cli, gkey, chain, defects, cfg, eff_timeout, attempts, models_used,
+                        term_refs=_refs_for_batch(defects),
+                        repair_hint=_REPAIR_HIRAGANA_HINT,
+                        style_bible=style_bible,
+                        max_output_tokens=max_out_tokens,
+                        temperature=0.1,
+                        use_json_mime=True,
                     )
                     for dt in defects:
                         if dt.id not in dmp:
@@ -621,11 +855,13 @@ def translate_tracks(
                         old_bad = bool(
                             _HIRA_RE.search(old_cn)
                             or _META_NOTE_RE.search(old_cn)
+                            or _has_trailing_garbage_latin(old_cn, dt.jp_text)
                             or _norm_cmp(old_cn) == _norm_cmp(dt.jp_text)
                         )
                         new_bad = bool(
                             _HIRA_RE.search(new_cn)
                             or _META_NOTE_RE.search(new_cn)
+                            or _has_trailing_garbage_latin(new_cn, dt.jp_text)
                             or _norm_cmp(new_cn) == _norm_cmp(dt.jp_text)
                         )
                         if (not new_bad) or (old_bad and new_cn != old_cn):
@@ -694,6 +930,8 @@ def translate_tracks(
         "total_translatable": len(translatable),
         "missing_ids": missing_ids,
         "suspect_ids": sorted(suspect_ids),
+        "style_bible": style_bible,
+        "batch_size_used": eff_bsize,
         "quality_gate": quality_gate,
         "elapsed_sec": round(time.perf_counter() - t_start, 2),
         "attempts": attempts,

@@ -35,6 +35,7 @@ from autosub.translate.api_translator import (
     GEMINI_API_BASE,
     _HIRA_RE,
     _META_NOTE_RE,
+    _has_trailing_garbage_latin,
     _norm_cmp,
     _polish_cn_text,
     discover_gemini_models,
@@ -56,6 +57,9 @@ _SAFE_SHORT_ASCII = frozenset({
     "MIN", "TOP", "PRO", "VIP", "MVP", "DNA", "NPC", "WIN", "LOSE",
 })
 _STRAY_SOKUON_RE = re.compile(r"っ(?=[!！?？…~～\s]|$)")
+_LEADING_SHI_BLEED_RE = re.compile(
+    r"^死(?:でも|けど|だって|だから|ちょっと|まだ|もう|これ|それ|あれ|なん|どう|いや|えっ|あっ|おい|ねぇ|ねえ|ほら|やっ|まじ|マジ|本当|俺|私|僕|モブ|フラグ)"
+)
 
 CropMode = Literal["bottom_band", "bbox_pad", "full_frame"]
 
@@ -295,6 +299,17 @@ def select_suspect_candidates(
                 if is_quote_num or is_lower_prefix or is_weird_latin:
                     _add(tr.id, "track", tr.id, -1, 0, "T1_weird_text", mid_ms, cm)
 
+            # Leading stray `死` clothing-bleed (e.g. `死でも俺`) without touching real `死ぬ/死ね/死亡フラグ/死神`
+            if txt.startswith("死") and len(txt) >= 3:
+                asr_clean = (tr.asr_text or "").lstrip()
+                shi_asr_bleed = bool(
+                    asr_clean
+                    and not asr_clean.startswith(("死", "し"))
+                    and phonetic_similarity(txt[1:], asr_clean) >= phonetic_similarity(txt, asr_clean) + 0.05
+                )
+                if _LEADING_SHI_BLEED_RE.match(txt) or shi_asr_bleed:
+                    _add(tr.id, "track", tr.id, -1, 0, "T1_leading_prop_kanji", mid_ms, cm)
+
             parts = [p.strip() for p in txt.replace("\\N", "\n").split("\n") if p.strip()]
             has_suspect_nl = len(parts) >= 2 and any(
                 len(p) <= 2 or bool(_PURE_LOWER_LINE_RE.match(p))
@@ -334,6 +349,13 @@ def select_suspect_candidates(
             if tr.color_mode != "uncolored":
                 if total_colored >= 15 and color_counts.get(tr.speaker_style, 0) <= 2:
                     _add(tr.id, "track", tr.id, -1, 2, "T4_orphan_cluster", mid_ms, cm)
+                    if color_counts.get(tr.speaker_style, 0) == 1 and dur_ms <= 400:
+                        try:
+                            mx_rgb = max(hex_to_rgb(tr.color_hex))
+                        except Exception:
+                            mx_rgb = 255
+                        if mx_rgb < 180:
+                            _add(tr.id, "track", tr.id, -1, 1, "T4_dim_orphan", mid_ms, cm)
                 cc = float(tr.color_conf or 0.0)
                 if 0.0 < cc < 0.55 and (color_counts.get(tr.speaker_style, 0) <= 5 or cc < 0.35):
                     _add(tr.id, "track", tr.id, -1, 2, "T4_low_color_conf", mid_ms, cm)
@@ -818,28 +840,106 @@ def run_vision_rescue(
                     changed_line = False
                     if action == "fix":
                         old_jp, old_cn = tr.jp_text, tr.cn_text
+                        dlgs_ord = sorted(
+                            (o for o in tracks if o.kind == "dialogue"),
+                            key=lambda x: (x.start_ms, x.bbox[1]),
+                        )
+                        adj_neighbors: list[Track] = []
+                        if tr in dlgs_ord:
+                            pos_t = dlgs_ord.index(tr)
+                            if pos_t > 0:
+                                prev_d = dlgs_ord[pos_t - 1]
+                                if (tr.start_ms - prev_d.end_ms) <= 2500:
+                                    adj_neighbors.append(prev_d)
+                            if pos_t + 1 < len(dlgs_ord):
+                                next_d = dlgs_ord[pos_t + 1]
+                                if (next_d.start_ms - tr.end_ms) <= 2500:
+                                    adj_neighbors.append(next_d)
+
+                        jp_blocked_action = ""
+                        jp_changed = False
                         if new_jp and new_jp != tr.jp_text:
-                            tr.jp_text = new_jp.replace("\n", "\\N")
-                            if tr.kind == "transition":
-                                tr.ocr_conf = max(float(tr.ocr_conf or 0.0), 0.95)
-                            changed_line = True
-                            if tr.asr_text:
-                                sim = phonetic_similarity(tr.jp_text, tr.asr_text)
-                                tr.asr_sim = round(sim, 3)
-                                clean_len = len(re.sub(r"\W+", "", tr.jp_text))
-                                if tr.asr_status == "mismatch" and sim >= (0.50 if clean_len <= 2 else 0.60):
-                                    tr.asr_status = "match"
-                        if new_cn:
+                            norm_new_jp = _norm_cmp(new_jp)
+                            norm_old_jp = _norm_cmp(tr.jp_text)
+                            # Hard guardrail 1A: block adjacent-copy JP hallucination (e.g. overwriting t_0010 with t_0011)
+                            if norm_new_jp and any(
+                                (
+                                    norm_new_jp == _norm_cmp(adj.jp_text)
+                                    or (
+                                        len(norm_new_jp) >= 4
+                                        and norm_new_jp in _norm_cmp(adj.jp_text)
+                                        and norm_old_jp != _norm_cmp(adj.jp_text)
+                                        and norm_old_jp not in _norm_cmp(adj.jp_text)
+                                    )
+                                )
+                                for adj in adj_neighbors
+                                if _norm_cmp(adj.jp_text)
+                            ):
+                                jp_blocked_action = "fix_blocked_jp_adjacent"
+                            # Hard guardrail 1B: block fix that collapses an existing Whisper match
+                            elif tr.kind == "dialogue" and tr.asr_status == "match" and tr.asr_text:
+                                old_sim = phonetic_similarity(tr.jp_text, tr.asr_text)
+                                new_sim = phonetic_similarity(new_jp, tr.asr_text)
+                                if old_sim >= 0.60 and new_sim < 0.50 and (old_sim - new_sim) >= 0.25:
+                                    jp_blocked_action = "fix_blocked_jp_asr_collapse"
+
+                            if jp_blocked_action:
+                                rep.details.append({
+                                    "id": tr.id,
+                                    "action": jp_blocked_action,
+                                    "old_jp": tr.jp_text,
+                                    "rejected_jp": new_jp,
+                                    "reasons": item.reasons,
+                                    "reason": reason,
+                                })
+                            else:
+                                tr.jp_text = new_jp.replace("\n", "\\N")
+                                jp_changed = True
+                                if tr.kind == "transition":
+                                    tr.ocr_conf = max(float(tr.ocr_conf or 0.0), 0.95)
+                                changed_line = True
+                                if tr.asr_text:
+                                    sim = phonetic_similarity(tr.jp_text, tr.asr_text)
+                                    tr.asr_sim = round(sim, 3)
+                                    clean_len = len(re.sub(r"\W+", "", tr.jp_text))
+                                    if tr.asr_status == "mismatch" and sim >= (0.50 if clean_len <= 2 else 0.60):
+                                        tr.asr_status = "match"
+
+                        # Never apply `new_cn` when `new_jp` was rejected as a cross-line hallucination
+                        if new_cn and not jp_blocked_action:
                             polish_kind = "title" if tr.kind == "transition" else tr.kind
                             cand_cn = _sanitize_stray_sokuon(_polish_cn_text(new_cn, polish_kind))
                             if tr.kind == "transition" and cand_cn.endswith("。") and not (cand_cn.endswith("……") or cand_cn.endswith("。。。")):
                                 cand_cn = cand_cn[:-1].rstrip()
-                            old_bad = bool(not old_cn or _HIRA_RE.search(old_cn) or _META_NOTE_RE.search(old_cn))
-                            new_bad = bool(not cand_cn or _HIRA_RE.search(cand_cn) or _META_NOTE_RE.search(cand_cn))
-                            if (not new_bad) or (old_bad and cand_cn and cand_cn != old_cn and not _META_NOTE_RE.search(cand_cn)):
-                                if cand_cn != tr.cn_text:
-                                    tr.cn_text = cand_cn
-                                    changed_line = True
+                            # Hard guardrail 2: reject trailing Latin garbage or adjacent-duplicate CN copy
+                            norm_cand_cn = _norm_cmp(cand_cn)
+                            cn_is_garb = _has_trailing_garbage_latin(cand_cn, tr.jp_text)
+                            cn_is_adj_dup = bool(
+                                len(norm_cand_cn) >= 4
+                                and any(
+                                    _norm_cmp(adj.cn_text) == norm_cand_cn
+                                    and _norm_cmp(adj.jp_text) != _norm_cmp(tr.jp_text)
+                                    for adj in adj_neighbors
+                                    if adj.cn_text
+                                )
+                            )
+                            if cn_is_garb or cn_is_adj_dup:
+                                if not jp_changed:
+                                    rep.details.append({
+                                        "id": tr.id,
+                                        "action": "fix_blocked_cn",
+                                        "old_cn": old_cn,
+                                        "rejected_cn": cand_cn,
+                                        "reasons": item.reasons,
+                                        "reason": reason,
+                                    })
+                            else:
+                                old_bad = bool(not old_cn or _HIRA_RE.search(old_cn) or _META_NOTE_RE.search(old_cn) or _has_trailing_garbage_latin(old_cn, tr.jp_text))
+                                new_bad = bool(not cand_cn or _HIRA_RE.search(cand_cn) or _META_NOTE_RE.search(cand_cn))
+                                if (not new_bad) or (old_bad and cand_cn and cand_cn != old_cn and not _META_NOTE_RE.search(cand_cn)):
+                                    if cand_cn != tr.cn_text:
+                                        tr.cn_text = cand_cn
+                                        changed_line = True
                         if changed_line:
                             tr.translation_source = f"vision_rescue:{model_id}"
                             rep.tracks_fixed += 1

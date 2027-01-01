@@ -5256,5 +5256,253 @@ class TestCodexReviewFixes(unittest.TestCase):
         self.assertIs(_parse_bool(None, False), False)
 
 
+class TestArm2TranslationAndUb16Fixes(unittest.TestCase):
+    """Regression coverage for Arm 2 translation architecture, Gemma fallback, and Ub16F9RjqIg fixes."""
+
+    def test_arm2_adaptive_batching_single_shot_vs_style_bible_chunks(self):
+        import json
+        import httpx
+        from autosub.translate.api_translator import translate_tracks
+
+        cfg = load_profile("flag_chan", orientation="horizontal")
+        self.assertEqual(cfg.translation.batch_size, 56)
+
+        # Case A: <=80 lines -> single-shot (1 POST, no style bible, JSON MIME enabled)
+        small = [Track(f"t_{i:04d}", "dialogue", i * 1000, i * 1000 + 800, (0.2, 0.83, 0.8, 0.96), jp_text=f"テスト{i}") for i in range(1, 6)]
+        small_reqs: list[dict] = []
+
+        def h_small(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            small_reqs.append(body)
+            ans = [{"id": t.id, "cn": f"测试{idx}", "note": ""} for idx, t in enumerate(small, 1)]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(h_small)) as cli:
+            out_s, tel_s = translate_tracks(small, cfg, api_key="TEST_KEY", discover_models=False, http_client=cli)
+        self.assertEqual(len(small_reqs), 1)
+        self.assertEqual(small_reqs[0]["generationConfig"].get("responseMimeType"), "application/json")
+        self.assertIsNone(tel_s["style_bible"])
+        self.assertEqual(tel_s["matched"], 5)
+
+        # Case B: >80 lines (90) -> Stage 1 Style Bible + 2 chunks (56 + 34) with +-2 read-only context
+        large = [Track(f"t_{i:04d}", "dialogue", i * 1000, i * 1000 + 800, (0.2, 0.83, 0.8, 0.96), jp_text=f"台詞{i}") for i in range(1, 91)]
+        prompts_seen: list[str] = []
+
+        def h_large(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            ptxt = body["contents"][0]["parts"][0]["text"]
+            prompts_seen.append(ptxt)
+            if "整集台本（id|说话人|日文）：" in ptxt:
+                bible = {
+                    "tone": "轻松搞笑",
+                    "characters": {"路人男": {"self_ref": "我", "speech_style": "吐槽", "calls": {"No.13さん": "No.13前辈"}}},
+                    "extra_glossary": {"テスト": "测试"},
+                    "cross_line_groups": [["t_0009", "t_0010"]],
+                }
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(bible, ensure_ascii=False)}]}}]})
+            # Extract target IDs from the `待翻译字幕 JSON：` block
+            arr_s = ptxt.split("待翻译字幕 JSON：\n```json\n", 1)[1].split("\n```", 1)[0]
+            items = json.loads(arr_s)
+            ans = [{"id": it["id"], "cn": f"译文{it['id']}", "note": ""} for it in items]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(h_large)) as cli:
+            out_l, tel_l = translate_tracks(large, cfg, api_key="TEST_KEY", discover_models=False, http_client=cli)
+        self.assertEqual(len(prompts_seen), 3)
+        self.assertIn("context_after", prompts_seen[1])
+        self.assertIn("t_0057", prompts_seen[1])
+        self.assertIn("context_before", prompts_seen[2])
+        self.assertIn("t_0056", prompts_seen[2])
+        self.assertIn("No.13前辈", prompts_seen[1])
+        self.assertIn('["t_0009", "t_0010"]', prompts_seen[1])
+        self.assertEqual(tel_l["matched"], 90)
+        self.assertEqual(tel_l["batch_size_used"], 56)
+        self.assertIsNotNone(tel_l["style_bible"])
+
+    def test_gemma_fallback_and_400_json_mime_downgrade_and_thought_filter(self):
+        import json
+        import httpx
+        from autosub.translate.api_translator import _call_gemini_once, _extract_gemini_text
+
+        # Thought parts MUST be excluded when visible text exists
+        payload = {"candidates": [{"content": {"parts": [
+            {"thought": True, "text": "INTERNAL_THINKING"},
+            {"text": '[{"id":"t_1","cn":"你好"}]'},
+        ]}}]}
+        self.assertEqual(_extract_gemini_text(payload), '[{"id":"t_1","cn":"你好"}]')
+
+        # Gemini 400 with responseMimeType -> retries same model without responseMimeType
+        seen_mimes: list[tuple[str, str | None]] = []
+
+        def h_mime(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            mime = body["generationConfig"].get("responseMimeType")
+            seen_mimes.append((req.url.path, mime))
+            if "gemini-3.5-flash-lite" in req.url.path and mime == "application/json":
+                return httpx.Response(400, json={"error": {"message": "unsupported responseMimeType"}})
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '[{"id":"t_1","cn":"好"}]'}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(h_mime)) as cli:
+            ok1, st1, txt1, _ = _call_gemini_once(cli, "K", "gemini-3.5-flash-lite", "hi", 10.0, use_json_mime=True)
+            ok2, st2, txt2, _ = _call_gemini_once(cli, "K", "gemma-4-31b-it", "hi", 10.0, use_json_mime=True)
+        self.assertTrue(ok1 and st1 == 200)
+        self.assertTrue(ok2 and st2 == 200)
+        # First call tried MIME -> 400 -> retried without MIME
+        self.assertEqual(seen_mimes[0][1], "application/json")
+        self.assertIsNone(seen_mimes[1][1])
+        # Gemma MUST omit responseMimeType on very first try
+        self.assertIn("gemma-4-31b-it", seen_mimes[2][0])
+        self.assertIsNone(seen_mimes[2][1])
+
+    def test_quality_defects_and_gate_catch_trailing_garbage_latin(self):
+        from autosub.translate.api_translator import (
+            _find_quality_defects,
+            _has_trailing_garbage_latin,
+            evaluate_translation_gate,
+        )
+
+        self.assertTrue(_has_trailing_garbage_latin("正不断立起死亡Flag来着…va", "立ちまくりなのですが…"))
+        self.assertFalse(_has_trailing_garbage_latin("死亡Flag", "死亡フラグ"))
+        self.assertFalse(_has_trailing_garbage_latin("现在人类No.1", "いま、人間No.1"))
+        self.assertFalse(_has_trailing_garbage_latin("身高180cm", "身長180cm"))
+        self.assertFalse(_has_trailing_garbage_latin("没问题OK", "OKです"))
+
+        t_bad = Track("t_0441", "dialogue", 727750, 729000, (0.2, 0.84, 0.8, 0.99), jp_text="立ちまくりなのですが…", cn_text="正不断立起死亡Flag来着…va")
+        t_ok = Track("t_0442", "dialogue", 729000, 730000, (0.2, 0.84, 0.8, 0.99), jp_text="では失礼します！", cn_text="那么我先走啦！")
+        self.assertEqual([t.id for t in _find_quality_defects([t_bad, t_ok], {t_bad.id: (t_bad.cn_text, ""), t_ok.id: (t_ok.cn_text, "")})], ["t_0441"])
+        gate = evaluate_translation_gate([t_bad, t_ok])
+        self.assertFalse(gate["passed"])
+        self.assertEqual(gate["defect_ids"], ["t_0441"])
+
+    def test_style_bible_prompt_and_cross_line_inversion_rules(self):
+        from autosub.translate.prompt_pack import export_style_bible_prompt, export_web_prompt_pack
+
+        cfg = load_profile("flag_chan", orientation="horizontal")
+        tracks = [
+            Track("t_0009", "dialogue", 37125, 38375, (0.2, 0.84, 0.8, 0.99), speaker_style="路人男#正文#1", jp_text="『失敗は成功のもと』"),
+            Track("t_0010", "dialogue", 38375, 39125, (0.2, 0.84, 0.8, 0.99), speaker_style="路人男#正文#1", jp_text="っていうでしょ"),
+        ]
+        bp = export_style_bible_prompt(tracks, cfg)
+        self.assertIn("唯一固定中文译法", bp)
+        self.assertIn("人間No.1", bp)
+        self.assertIn("cross_line_groups", bp)
+        self.assertIn("t_0009|路人男|『失敗は成功のもと』", bp)
+
+        pp = export_web_prompt_pack(
+            tracks, cfg,
+            style_bible={"tone": "搞笑"},
+            context_before=[Track("t_0008", "dialogue", 35417, 37125, (0.2, 0.84, 0.8, 0.99), jp_text="大丈夫だよ", cn_text="没事的")],
+            context_after=[Track("t_0011", "dialogue", 39125, 40458, (0.2, 0.84, 0.8, 0.99), jp_text="いつかうまくいくって！")],
+            cross_line_groups=[["t_0009", "t_0010"]],
+        )
+        self.assertIn("失敗は成功のもと", pp)
+        self.assertIn("失败是成功之母", pp)
+        self.assertIn("context_before", pp)
+        self.assertIn("context_after", pp)
+        self.assertIn("禁止输出", pp)
+        self.assertIn("随机拉丁字母", pp)
+
+    def test_vision_rescue_fix_guardrails_block_t0010_adjacent_copy_and_asr_collapse(self):
+        import json
+        import httpx
+        from autosub.translate.vision_rescue import run_vision_rescue
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 14400, 600000)
+        t9 = Track("t_0009", "dialogue", 37125, 38375, (0.24, 0.85, 0.75, 0.99), speaker_style="路人男#正文#1", color_hex="#2D9EFF", jp_text="『失敗は成功のもと』", cn_text="「失败是成功之母」", ocr_conf=0.99, asr_status="match", asr_text="敗は成功のもと")
+        t10 = Track("t_0010", "dialogue", 38375, 39125, (0.28, 0.79, 0.70, 1.0), speaker_style="路人男#正文#1", color_hex="#2D9EFF", jp_text="っていうでしょ", cn_text="不是有句话这么说吗", ocr_conf=0.95, asr_status="match", asr_text="とって言うでしょいつ")
+        t11 = Track("t_0011", "dialogue", 39125, 40458, (0.22, 0.84, 0.77, 1.0), speaker_style="路人男#正文#1", color_hex="#2D9EFF", jp_text="いつかうまくいくって！", cn_text="总有一天会顺利的！", ocr_conf=0.98, asr_status="match", asr_text="いつかうまくいくって")
+        t441 = Track("t_0441", "dialogue", 727750, 729000, (0.20, 0.84, 0.80, 1.0), speaker_style="死神No.13#正文#1", color_hex="#93FD86", jp_text="立ちまくりなのですが…", cn_text="正不断立起死亡Flag来着…", ocr_conf=0.99, asr_status="match", asr_text="が立ちまくりなのですが")
+
+        def mock_halluc(_req: httpx.Request) -> httpx.Response:
+            ans = [
+                {"id": "t_0010", "action": "fix", "jp_text": "いつかうまくいくって！", "cn_text": "总有一天会顺利的", "color_owner": "", "reason": "串行幻觉"},
+                {"id": "t_0441", "action": "fix", "jp_text": "立ちまくりなのですが…", "cn_text": "正不断立起死亡Flag来着…va", "color_owner": "", "reason": "乱码尾缀"},
+            ]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_halluc)) as cli:
+            out, rep = run_vision_rescue(
+                "dummy.mp4", [t9, t10, t11, t441], meta_h, cfg_h,
+                suspect_ids={"t_0010", "t_0441"},
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        tmap = {t.id: t for t in out}
+        # t_0010 MUST preserve authentic JP & CN (neither replaced nor dropped!)
+        self.assertEqual(tmap["t_0010"].kind, "dialogue")
+        self.assertEqual(tmap["t_0010"].jp_text, "っていうでしょ")
+        self.assertEqual(tmap["t_0010"].cn_text, "不是有句话这么说吗")
+        # t_0441 MUST reject trailing garbage Latin `va` in fix
+        self.assertEqual(tmap["t_0441"].cn_text, "正不断立起死亡Flag来着…")
+        self.assertEqual(rep.tracks_dropped, 0)
+        actions = {d["id"]: d["action"] for d in rep.details}
+        self.assertEqual(actions["t_0010"], "fix_blocked_jp_adjacent")
+        self.assertEqual(actions["t_0441"], "fix_blocked_cn")
+
+        # ASR collapse without matching adjacent JP text
+        t_solo = Track("t_solo", "dialogue", 50000, 51500, (0.2, 0.84, 0.8, 0.98), speaker_style="路人男#正文#1", color_hex="#2D9EFF", jp_text="本当に大丈夫だよ", cn_text="真的没关系哦", ocr_conf=0.95, asr_status="match", asr_text="本当に大丈夫だよ")
+
+        def mock_asr_col(_req: httpx.Request) -> httpx.Response:
+            ans = [{"id": "t_solo", "action": "fix", "jp_text": "まったく関係ない文", "cn_text": "完全无关的话", "color_owner": "", "reason": "乱改"}]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_asr_col)) as cli:
+            out2, rep2 = run_vision_rescue(
+                "dummy.mp4", [t_solo], meta_h, cfg_h,
+                suspect_ids={"t_solo"},
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        self.assertEqual(out2[0].jp_text, "本当に大丈夫だよ")
+        self.assertEqual(out2[0].cn_text, "真的没关系哦")
+        self.assertEqual(rep2.details[0]["action"], "fix_blocked_jp_asr_collapse")
+
+    def test_vision_rescue_triggers_leading_shi_bleed_and_dim_short_orphan(self):
+        from autosub.translate.vision_rescue import select_suspect_candidates
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 14400, 600000)
+        tracks = [
+            Track(f"m_{i}", "dialogue", 100000 + i * 2000, 101200 + i * 2000, (0.2, 0.83, 0.8, 0.99),
+                  speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=0.98, ocr_conf=0.98,
+                  jp_text="普通の台詞", cn_text="普通台词", asr_status="match")
+            for i in range(16)
+        ]
+        tracks += [
+            Track("t_0013", "dialogue", 41625, 42375, (0.24, 0.80, 0.61, 1.0), speaker_style="路人男#正文#1", color_hex="#2D9EFF", color_mode="core_fill", color_conf=1.0, ocr_conf=0.99, jp_text="死でも俺", cn_text="虽说如此但我", asr_status="match", asr_text="俺モ"),
+            Track("t_ok1", "dialogue", 44000, 45000, (0.2, 0.84, 0.8, 0.99), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=1.0, ocr_conf=0.99, jp_text="死ぬな！", cn_text="别死啊！", asr_status="match", asr_text="死ぬな"),
+            Track("t_ok2", "dialogue", 46000, 47000, (0.2, 0.84, 0.8, 0.99), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", color_mode="core_fill", color_conf=1.0, ocr_conf=0.99, jp_text="死亡フラグ回収", cn_text="死亡Flag回收", asr_status="match", asr_text="死亡フラグ回収"),
+            Track("t_0035", "dialogue", 69750, 69960, (0.37, 0.84, 0.63, 1.0), speaker_style="角色1#正文#1", color_hex="#6E8C6A", color_mode="core_fill", color_conf=0.94, ocr_conf=1.0, jp_text="それでは", cn_text="那么", asr_status="match"),
+        ]
+        cands = {c.track_id: c for c in select_suspect_candidates(tracks, meta_h, cfg_h, max_frames=16)}
+        self.assertIn("t_0013", cands)
+        self.assertIn("T1_leading_prop_kanji", cands["t_0013"].reasons)
+        self.assertNotIn("t_ok1", cands)
+        self.assertNotIn("t_ok2", cands)
+        self.assertIn("t_0035", cands)
+        self.assertIn("T4_dim_orphan", cands["t_0035"].reasons)
+        self.assertEqual(cands["t_0035"].priority, 1)
+
+    def test_track_classifier_drops_offband_lowercase_prop_ma(self):
+        from autosub.timing.track_classifier import filter_tracks_by_fingerprint
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        dlg_peers = [
+            Track(f"p_{i}", "dialogue", i * 2000, i * 2000 + 1500, (0.20, 0.84, 0.80, 0.98),
+                  speaker_style="路人男#正文#1", color_hex="#2D9EFF", ocr_conf=0.98, jp_text="普通の台詞だよ")
+            for i in range(6)
+        ]
+        t_ma = Track("t_0327", "dialogue", 2000, 3200, (0.52, 0.66, 0.71, 0.82),
+                     speaker_style="路人男#正文#1", color_hex="#2D9EFF", ocr_conf=0.96, jp_text="ma")
+        t_ok = Track("t_ok", "dialogue", 4000, 5200, (0.35, 0.84, 0.65, 0.98),
+                     speaker_style="路人男#正文#1", color_hex="#2D9EFF", ocr_conf=0.96, jp_text="OK")
+        kept, dropped = filter_tracks_by_fingerprint(dlg_peers + [t_ma, t_ok], cfg_h)
+        kept_ids = {t.id for t in kept}
+        self.assertNotIn("t_0327", kept_ids)
+        self.assertIn("t_ok", kept_ids)
+        self.assertGreaterEqual(dropped, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

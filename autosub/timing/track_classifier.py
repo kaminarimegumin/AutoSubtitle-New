@@ -567,6 +567,17 @@ def filter_tracks_by_fingerprint(
             ):
                 dropped += 1
                 continue
+            # Off-band pure lowercase 1-3 char ASCII prop fragment (e.g. T-shirt fragment 'ma')
+            # overlapping a real CJK dialogue track on the primary subtitle peak.
+            if (
+                dist_y > 0.08
+                and ov_peak_cjk
+                and txt_s.isascii()
+                and txt_s.islower()
+                and 1 <= len(txt_s) <= 3
+            ):
+                dropped += 1
+                continue
             # Low-confidence single-character artifact (e.g. stray prop/linework misread `秋` conf=0.56)
             # overlapping a real high-confidence multi-char CJK dialogue peer.
             if (
