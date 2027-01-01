@@ -521,7 +521,7 @@ def align_asr_to_tracks(
     spoken_cover_intervals = [
         (t.start_ms, t.end_ms)
         for t in active_tracks
-        if t.kind in ("dialogue", "transition") or t.asr_status == "match"
+        if t.kind == "dialogue" or t.asr_status == "match"
     ]
     _promo_hallucinations = tuple(h for h in _HALLUCINATION_SUBSTRINGS if h != "字幕作成")
     missed_segments: list[dict] = []

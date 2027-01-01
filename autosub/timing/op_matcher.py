@@ -134,7 +134,7 @@ def detect_phash_op_in_video(
                 if ti in first_hits or fidx > lim_f:
                     continue
                 dist = (h ^ target).bit_count()
-                if dist < int(tpl.match_threshold):
+                if dist <= int(tpl.match_threshold):
                     first_hits[ti] = (fidx, dist)
                     if earliest_hit_frame is None or fidx < earliest_hit_frame:
                         earliest_hit_frame = fidx
@@ -143,14 +143,15 @@ def detect_phash_op_in_video(
         if not first_hits or earliest_hit_frame is None:
             return None
 
-        # Earliest match wins (e.g., 新OP-长 header beats 新OP-短 ~24s later); break ties within 1.5s by lowest dist
+        # Earliest match wins outside the 1.5s grace window (e.g., 新OP-长 header beats 新OP-短 ~24s later).
+        # Within the 1.5s window, prefer longer OP templates first (e.g. 新OP-长 over 新OP-短), then lowest dist, earliest frame, template order.
         near_cands = [
-            (dist, hf, ti)
+            (-float(tpl_limits[ti][0].skip_sec), dist, hf, ti)
             for ti, (hf, dist) in first_hits.items()
             if hf <= earliest_hit_frame + grace_frames
         ]
-        near_cands.sort(key=lambda item: (item[0], item[1], item[2]))
-        win_dist, win_coarse_f, win_ti = near_cands[0]
+        near_cands.sort()
+        _, win_dist, win_coarse_f, win_ti = near_cands[0]
         win_tpl, win_target, _ = tpl_limits[win_ti]
 
         # Exact 1-frame rewind refinement to find the first matching frame
@@ -167,7 +168,7 @@ def detect_phash_op_in_video(
             if not ok or fr is None:
                 break
             d = (phash_u64(fr) ^ win_target).bit_count()
-            if d < int(win_tpl.match_threshold):
+            if d <= int(win_tpl.match_threshold):
                 start_frame = cur_f
                 best_dist = d
                 break

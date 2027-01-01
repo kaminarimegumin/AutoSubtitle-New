@@ -493,6 +493,22 @@ def _update_job(job_id: str, **updates: Any) -> None:
         job.update(updates)
 
 
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
 def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any]) -> None:
     try:
         vp = Path(str(payload.get("video_path", "")).strip().strip('"'))
@@ -501,13 +517,13 @@ def _run_job(job_id: str, payload: dict[str, Any], cached_probe: dict[str, Any])
             return
 
         profile_key = str(payload.get("profile") or "flag_chan")
-        use_gpu = bool(payload.get("use_gpu", True))
-        cpu_hq = bool(payload.get("cpu_high_accuracy", False))
+        use_gpu = _parse_bool(payload.get("use_gpu"), True)
+        cpu_hq = _parse_bool(payload.get("cpu_high_accuracy"), False)
         tr_mode = str(payload.get("translate") or "gemini_free")
-        do_burn = bool(payload.get("burn", False))
-        use_whisper = bool(payload.get("whisper_verify", False))
+        do_burn = _parse_bool(payload.get("burn"), False)
+        use_whisper = _parse_bool(payload.get("whisper_verify"), False)
         whisper_model = str(payload.get("whisper_model") or "auto")
-        use_vision_rescue = bool(payload.get("vision_rescue", True))
+        use_vision_rescue = _parse_bool(payload.get("vision_rescue"), True)
 
         meta = probe_video(vp)
         orient = "vertical" if meta.height >= meta.width else "horizontal"

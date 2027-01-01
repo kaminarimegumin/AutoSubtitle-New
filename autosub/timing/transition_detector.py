@@ -91,7 +91,7 @@ def is_transition_card_frame(
             if sw.size > 0:
                 sh = phash_u64(sw)
                 min_d = min((sh ^ lh).bit_count() for lh in legacy_u64s)
-                if min_d < int(tcfg.legacy_threshold):
+                if min_d <= int(tcfg.legacy_threshold):
                     return True, "legacy_phash", 1.0 - (min_d / 64.0)
 
     return False, "", 0.0
@@ -264,53 +264,69 @@ def extract_transition_tracks(
     for seg in segments:
         frame = seg.rep_frame
         fh, fw = frame.shape[:2]
-        kept_boxes = []
-        if detector is not None:
+        roi_x1 = max(0, int(round(rx1 * fw)))
+        roi_y1 = max(0, int(round(ry1 * fh)))
+        roi_x2 = min(fw, int(round(rx2 * fw)))
+        roi_y2 = min(fh, int(round(ry2 * fh)))
+        kept_boxes: list[tuple[int, int, int, int]] = []
+        if detector is not None and roi_x2 > roi_x1 and roi_y2 > roi_y1:
             raw_boxes = detector.detect(frame) or []
             for b in raw_boxes:
+                bw_raw = max(1.0, float(b.x2) - float(b.x1))
+                bh_raw = max(1.0, float(b.y2) - float(b.y1))
                 xc = (0.5 * (float(b.x1) + float(b.x2))) / max(1.0, float(fw))
                 yc = (0.5 * (float(b.y1) + float(b.y2))) / max(1.0, float(fh))
-                bh_n = (float(b.y2) - float(b.y1)) / max(1.0, float(fh))
-                if rx1 <= xc <= rx2 and ry1 <= yc <= ry2 and bh_n >= 0.04:
-                    kept_boxes.append(b)
-            kept_boxes.sort(key=lambda b: (round(((0.5 * (b.y1 + b.y2)) / max(1.0, float(fh))) * 10.0), b.x1))
+                ix1 = max(roi_x1, int(round(float(b.x1))))
+                iy1 = max(roi_y1, int(round(float(b.y1))))
+                ix2 = min(roi_x2, int(round(float(b.x2))))
+                iy2 = min(roi_y2, int(round(float(b.y2))))
+                if ix2 <= ix1 or iy2 <= iy1:
+                    continue
+                clipped_h = float(iy2 - iy1)
+                bh_n = clipped_h / max(1.0, float(fh))
+                v_inside_ratio = clipped_h / bh_raw
+                if rx1 <= xc <= rx2 and ry1 <= yc <= ry2 and bh_n >= 0.04 and v_inside_ratio >= 0.65:
+                    kept_boxes.append((ix1, iy1, ix2, iy2))
+            kept_boxes.sort(key=lambda b: (round(((0.5 * (b[1] + b[3])) / max(1.0, float(fh))) * 10.0), b[0]))
 
         jp_text = ""
         ocr_conf = 0.0
         union_bbox = (0.20, 0.34, 0.80, 0.60)
         if kept_boxes:
             union_bbox = (
-                round(max(0.0, min(b.x1 for b in kept_boxes) / max(1.0, float(fw))), 4),
-                round(max(0.0, min(b.y1 for b in kept_boxes) / max(1.0, float(fh))), 4),
-                round(min(1.0, max(b.x2 for b in kept_boxes) / max(1.0, float(fw))), 4),
-                round(min(1.0, max(b.y2 for b in kept_boxes) / max(1.0, float(fh))), 4),
+                round(max(0.0, min(b[0] for b in kept_boxes) / max(1.0, float(fw))), 4),
+                round(max(0.0, min(b[1] for b in kept_boxes) / max(1.0, float(fh))), 4),
+                round(min(1.0, max(b[2] for b in kept_boxes) / max(1.0, float(fw))), 4),
+                round(min(1.0, max(b[3] for b in kept_boxes) / max(1.0, float(fh))), 4),
             )
             if (not cfg.timing.skip_rec) and recognizer is not None:
                 crops: list[np.ndarray] = []
-                for b in kept_boxes:
-                    x1 = max(0, int(b.x1) - 4)
-                    y1 = max(0, int(b.y1) - 4)
-                    x2 = min(fw, int(b.x2) + 4)
-                    y2 = min(fh, int(b.y2) + 4)
-                    crops.append(frame[y1:y2, x1:x2])
-                preds = recognizer.recognize_batch(crops)
-                final_preds: list[tuple[str, float]] = list(preds)
-                if secondary_recognizer is not None:
-                    sec_idxs = [
-                        i for i, (tx, cf) in enumerate(final_preds)
-                        if (not str(tx or "").strip()) or float(cf) < float(cfg.timing.secondary_rec_conf)
-                    ]
-                    if sec_idxs:
-                        sec_preds = secondary_recognizer.recognize_batch([crops[i] for i in sec_idxs])
-                        for i, (stx, scf) in zip(sec_idxs, sec_preds):
-                            otx, ocf = final_preds[i]
-                            stx_s = str(stx or "").strip()
-                            if stx_s and _has_cjk_kana(stx_s) and (not str(otx or "").strip() or float(scf) > float(ocf)):
-                                final_preds[i] = (stx_s, float(scf))
-                texts = [str(tx or "").strip() for tx, _ in final_preds if str(tx or "").strip()]
-                confs = [float(cf) for tx, cf in final_preds if str(tx or "").strip()]
-                jp_text = "\\N".join(texts)
-                ocr_conf = (sum(confs) / float(len(confs))) if confs else 0.0
+                for bx1, by1, bx2, by2 in kept_boxes:
+                    x1 = max(roi_x1, bx1 - 4)
+                    y1 = max(roi_y1, by1 - 4)
+                    x2 = min(roi_x2, bx2 + 4)
+                    y2 = min(roi_y2, by2 + 4)
+                    if x2 > x1 and y2 > y1:
+                        crops.append(frame[y1:y2, x1:x2])
+                if crops:
+                    preds = recognizer.recognize_batch(crops)
+                    final_preds: list[tuple[str, float]] = list(preds)
+                    if secondary_recognizer is not None:
+                        sec_idxs = [
+                            i for i, (tx, cf) in enumerate(final_preds)
+                            if (not str(tx or "").strip()) or float(cf) < float(cfg.timing.secondary_rec_conf)
+                        ]
+                        if sec_idxs:
+                            sec_preds = secondary_recognizer.recognize_batch([crops[i] for i in sec_idxs])
+                            for i, (stx, scf) in zip(sec_idxs, sec_preds):
+                                otx, ocf = final_preds[i]
+                                stx_s = str(stx or "").strip()
+                                if stx_s and _has_cjk_kana(stx_s) and (not str(otx or "").strip() or float(scf) > float(ocf)):
+                                    final_preds[i] = (stx_s, float(scf))
+                    texts = [str(tx or "").strip() for tx, _ in final_preds if str(tx or "").strip()]
+                    confs = [float(cf) for tx, cf in final_preds if str(tx or "").strip()]
+                    jp_text = "\\N".join(texts)
+                    ocr_conf = (sum(confs) / float(len(confs))) if confs else 0.0
 
         out.append(
             Track(

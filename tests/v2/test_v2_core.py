@@ -4785,16 +4785,9 @@ class TestFlagChanOpAndTransition(unittest.TestCase):
                     vw.write(pat_bg)
             vw.release()
 
-            # Boundary checks against exact 9-bit / 10-bit flips on h_short
-            bits_9 = f"{h_short ^ ((1 << 9) - 1):064b}"
+            # Boundary checks against exact 10-bit (accepted via <=) / 11-bit (rejected) flips on h_short
             bits_10 = f"{h_short ^ ((1 << 10) - 1):064b}"
-            tpl_9 = OpPhashTemplate(
-                name="新OP-短",
-                phash_bits=bits_9,
-                skip_sec=25.66,
-                match_threshold=10,
-                script=[OpScriptLine("绝对回收Death Flag决不放弃", 1.708, 5.3, "开场白")],
-            )
+            bits_11 = f"{h_short ^ ((1 << 11) - 1):064b}"
             tpl_10 = OpPhashTemplate(
                 name="新OP-短",
                 phash_bits=bits_10,
@@ -4802,13 +4795,20 @@ class TestFlagChanOpAndTransition(unittest.TestCase):
                 match_threshold=10,
                 script=[OpScriptLine("绝对回收Death Flag决不放弃", 1.708, 5.3, "开场白")],
             )
-            hit_9 = detect_phash_op_in_video(vid, [tpl_9])
-            self.assertIsNotNone(hit_9)
-            assert hit_9 is not None
-            self.assertLessEqual(abs(hit_9.start_ms - 4000), 100)
+            tpl_11 = OpPhashTemplate(
+                name="新OP-短",
+                phash_bits=bits_11,
+                skip_sec=25.66,
+                match_threshold=10,
+                script=[OpScriptLine("绝对回收Death Flag决不放弃", 1.708, 5.3, "开场白")],
+            )
+            hit_10 = detect_phash_op_in_video(vid, [tpl_10])
+            self.assertIsNotNone(hit_10)
+            assert hit_10 is not None
+            self.assertLessEqual(abs(hit_10.start_ms - 4000), 100)
             # FPS independence: end_ms - start_ms uses skip_sec=25.66 (NOT 616/30=20.53s)
-            self.assertGreaterEqual(hit_9.end_ms - hit_9.start_ms, 25500)
-            self.assertIsNone(detect_phash_op_in_video(vid, [tpl_10]))
+            self.assertGreaterEqual(hit_10.end_ms - hit_10.start_ms, 25500)
+            self.assertIsNone(detect_phash_op_in_video(vid, [tpl_11]))
 
             # Precedence: 新OP-长 (at t=1.0s) MUST beat 新OP-短 (at t=4.0s)
             tpl_long = OpPhashTemplate(
@@ -4821,7 +4821,7 @@ class TestFlagChanOpAndTransition(unittest.TestCase):
                     OpScriptLine("绝对回收Death Flag决不放弃", 2.5, 5.0, "开场白"),
                 ],
             )
-            hit_prec = detect_phash_op_in_video(vid, [tpl_9, tpl_long])
+            hit_prec = detect_phash_op_in_video(vid, [tpl_10, tpl_long])
             self.assertIsNotNone(hit_prec)
             assert hit_prec is not None
             self.assertEqual(hit_prec.name, "新OP-长")
@@ -4999,6 +4999,261 @@ class TestFlagChanOpAndTransition(unittest.TestCase):
         self.assertGreaterEqual(t1.ocr_conf, 0.95)
         self.assertEqual(t2.kind, "transition")
         self.assertEqual(rep.tracks_dropped, 0)
+
+
+class TestCodexReviewFixes(unittest.TestCase):
+    """Regression coverage for Codex adversarial review findings (P1-1..P1-5, P2-1..P2-3)."""
+
+    def test_audio_verify_silent_transition_does_not_suppress_missed_speech(self):
+        from autosub.core.audio_verify import AsrSegment, AsrWord, align_asr_to_tracks
+
+        silent_tr = Track(
+            id="t_tr_silent", kind="transition", start_ms=10000, end_ms=12000,
+            bbox=(0.2, 0.3, 0.8, 0.6), speaker_style="转场#1", jp_text="第1章", ocr_conf=0.9,
+        )
+        words = [AsrWord(start_ms=10200, end_ms=11600, text="危ないよ", prob=0.95)]
+        segs = [AsrSegment(start_ms=10200, end_ms=11600, text="危ないよ", avg_logprob=-0.1, no_speech_prob=0.02)]
+        out, stats = align_asr_to_tracks([silent_tr], words, segs, duration_ms=60000)
+        self.assertEqual(out[0].asr_status, "mismatch")
+        self.assertEqual(len(stats["missed_segments"]), 1)
+
+        # Voiced transition card matching Whisper SHOULD cover the segment
+        voiced_tr = Track(
+            id="t_tr_voiced", kind="transition", start_ms=20000, end_ms=22000,
+            bbox=(0.2, 0.3, 0.8, 0.6), speaker_style="转场#1", jp_text="危ないよ", ocr_conf=0.9,
+        )
+        words2 = [AsrWord(start_ms=20200, end_ms=21600, text="危ないよ", prob=0.95)]
+        segs2 = [AsrSegment(start_ms=20200, end_ms=21600, text="危ないよ", avg_logprob=-0.1, no_speech_prob=0.02)]
+        out2, stats2 = align_asr_to_tracks([voiced_tr], words2, segs2, duration_ms=60000)
+        self.assertEqual(out2[0].asr_status, "match")
+        self.assertEqual(len(stats2["missed_segments"]), 0)
+
+    def test_transition_ocr_roi_clamps_cross_boundary_box_and_rejects_mostly_outside(self):
+        from types import SimpleNamespace
+        from autosub.timing.transition_detector import TransitionSegment, extract_transition_tracks
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        assert cfg_h.transition is not None
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        roi_y2 = int(round(cfg_h.transition.ocr_roi[3] * 1080))  # 734
+        # Mark pixels below roi_y2 bright red so any bleed is immediately detectable
+        frame[roi_y2:, :, 2] = 255
+
+        box_a = SimpleNamespace(x1=500, y1=540, x2=1200, y2=780)   # inside ratio ~0.81 -> clamped
+        box_b = SimpleNamespace(x1=500, y1=600, x2=1200, y2=1000)  # inside ratio ~0.335 -> rejected
+        captured_crops: list[np.ndarray] = []
+
+        class _FakeDet:
+            def detect(self, _fr):
+                return [box_a, box_b]
+
+        class _FakeRec:
+            def recognize_batch(self, crops):
+                captured_crops.extend(crops)
+                return [("テスト", 0.95) for _ in crops]
+
+        seg = TransitionSegment(
+            start_ms=5000, end_ms=7000, start_fidx=120, end_fidx=168,
+            rep_fidx=144, rep_frame=frame, match_kind="flag_card",
+        )
+        tracks = extract_transition_tracks([seg], cfg_h.transition, cfg_h, _FakeDet(), _FakeRec())
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(len(captured_crops), 1)
+        self.assertLessEqual(tracks[0].bbox[3], cfg_h.transition.ocr_roi[3])
+        self.assertEqual(int(np.max(captured_crops[0][:, :, 2])), 0)
+
+    def test_op_phash_grace_window_prefers_long_op_and_transition_equal_threshold(self):
+        import tempfile
+        import cv2
+        from autosub.config.schema import OpPhashTemplate, OpScriptLine, TransitionDetectorConfig
+        from autosub.timing.op_matcher import detect_phash_op_in_video, phash_u64
+        from autosub.timing.transition_detector import is_transition_card_frame
+
+        def _pat(seed: int) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            return cv2.resize(rng.integers(0, 255, (18, 32, 3), dtype=np.uint8), (320, 180), interpolation=cv2.INTER_NEAREST)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fps = 24.0
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            pat_bg, pat_hit = _pat(11), _pat(77)
+            probe = root / "probe.mp4"
+            vw = cv2.VideoWriter(str(probe), fourcc, fps, (320, 180))
+            for _ in range(3):
+                vw.write(pat_hit)
+            vw.release()
+            cap = cv2.VideoCapture(str(probe))
+            _, dec = cap.read()
+            cap.release()
+            h_hit = phash_u64(dec)
+
+            vid = root / "grace.mp4"
+            vw = cv2.VideoWriter(str(vid), fourcc, fps, (320, 180))
+            for i in range(int(10 * fps)):
+                vw.write(pat_hit if int(1.0 * fps) <= i < int(2.2 * fps) else pat_bg)
+            vw.release()
+
+            # Short OP has dist=0, Long OP has dist=4 at exact threshold=4 within 1.5s grace window
+            tpl_short = OpPhashTemplate(
+                name="新OP-短", phash_bits=f"{h_hit:064b}", skip_sec=25.66, match_threshold=10,
+                script=[OpScriptLine("短", 0.0, 1.0, "开场白")],
+            )
+            tpl_long = OpPhashTemplate(
+                name="新OP-长", phash_bits=f"{h_hit ^ ((1 << 4) - 1):064b}", skip_sec=48.45, match_threshold=4,
+                script=[OpScriptLine("长", 0.0, 1.0, "旁白#1")],
+            )
+            hit = detect_phash_op_in_video(vid, [tpl_short, tpl_long])
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(hit.name, "新OP-长")
+
+        # Transition legacy_phash exact equality min_d == legacy_threshold MUST match
+        frame = _pat(33)
+        roi = (0.15, 0.74, 0.85, 0.84)
+        fh, fw = frame.shape[:2]
+        sw = frame[int(roi[1] * fh):int(roi[3] * fh), int(roi[0] * fw):int(roi[2] * fw)]
+        sh = phash_u64(sw)
+        tcfg_eq = TransitionDetectorConfig(
+            enabled=True, mode="phash_only", legacy_roi=roi,
+            legacy_hashes=[f"{sh ^ ((1 << 8) - 1):064b}"], legacy_threshold=8,
+        )
+        matched_eq, kind_eq, _ = is_transition_card_frame(frame, tcfg_eq)
+        self.assertTrue(matched_eq)
+        self.assertEqual(kind_eq, "legacy_phash")
+        tcfg_over = TransitionDetectorConfig(
+            enabled=True, mode="phash_only", legacy_roi=roi,
+            legacy_hashes=[f"{sh ^ ((1 << 9) - 1):064b}"], legacy_threshold=8,
+        )
+        self.assertFalse(is_transition_card_frame(frame, tcfg_over)[0])
+
+    def test_vision_rescue_blocks_unaligned_rescue_new_and_card_overlap(self):
+        import json
+        import httpx
+        from autosub.core.audio_verify import AudioVerifyReport
+        from autosub.translate.vision_rescue import run_vision_rescue
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 14400, 600000)
+        tracks = [
+            Track("t_tr", "transition", 20000, 22000, (0.2, 0.35, 0.8, 0.6), speaker_style="转场#1", jp_text="第2話", ocr_conf=0.9),
+            Track("t_d", "dialogue", 10000, 11500, (0.2, 0.83, 0.8, 0.96), speaker_style="路人男#正文#1", color_hex="#39A4FC", jp_text="普通", cn_text="普通", ocr_conf=0.98),
+        ]
+        ar = AudioVerifyReport(
+            enabled=True, model="large-v3", device="cuda", compute_type="float16",
+            elapsed_sec=0.5, total_checked=2, matched=2, mismatched=0, silent=0,
+            missed_segments=[
+                {"start_ms": 15000, "end_ms": 16500, "text": "やめてくれよ", "avg_logprob": -0.1},
+                {"start_ms": 20100, "end_ms": 21900, "text": "ちょっと待って", "avg_logprob": -0.1},
+            ],
+        )
+
+        def mock_handler(_req: httpx.Request) -> httpx.Response:
+            ans = [
+                {"id": "miss_00", "action": "rescue_new", "position": "bottom", "jp_text": "絶叫コースター", "cn_text": "尖叫过山车", "color_owner": "", "reason": "顶部标题误捞"},
+                {"id": "miss_01", "action": "rescue_new", "position": "bottom", "jp_text": "ちょっとまって", "cn_text": "等一下", "color_owner": "", "reason": "与转场重叠"},
+            ]
+            # Deliberately give miss_01 different text (low asr_sim) to trigger overlap block
+            ans[1]["jp_text"] = "第2話"
+            ans[1]["cn_text"] = "第2话"
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_handler)) as cli:
+            out_tracks, rep = run_vision_rescue(
+                "dummy.mp4", tracks, meta_h, cfg_h, audio_rep=ar,
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        self.assertEqual(rep.missed_rescued, 0)
+        self.assertEqual(len(out_tracks), 2)
+        actions = {d["id"]: d["action"] for d in rep.details}
+        self.assertEqual(actions["miss_00"], "rescue_blocked_asr_mismatch")
+        # Note: miss_01 is blocked first by asr_mismatch (sim~0) unless sim>=0.30; verify un-dismissed
+        self.assertIn(actions["miss_01"], ("rescue_blocked_asr_mismatch", "rescue_blocked_card_overlap"))
+        self.assertEqual(len(ar.missed_segments), 2)
+
+        # Direct card-overlap check when asr_sim is in [0.30, 0.60)
+        ar2 = AudioVerifyReport(
+            enabled=True, model="large-v3", device="cuda", compute_type="float16",
+            elapsed_sec=0.5, total_checked=2, matched=2, mismatched=0, silent=0,
+            missed_segments=[{"start_ms": 20100, "end_ms": 21900, "text": "あいうえおかき", "avg_logprob": -0.1}],
+        )
+
+        def mock_ov(_req: httpx.Request) -> httpx.Response:
+            ans = [{"id": "miss_00", "action": "rescue_new", "position": "bottom", "jp_text": "あいうさしすせ", "cn_text": "啊", "color_owner": "", "reason": "重叠"}]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_ov)) as cli:
+            out2, rep2 = run_vision_rescue(
+                "dummy.mp4", list(tracks), meta_h, cfg_h, audio_rep=ar2,
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        self.assertEqual(rep2.missed_rescued, 0)
+        self.assertEqual(len(out2), 2)
+        self.assertEqual(rep2.details[0]["action"], "rescue_blocked_card_overlap")
+
+    def test_vision_rescue_blocks_drop_on_high_conf_bottom_mismatch_without_peer(self):
+        import json
+        import httpx
+        from autosub.translate.vision_rescue import run_vision_rescue
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("x.mp4", 1920, 1080, 24.0, 14400, 600000)
+        tracks = [
+            Track("t_hi", "dialogue", 10000, 11500, (0.2, 0.83, 0.8, 0.96), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", jp_text="やめてよ！", cn_text="住手啊！", ocr_conf=0.92, asr_status="mismatch"),
+            Track("t_lo", "dialogue", 20000, 21500, (0.2, 0.83, 0.8, 0.96), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", jp_text="やめてよ！", cn_text="住手啊！", ocr_conf=0.60, asr_status="mismatch"),
+            Track("t_prop", "dialogue", 30000, 31500, (0.2, 0.83, 0.8, 0.96), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", jp_text="営業時間", cn_text="营业时间", ocr_conf=0.95, asr_status="mismatch", note="[语音疑似画面道具字]"),
+        ]
+
+        def mock_drop(_req: httpx.Request) -> httpx.Response:
+            ans = [
+                {"id": "t_hi", "action": "drop", "position": "", "jp_text": "", "cn_text": "", "color_owner": "", "reason": "误删高置信"},
+                {"id": "t_lo", "action": "drop", "position": "", "jp_text": "", "cn_text": "", "color_owner": "", "reason": "低置信杂字"},
+                {"id": "t_prop", "action": "drop", "position": "", "jp_text": "", "cn_text": "", "color_owner": "", "reason": "道具杂字"},
+            ]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(ans, ensure_ascii=False)}]}}]})
+
+        with httpx.Client(transport=httpx.MockTransport(mock_drop)) as cli:
+            out, rep = run_vision_rescue(
+                "dummy.mp4", tracks, meta_h, cfg_h,
+                suspect_ids={"t_hi", "t_lo", "t_prop"},
+                api_key="DUMMY_TEST_KEY", http_client=cli,
+                crop_extractor=lambda *_: b"\xff\xd8\xff\xe0FAKEJPEG",
+            )
+        tmap = {t.id: t for t in out}
+        self.assertEqual(tmap["t_hi"].kind, "dialogue")
+        self.assertEqual(tmap["t_lo"].kind, "decor")
+        self.assertEqual(tmap["t_prop"].kind, "decor")
+        self.assertTrue(any(d["id"] == "t_hi" and d["action"] == "drop_blocked_mismatch" for d in rep.details))
+
+    def test_vision_rescue_records_crop_error_diagnostics_on_missing_video(self):
+        from autosub.translate.vision_rescue import run_vision_rescue
+
+        cfg_h = load_profile("flag_chan", orientation="horizontal")
+        meta_h = VideoMeta("missing_video_for_test.mp4", 1920, 1080, 24.0, 2400, 100000)
+        tracks = [
+            Track("t_bad", "dialogue", 1000, 2500, (0.2, 0.83, 0.8, 0.96), speaker_style="恋爱flag#正文#1", color_hex="#FCA8EE", jp_text="??", cn_text="??", ocr_conf=0.4),
+        ]
+        _, rep = run_vision_rescue(
+            "nonexistent_path_xyz_999.mp4", tracks, meta_h, cfg_h,
+            suspect_ids={"t_bad"}, api_key="DUMMY_TEST_KEY",
+        )
+        self.assertEqual(rep.error, "no_crops_extracted")
+        self.assertTrue(any(d.get("action") == "crop_error" and d.get("error") for d in rep.details))
+
+    def test_ui_server_parse_bool_handles_string_false(self):
+        from autosub.ui_server import _parse_bool
+
+        self.assertIs(_parse_bool("false", True), False)
+        self.assertIs(_parse_bool("0", True), False)
+        self.assertIs(_parse_bool("no", True), False)
+        self.assertIs(_parse_bool("", True), False)
+        self.assertIs(_parse_bool("true", False), True)
+        self.assertIs(_parse_bool("1", False), True)
+        self.assertIs(_parse_bool(False, True), False)
+        self.assertIs(_parse_bool(None, True), True)
+        self.assertIs(_parse_bool(None, False), False)
 
 
 if __name__ == "__main__":

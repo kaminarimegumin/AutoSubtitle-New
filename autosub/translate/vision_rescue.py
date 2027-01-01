@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import subprocess
 import time
@@ -41,6 +42,7 @@ from autosub.translate.api_translator import (
     resolve_free_gemini_chain,
 )
 
+_logger = logging.getLogger(__name__)
 _CJK_KANA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _UNMATCHED_QUOTE_NUM_RE = re.compile(r"^[\"'`“”‘’]\s*\d{2,}")
 _LOWER_PREFIX_CJK_RE = re.compile(r"^[a-z]{2,6}[\u3040-\u9fff]")
@@ -386,18 +388,18 @@ def select_suspect_candidates(
     return ordered[:max_frames]
 
 
-def _extract_crop_jpeg(
+def _extract_crop_jpeg_diag(
     video_path: Path,
     meta: VideoMeta,
     item: SuspectItem,
     track: Track | None,
     is_vertical: bool,
-) -> bytes | None:
+) -> tuple[bytes | None, str]:
     if not video_path.is_file():
-        return None
+        return None, f"video_not_found:{video_path}"
     ffmpeg = resolve_binary("ffmpeg")
     if not ffmpeg:
-        return None
+        return None, "ffmpeg_not_found"
     if item.kind == "track" and track is not None and int(track.rep_frame_idx) > 0 and meta.fps > 0:
         sec = float(track.rep_frame_idx) / float(meta.fps)
     else:
@@ -429,10 +431,32 @@ def _extract_crop_jpeg(
         "-",
     ]
     try:
-        data = subprocess.check_output(cmd, timeout=20.0)
-        return data if data else None
-    except Exception:
-        return None
+        data = subprocess.check_output(cmd, stderr=subprocess.PIPE, timeout=20.0)
+        if not data:
+            return None, "empty_output"
+        return data, ""
+    except subprocess.CalledProcessError as exc:
+        stderr_txt = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        if len(stderr_txt) > 160:
+            stderr_txt = stderr_txt[-160:]
+        err = f"CalledProcessError(rc={exc.returncode}): {stderr_txt}" if stderr_txt else f"CalledProcessError(rc={exc.returncode})"
+        _logger.warning("vision_rescue ffmpeg crop failed for %s: %s", item.item_id, err)
+        return None, err
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        _logger.warning("vision_rescue ffmpeg crop failed for %s: %s", item.item_id, err)
+        return None, err
+
+
+def _extract_crop_jpeg(
+    video_path: Path,
+    meta: VideoMeta,
+    item: SuspectItem,
+    track: Track | None,
+    is_vertical: bool,
+) -> bytes | None:
+    buf, _ = _extract_crop_jpeg_diag(video_path, meta, item, track, is_vertical)
+    return buf
 
 
 def _parse_json_response(text: str) -> list[dict] | None:
@@ -642,24 +666,42 @@ def run_vision_rescue(
 
     vpath = Path(video_path)
     track_by_id = {t.id: t for t in tracks}
-    extract_fn = crop_extractor or _extract_crop_jpeg
     jpegs: dict[str, bytes] = {}
     ready: list[SuspectItem] = []
+    crop_err_details: list[dict] = []
     for item in candidates:
         tr = track_by_id.get(item.track_id) if item.kind == "track" else None
-        buf = extract_fn(vpath, meta, item, tr, cfg.is_vertical)
+        if crop_extractor is None:
+            buf, err_msg = _extract_crop_jpeg_diag(vpath, meta, item, tr, cfg.is_vertical)
+        else:
+            try:
+                buf = crop_extractor(vpath, meta, item, tr, cfg.is_vertical)
+                err_msg = "" if buf else "empty_output"
+            except Exception as exc:
+                buf = None
+                err_msg = f"{type(exc).__name__}: {exc}"
+                _logger.warning("vision_rescue custom crop_extractor failed for %s: %s", item.item_id, err_msg)
         if buf:
             jpegs[item.item_id] = buf
             ready.append(item)
+        elif err_msg:
+            crop_err_details.append({
+                "id": item.item_id,
+                "action": "crop_error",
+                "stage": "ffmpeg_crop",
+                "crop_mode": item.crop_mode,
+                "error": err_msg,
+            })
     if not ready:
         return tracks, VisionRescueReport(
             enabled=True,
             elapsed_sec=round(time.perf_counter() - t0, 2),
             error="no_crops_extracted",
+            details=crop_err_details,
         )
 
     palette_clusters = _build_palette_clusters(tracks, cfg)
-    rep = VisionRescueReport(enabled=True)
+    rep = VisionRescueReport(enabled=True, details=crop_err_details)
     own_client = http_client is None
     cli = http_client or httpx.Client(timeout=timeout_sec)
     try:
@@ -743,8 +785,29 @@ def run_vision_rescue(
                             rep.details.append({"id": tr.id, "action": "transition_drop_blocked", "reasons": item.reasons, "reason": reason})
                             continue
                         # Guardrail 1: never delete a Whisper-matched non-overlapping dialogue track
-                        if tr.asr_status == "match" and not has_strong_peer:
-                            rep.details.append({"id": tr.id, "action": "drop_blocked", "reasons": item.reasons, "reason": reason})
+                        # or a high-confidence bottom dialogue `mismatch` track without a strong peer.
+                        y_lo, y_hi = cfg.dialogue_y_range
+                        tr_yc = 0.5 * (float(tr.bbox[1]) + float(tr.bbox[3]))
+                        in_dialogue_band = (y_lo - 0.05) <= tr_yc <= (y_hi + 0.05)
+                        clean_jp_len = len(_CJK_KANA_RE.findall(tr.jp_text or ""))
+                        has_t1_artifact = any(rn.startswith("T1_") for rn in item.reasons)
+                        has_prop_note = "[语音疑似画面道具字]" in (tr.note or "")
+                        protect_mismatch = (
+                            tr.asr_status == "mismatch"
+                            and not has_strong_peer
+                            and in_dialogue_band
+                            and float(tr.ocr_conf or 0.0) >= 0.85
+                            and clean_jp_len >= 3
+                            and not has_t1_artifact
+                            and not has_prop_note
+                        )
+                        if (tr.asr_status == "match" and not has_strong_peer) or protect_mismatch:
+                            rep.details.append({
+                                "id": tr.id,
+                                "action": "drop_blocked" if tr.asr_status == "match" else "drop_blocked_mismatch",
+                                "reasons": item.reasons,
+                                "reason": reason,
+                            })
                             continue
                         tr.kind = "decor"
                         tr.note = (tr.note + " | " if tr.note else "") + f"[视觉复核丢弃:{reason}]"
@@ -850,8 +913,55 @@ def run_vision_rescue(
                             "start_ms": s_ms, "end_ms": e_ms, "asr": seg.get("text", ""), "reason": f"banner转消警|{reason}",
                         })
                     elif action == "rescue_new" and pos_tag == "bottom" and new_jp and new_cn:
-                        cand_cn = _sanitize_stray_sokuon(_polish_cn_text(new_cn, "dialogue"))
+                        seg_text = str(seg.get("text", "") or "")
+                        asr_sim = phonetic_similarity(new_jp, seg_text)
                         norm_new = _norm_cmp(new_jp)
+                        # Guardrail A: rescued text must phonetically align with the Whisper segment
+                        if len(_CJK_KANA_RE.findall(seg_text)) >= 2 and asr_sim < 0.30:
+                            rep.details.append({
+                                "id": item.item_id,
+                                "action": "rescue_blocked_asr_mismatch",
+                                "start_ms": s_ms,
+                                "end_ms": e_ms,
+                                "jp": new_jp,
+                                "asr": seg_text,
+                                "asr_sim": round(asr_sim, 3),
+                                "reason": reason,
+                            })
+                            continue
+                        # Guardrail B: block rescue overlapping an existing transition/title/card
+                        seg_dur = max(1, e_ms - s_ms)
+                        ov_thresh = max(120, int(0.50 * seg_dur))
+                        card_overlap = False
+                        card_text_match = False
+                        for t in tracks:
+                            if t.kind not in ("transition", "title", "card"):
+                                continue
+                            ov_ms = max(0, min(e_ms, t.end_ms) - max(s_ms, t.start_ms))
+                            if ov_ms < ov_thresh:
+                                continue
+                            norm_t = _norm_cmp(t.jp_text)
+                            matched_txt = bool(len(norm_new) >= 3 and norm_t and (norm_new in norm_t or norm_t in norm_new))
+                            if matched_txt or asr_sim < 0.60:
+                                card_overlap = True
+                                if matched_txt:
+                                    card_text_match = True
+                                break
+                        if card_overlap:
+                            if card_text_match:
+                                dismiss_indices.add(item.seg_idx)
+                            rep.details.append({
+                                "id": item.item_id,
+                                "action": "rescue_blocked_card_overlap",
+                                "start_ms": s_ms,
+                                "end_ms": e_ms,
+                                "jp": new_jp,
+                                "asr": seg_text,
+                                "asr_sim": round(asr_sim, 3),
+                                "reason": reason,
+                            })
+                            continue
+                        cand_cn = _sanitize_stray_sokuon(_polish_cn_text(new_cn, "dialogue"))
                         dup = any(
                             t.kind != "decor"
                             and t.end_ms >= s_ms - 1500
@@ -882,9 +992,9 @@ def run_vision_rescue(
                             rep_frame_idx=int(round(((s_ms + e_ms) / 2000.0) * max(1.0, meta.fps))),
                             translation_source=f"vision_rescue:{model_id}",
                             note="[视觉补捞]",
-                            asr_text=str(seg.get("text", "") or ""),
+                            asr_text=seg_text,
                             asr_status="match",
-                            asr_sim=round(phonetic_similarity(new_jp, str(seg.get("text", "") or "")), 3),
+                            asr_sim=round(asr_sim, 3),
                             speech_ratio=1.0,
                         )
                         new_tracks.append(nt)
